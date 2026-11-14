@@ -44,8 +44,9 @@ logger = logging.getLogger("SCIENTIFIC-BENCHMARK")
 # Configuration
 # ---------------------------------------------------------------------------
 BASE_DIR = pathlib.Path(__file__).parent
-DATASET_PATH = BASE_DIR / "datasets" / "sovereign_scientific_benchmark_v1.json"
-RESULTS_DIR = BASE_DIR / "results"
+DATASET_PATH = pathlib.Path(os.environ.get("MOE_BENCHMARK_DATASET", "") or BASE_DIR / "datasets" / "sovereign_scientific_benchmark_v1.json")
+# MOE_BENCHMARK_RESULTS_DIR keeps an isolated run (own checkpoint and report) apart from earlier series.
+RESULTS_DIR = pathlib.Path(os.environ.get("MOE_BENCHMARK_RESULTS_DIR", "") or BASE_DIR / "results")
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
 ORCHESTRATOR_URL = os.environ.get("MOE_API_BASE", "http://localhost:8002")
@@ -496,7 +497,10 @@ async def query_native_ollama(
     what query_moe_orchestrator() already parses -- so this is a thin
     wrapper around it, not a second HTTP implementation.
     """
-    return await query_moe_orchestrator(client, f"{model}@{JUDGE_NODE}", messages, temperature=0.2)
+    # A model that already names its node (``model@node``) is used as given; appending the judge node
+    # to it produced "model@a@b" and a 404 for the squad study's small native arm.
+    target = model if "@" in model else f"{model}@{JUDGE_NODE}"
+    return await query_moe_orchestrator(client, target, messages, temperature=0.2)
 
 
 # ---------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 import importlib.util
 import pathlib
 import sys
+import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -56,3 +57,18 @@ def test_default_family_order_is_unchanged(monkeypatch):
     assert names[0] == "native_baseline"
     assert "native_small_baseline" not in names
     assert not any(n.startswith("squad_") for n in names)
+
+
+@pytest.mark.asyncio
+async def test_native_query_keeps_an_explicit_node(monkeypatch):
+    bench = _load(monkeypatch)
+    seen = []
+
+    async def fake(client, model, messages, **kw):
+        seen.append(model)
+        return {}
+
+    monkeypatch.setattr(bench, "query_moe_orchestrator", fake)
+    await bench.query_native_ollama(None, "qwen3.5:9b@N02-M60-02", [])
+    await bench.query_native_ollama(None, "qwen3.6:35b", [])
+    assert seen == ["qwen3.5:9b@N02-M60-02", f"qwen3.6:35b@{bench.JUDGE_NODE}"]

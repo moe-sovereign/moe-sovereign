@@ -25,7 +25,8 @@ Split the request into up to {max_workers} independent work orders that small wo
 - A worker sees ONLY its own work order. Put every needed fact, constraint, name and interface into "task".
 - Workers must not write an introduction or a conclusion. A reviewer assembles the parts.
 - Do not split when the request has only one part. Never create overlapping work orders.
-- The precision_tools and research rules above stay valid.
+- Use ONLY category "general". Do not create precision_tools or research tasks: the workers have no tools, so a
+  work order that needs a calculation states the numbers and lets the worker compute it step by step.
 Example:
 [{{"id": "a", "task": "Explain how TCP slow start works and name its two phases.", "category": "general", "role": "Network engineer", "focus": "congestion control basics", "kb_query": "TCP slow start congestion avoidance", "output_format": "max 5 sentences", "acceptance": ["names slow start and congestion avoidance", "max 5 sentences"]}},
  {{"id": "b", "task": "Explain how QUIC differs from TCP in connection setup.", "category": "general", "role": "Protocol specialist", "focus": "handshake differences", "kb_query": "QUIC handshake 0-RTT", "output_format": "max 5 sentences", "acceptance": ["mentions handshake round trips", "max 5 sentences"]}}]

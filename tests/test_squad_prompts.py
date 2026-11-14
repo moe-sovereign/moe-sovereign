@@ -113,3 +113,9 @@ def test_worker_prompt_keeps_workers_inside_their_own_work_order():
     prompt = build_worker_system_prompt(_spec())
     assert "Do only that work order" in prompt
     assert "never write about their topics" in prompt
+
+
+def test_addendum_keeps_the_planner_off_tool_categories():
+    text = PLANNER_SQUAD_ADDENDUM
+    assert 'ONLY category "general"' in text
+    assert "rules above stay valid" not in text
