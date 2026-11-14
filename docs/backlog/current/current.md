@@ -20,6 +20,7 @@ Last verified: 2026-08-01
 |---|---|---|---|
 | I-1 | [Sovereign SFT and dynamic prompts](I-1-sovereign-sft/initiative.md) | Partial | Dynamic prompt/template generation is implemented; the complete trained Sovereign controller artifact is not validated |
 | I-2 | [Pipeline quality-gate stack](I-2-pipeline-quality-gate/initiative.md) | Partial | Core quality controls are reachable; boundary failure semantics, complex-template E2E, checkpoint/artifact, and full tenancy remain open |
+| I-3 | [Squad mode](I-3-squad-mode/initiative.md) | Partial | Implemented and unit-tested; end-to-end evidence is recorded under `docs/experiments/`. |
 
 ## I-2 epic status
 

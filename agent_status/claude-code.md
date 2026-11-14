@@ -5213,3 +5213,14 @@ Kein klares Gesamtbild bisher — native/Basis schlägt fine-tuned bei den beide
    - Laut ursprünglichem Nutzerauftrag: dieser Open-Weight-Lauf ist die "Messlatte" — danach den Open-Source-Lauf (Spur 1) unter identischen, jetzt gefixten Infra-Bedingungen starten (`cd benchmarks && MOE_RUN_SPUR2=0 MOE_BENCHMARK_NUM_ROUNDS=1 nohup bash run_spur1_and_spur2.sh > results/runner_<ts>.log 2>&1 &`, NICHT `--fresh` falls ein Checkpoint aus dieser Session noch nützliche Spur-2-Daten enthält — ggf. vorher `checkpoint_scientific_benchmark.json` sichern, da `--fresh` ihn verwirft).
    - Danach Experten-Bewertung nachholen: `score_expert_answers.py` und `replay_expert_prompts.py` (siehe `benchmarks/post_run_expert_pipeline.sh`).
 5. **Nicht anfassen während des laufenden Rests:** Orchestrator/mcp-precision nicht neu bauen/starten, keine Templates (`LUMI-G*`/`Open-Weight*`) editieren, `.env` nicht ändern, Modelle auf N04/N02 nicht entladen — sonst genau der Modell-Swap-Bug von vorhin erneut.
+
+## 2026-11-14T02:30:00Z — squad-mode — starting
+Plan / progress:
+- Squad mode (initiative I-3): planner writes work orders with acceptance criteria, small `qwen3.5:9b` workers run in parallel on N02-M60-02..09, a review-only judge returns verdicts, code assembles the answer.
+- Branch `feature/squad-mode`, expected ownership: `services/squad/`, `graph/planner.py`, `graph/expert.py`, `graph/synthesis.py`, `services/routing.py`, `services/inference.py` (judge call parameters), `pipeline/state.py`, `main.py` (stream_response parameter), benchmark harness arms.
+Pre-conditions verified:
+- No other agent lease active on these files; no benchmark process running (checked `ps`, orchestrator log 10 min).
+- SessionMesh was unreachable (connection closed), so no handoff could be read; Git, files and runtime were verified locally instead.
+Notes:
+- Rollback image: `moe-sovereign-orchestrator:pre-squad-20261114`.
+- Test templates are owned templates of the benchmark user (`user-horndev-tmpl-squad-*`), no permission grants were changed.
