@@ -97,10 +97,40 @@ column compares like with like.
   unreviewed worker facts out of the graph is still open (section 5).
 - **Retrieval quality.** The graph mostly returns entity names without facts and some unrelated entities; workers then
   cite irrelevant lines. This is the known term-overlap scoring gap, not changed here.
-- **No quality score.** An independent scorer (not `qwen3.6:35b`) over the scientific benchmark with the new `squad`
-  run order is still to be run.
+- **Quality score:** first measurement in section 6 (small sample, one judge model).
 - **Small samples**, one prompt per type, three revisions across the series; M10 workers and 9b on K80 untested.
 - Web, MCP or math context in the same request sends all worker texts to the regular merger instead of the review.
+
+## 6. Quality benchmark on knowledge-base-only tasks (2026-11-14, revision `a3b00fb7`)
+
+**Method.** Two invented subjects that exist only as seeded graph facts (tenant of the benchmark user, tag-marked,
+removable with `benchmarks/squad_probes/seed_kb_task.py remove`). Arms: `qwen3.5:9b@N02-M60-02` alone, squad template
+(lead `qwen3.6:35b@N04-RTX`, 8 workers with per-order retrieval), `qwen3.6:35b@N04-RTX` alone. 3 rounds per case. Score =
+0.4 x deterministic + 0.6 x judge (`gpt-oss:20b`). The deterministic part is objective: regex over the required values
+(Tarnhalm) or execution of the extracted program in a reference interpreter (Quillon, 10 if the output matches, else 0).
+
+| Case | Arm | Deterministic (0-10) | Judge (0-10) | Mean latency |
+|---|---|---|---|---|
+| Tarnhalm maintenance plan (KB only), 3 rounds | 9b alone | 0.67 | 5.00 | 52 s |
+| | squad | **7.78** (7.33 / 8.0 / 8.0) | 4.33 | 411 s |
+| | 35b alone | 0.22 | 4.00 | 8 s |
+| Quillon program from KB, 3 rounds | all three arms | 0.00 | 3.3 / 2.2 / 4.0 (9b / squad / 35b, over both Quillon cases) | squad 254 s |
+| Quillon, specification in the prompt (reference), 3 rounds | all three arms | 0.00 | | |
+
+**Reading.**
+- Tarnhalm: the squad is the only arm that retrieves and applies the facts (earlier revision `c5675643`: 6.66, now 7.78).
+  The two native arms cannot know the values (deterministic 0.2 to 0.7). The squad needs 411 s against 8 s, so this is
+  a result for tasks that need the knowledge base, not a speed result.
+- Quillon: **no arm passed once, including the 35b with the full specification in the prompt.** Checked by running every
+  answer in the interpreter: errors such as `otherwise when`, `and`, `i divvy 3 remn is 0`, Python-like `function` bodies.
+  The task is therefore too hard for this model size at the stated strictness and does **not discriminate** between the
+  arms. It only shows that the squad's retrieved syntax is not applied correctly by 9b workers.
+- The judge model is unreliable: it gave 5/10 to answers that stated "no values available" and to Python-style programs
+  that the interpreter rejects. Deterministic scores are the trustworthy column.
+
+**Limits.** One case per subject, 3 rounds, one judge model, one revision, facts seeded for the test (no organic graph),
+no confidence intervals. The Tarnhalm squad answers still contain wrong sums in some rounds (checked by the judge
+reasoning, not exhaustively).
 
 ## 5. Next steps
 
