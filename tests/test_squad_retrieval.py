@@ -143,7 +143,7 @@ async def test_expansion_adds_direct_facts_of_hub_entities(monkeypatch):
             return False
 
         async def run(self, cypher, params):
-            self.seen.update(params)
+            self.seen.setdefault('runs', []).append(params)
             return Result([{"name": "Halden-Verfahren 88", "etype": "Verfahren", "facts": ["ANZUGSMOMENT 148 Nm"]}])
 
     class Manager(FakeManager):
@@ -155,5 +155,7 @@ async def test_expansion_adds_direct_facts_of_hub_entities(monkeypatch):
     spec = SquadTaskSpec(id="a", acceptance=["c"], task="Prüfe Kessel-Rotor KR-12")
     text, ids = await fetch_task_context(spec, {"tenant_ids": ["user:x"]}, 2000)
     assert "ANZUGSMOMENT 148 Nm" in text
-    assert Manager.seen["names"] == ["Halden-Verfahren 88"]
-    assert Manager.seen["tenant_ids"] == ["user:x"]
+    runs = Manager.seen["runs"]
+    assert "tokens" in runs[0]  # names of the work order are resolved first
+    assert any(run.get("names") and "Halden-Verfahren 88" in run["names"] for run in runs)
+    assert all(run["tenant_ids"] == ["user:x"] for run in runs)

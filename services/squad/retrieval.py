@@ -38,6 +38,15 @@ _QUERIES_MAX = 3
 _TOKENS_PER_QUERY = 3
 
 
+def entity_tokens(spec: SquadTaskSpec) -> list[str]:
+    """Hyphenated proper names of a work order, in order of appearance, without duplicates."""
+    tokens: list[str] = []
+    for token in _ENTITY_TOKEN.findall(f"{spec.kb_query} {spec.task}"):
+        if token not in tokens:
+            tokens.append(token)
+    return tokens
+
+
 def query_variants(spec: SquadTaskSpec) -> list[str]:
     """Search phrases for one work order.
 
@@ -47,21 +56,18 @@ def query_variants(spec: SquadTaskSpec) -> list[str]:
     ``kb_query`` (or the task text) is used as before.
     """
     base = (spec.kb_query or spec.task).strip()
-    tokens: list[str] = []
-    for token in _ENTITY_TOKEN.findall(f"{spec.kb_query} {spec.task}"):
-        if token not in tokens:
-            tokens.append(token)
+    tokens = entity_tokens(spec)
     if not tokens:
         return [base] if base else []
-    groups = [
+    return [
         " ".join(tokens[i:i + _TOKENS_PER_QUERY])
         for i in range(0, _TOKENS_PER_QUERY * _QUERIES_MAX, _TOKENS_PER_QUERY)
         if tokens[i:i + _TOKENS_PER_QUERY]
     ]
-    return groups
 
 
 _EXPAND_MAX_NAMES = 24
+_EXPAND_ROUNDS = 2
 _EXPAND_MAX_RELATIONS = 8
 
 
@@ -111,6 +117,31 @@ async def expand_neighbours(manager: Any, names: list[str], tenant_ids: list[str
         async for record in result:
             out.append(f"• {record['name']} ({record['etype']}): {' | '.join(record['facts'])}")
     return out
+
+
+async def resolve_entity_names(manager: Any, tokens: list[str], tenant_ids: list[str] | None) -> list[str]:
+    """Entity names that contain one of the tokens (case-insensitive), inside the caller's tenant scope.
+
+    The graph's own term extraction drops short names such as "KR-12" (no word of four letters), so
+    entities named by such a token would never be found through ``query_context``.
+    """
+    driver = getattr(manager, "driver", None)
+    if driver is None or not tokens:
+        return []
+    tenant_filter = "AND (e.tenant_id IN $tenant_ids OR e.tenant_id IS NULL)" if tenant_ids else ""
+    names: list[str] = []
+    async with driver.session() as session:
+        result = await session.run(
+            f"""
+            MATCH (e:Entity)
+            WHERE any(t IN $tokens WHERE toLower(e.name) CONTAINS toLower(t)) {tenant_filter}
+            RETURN e.name AS name LIMIT {_EXPAND_MAX_NAMES}
+            """,
+            {"tokens": tokens, "tenant_ids": tenant_ids or []},
+        )
+        async for record in result:
+            names.append(record["name"])
+    return names
 
 
 def number_context(raw: str, max_chars: int) -> tuple[str, list[str]]:
@@ -167,14 +198,22 @@ async def fetch_task_context(
                 seen.add(text)
                 lines.append(text)
     try:
-        extra = await expand_neighbours(manager, neighbour_names(lines), tenant_ids)
+        seeds = await resolve_entity_names(manager, entity_tokens(spec), tenant_ids)
+        expanded: set[str] = set()
+        names = list(dict.fromkeys(seeds + neighbour_names(lines)))
+        for _ in range(_EXPAND_ROUNDS):
+            names = [n for n in names if n not in expanded][:_EXPAND_MAX_NAMES]
+            if not names:
+                break
+            expanded.update(names)
+            fresh = [
+                line for line in await expand_neighbours(manager, names, tenant_ids) if line not in seen
+            ]
+            seen.update(fresh)
+            lines.extend(fresh)
+            names = neighbour_names(fresh)
     except Exception as exc:  # expansion is an optional refinement of the first-hop context
         logger.warning("squad: neighbour expansion for %s failed: %s", spec.id, exc)
-        extra = []
-    for line in extra:
-        if line not in seen:
-            seen.add(line)
-            lines.append(line)
     raw = "\n".join(lines)
     return number_context(raw or "", max_chars)
 
