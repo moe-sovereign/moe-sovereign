@@ -14,6 +14,25 @@ MIN_BODY_CHARS = 20
 # omit citations, and a forced second pass for that alone would double the work.
 SOFT_FINDING_MARKERS = ("no evidence is cited",)
 
+RESTATE_NGRAM = 5
+RESTATE_MIN_WORDS = 25
+RESTATE_THRESHOLD = 0.5
+
+
+def restated_share(body: str, kb_context: str) -> float:
+    """Share of the result's word 5-grams that also occur verbatim in the knowledge context.
+
+    A result that mostly copies the context recites it instead of applying it to the work order.
+    Numbers and names quoted inside an own sentence barely move this share.
+    """
+    words = re.findall(r"\w+", (body or "").lower())
+    if len(words) < RESTATE_MIN_WORDS:
+        return 0.0
+    context = re.findall(r"\w+", (kb_context or "").lower())
+    grams = {tuple(context[i:i + RESTATE_NGRAM]) for i in range(len(context) - RESTATE_NGRAM + 1)}
+    mine = [tuple(words[i:i + RESTATE_NGRAM]) for i in range(len(words) - RESTATE_NGRAM + 1)]
+    return sum(1 for g in mine if g in grams) / len(mine) if mine else 0.0
+
 
 def is_blocking(finding: str) -> bool:
     """True when a pre-check finding must trigger a rework of the work order."""
@@ -25,6 +44,7 @@ def precheck_result(
     result: SquadWorkerResult | None,
     known_evidence_ids: set[str],
     question: str = "",
+    kb_context: str = "",
 ) -> list[str]:
     """Return findings for one result; an empty list means the result passed."""
     if result is None:
@@ -36,6 +56,10 @@ def precheck_result(
         findings.append("result is empty or shorter than 20 characters")
     if _CJK_RE.search(result.body) and not _CJK_RE.search(question):
         findings.append("contains characters of a foreign writing system (CJK) in a non-CJK answer")
+    if kb_context and restated_share(result.body, kb_context) >= RESTATE_THRESHOLD:
+        findings.append(
+            "restates the knowledge context instead of applying it to the work order (derive the result for the case)"
+        )
     cited = set()
     for line in [result.body, *result.evidence]:
         cited.update(EVIDENCE_ID_RE.findall(line))

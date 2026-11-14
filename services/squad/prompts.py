@@ -26,6 +26,9 @@ Split the request into up to {max_workers} independent work orders that small wo
 - If the request limits where values may come from (for example "only values from the knowledge base"), repeat that
   limit in every work order that needs such values.
 - Workers must not write an introduction or a conclusion. A reviewer assembles the parts.
+- Every work order must produce a DELIVERABLE of the final answer (a computed result, a plan step, a program, a
+  decision). Never write look-up orders such as "research X" or "find out Y": the worker receives the knowledge
+  itself and must APPLY it to the concrete case (inputs, numbers, constraints) named in the order.
 - Do not split when the request has only one part. Never create overlapping work orders.
 - Use ONLY category "general". Do not create precision_tools or research tasks: the workers have no tools, so a
   work order that needs a calculation states the numbers and lets the worker compute it step by step.
@@ -53,6 +56,12 @@ def build_worker_system_prompt(spec: SquadTaskSpec) -> str:
     parts.append(
         "Do not write an introduction, a conclusion or remarks about the team. "
         "A reviewer assembles all parts afterwards."
+    )
+    parts.append(
+        "The KNOWLEDGE CONTEXT is reference material, not the answer. Interpret it and APPLY it to the concrete "
+        "case of the work order: derive the result (calculate with the given numbers, write the requested "
+        "program or plan, decide). Never restate, list or explain the context like a tutorial; use only the "
+        "parts you need and state the outcome for this case."
     )
     parts.append(
         "Use the KNOWLEDGE CONTEXT of the work order first and cite the [K<n>] ids of the lines you "
@@ -92,8 +101,9 @@ def build_worker_task_text(spec: SquadTaskSpec, kb_context: str, question: str =
         text += "\n\n[KNOWLEDGE CONTEXT]\n(none retrieved - state in EVIDENCE that nothing was cited)"
     # Small models weigh the user message more than the system prompt, so the rule is repeated here.
     text += (
-        "\n\n[REMINDER] If the knowledge context does not cover this work order, answer it from your "
-        "general knowledge anyway. Write 'STATUS: blocked' only if the work order cannot be done at all."
+        "\n\n[REMINDER] Apply the knowledge context to this concrete work order instead of repeating it. "
+        "If it does not cover the order, answer from your general knowledge anyway (unless the order limits "
+        "you to the context). Write 'STATUS: blocked' only if the work order cannot be done at all."
     )
     return text
 

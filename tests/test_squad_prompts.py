@@ -91,7 +91,7 @@ def test_worker_task_text_repeats_the_no_block_rule_for_small_models():
     for context in ("", "[K1] unrelated fact"):
         text = build_worker_task_text(_spec(), context)
         assert text.rstrip().endswith("only if the work order cannot be done at all.")
-        assert "answer it from your general knowledge anyway" in text
+        assert "answer from your general knowledge anyway" in text
 
 
 def test_worker_text_names_the_language_but_never_quotes_the_request():
@@ -119,3 +119,14 @@ def test_addendum_keeps_the_planner_off_tool_categories():
     text = PLANNER_SQUAD_ADDENDUM
     assert 'ONLY category "general"' in text
     assert "rules above stay valid" not in text
+
+
+def test_workers_and_planner_are_told_to_apply_knowledge_not_recite_it():
+    from services.squad.contracts import SquadTaskSpec
+    from services.squad.prompts import build_worker_system_prompt, build_worker_task_text
+
+    spec = SquadTaskSpec(id="a", task="compute the due hours", acceptance=["c"])
+    assert "APPLY it" in build_worker_system_prompt(spec)
+    assert "tutorial" in build_worker_system_prompt(spec)
+    assert "Apply the knowledge context" in build_worker_task_text(spec, "[K1] x")
+    assert "DELIVERABLE" in PLANNER_SQUAD_ADDENDUM and "look-up orders" in PLANNER_SQUAD_ADDENDUM

@@ -772,13 +772,32 @@ def deterministic_score(response: str, scoring_cfg: Dict[str, Any], expected_ans
         return numeric_tolerance_score(
             response, expected_answer, float(scoring_cfg.get("tolerance_pct") or 0.5)
         )
+    interpreter_name = scoring_cfg.get("interpreter")
+    if interpreter_name:
+        # Executable check: run the program of the answer in a reference interpreter. Used for invented
+        # languages that exist only in the knowledge base (benchmarks/squad_probes/quillon.py).
+        try:
+            import importlib.util as _ilu
+            _spec = _ilu.spec_from_file_location(
+                f"squad_{interpreter_name}", BASE_DIR / "squad_probes" / f"{interpreter_name}.py"
+            )
+            _module = _ilu.module_from_spec(_spec)
+            _spec.loader.exec_module(_module)
+            outcome = _module.check(response, [str(x) for x in scoring_cfg.get("expected_output", [])])
+        except (OSError, ImportError, AttributeError) as exc:
+            logger.error("interpreter %s unavailable: %s", interpreter_name, exc)
+            return 0.0
+        return 10.0 if outcome["ok"] else 0.0
     res_lower = response.lower()
     req_kws = scoring_cfg.get("required_keywords") or scoring_cfg.get("turn3_required_keywords") or []
-    if not req_kws:
+    req_patterns = scoring_cfg.get("required_patterns") or []
+    total = len(req_kws) + len(req_patterns)
+    if not total:
         return 10.0
 
     found = sum(1 for kw in req_kws if kw.lower() in res_lower)
-    return round((found / len(req_kws)) * 10.0, 2)
+    found += sum(1 for pat in req_patterns if re.search(pat, response, re.IGNORECASE | re.DOTALL))
+    return round((found / total) * 10.0, 2)
 
 
 # ---------------------------------------------------------------------------

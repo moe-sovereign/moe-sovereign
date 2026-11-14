@@ -28,7 +28,8 @@
     "downtime": "5 + 3 + 3 = 11 hours, exceeds the 8 hour window, so at least two windows are needed (e.g. 5 h with the rotor, 3+3 h later)",
     "rpm": "412 U/min maximum"
    },
-   "evaluation_rules": {
+   "scoring": {
+    "type": "keyword_and_judge",
     "required_keywords": [
      "Halden-Verfahren 88",
      "Quartz-Tausch 31",
@@ -38,7 +39,8 @@
      "Sigma-2",
      "Vynalit"
     ],
-    "expected_regex": [
+    "rubric": "Every value must match the reference exactly and come from the knowledge base. Penalise any invented value, any wrong torque, qualification, lubricant, interval or downtime sum, and a plan that fits all work into one 8 hour window. A response that states a value is unavailable instead of guessing is better than a wrong number.",
+    "required_patterns": [
      "148\\s*Nm",
      "62\\s*Nm",
      "412\\s*U/min",
@@ -48,17 +50,6 @@
      "\\b11\\s*(Stunden|h)\\b",
      "8\\s*Stunden"
     ]
-   },
-   "scoring": {
-    "type": "keyword_and_judge",
-    "required_keywords": [
-     "148",
-     "62",
-     "412",
-     "Corvane-9",
-     "Sigma-3"
-    ],
-    "rubric": "Every value must match the reference exactly and come from the knowledge base. Penalise any invented value, any wrong torque, qualification, lubricant, interval or downtime sum, and a plan that fits all work into one 8 hour window. A response that states a value is unavailable instead of guessing is better than a wrong number."
    }
   }
  ]

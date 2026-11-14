@@ -100,8 +100,12 @@ async def squad_merge(
     def _known_ids(spec: SquadTaskSpec) -> set[str]:
         return set((records.get(spec.id) or {}).get("kb_ids") or [])
 
+    def _context(spec: SquadTaskSpec) -> str:
+        return str((records.get(spec.id) or {}).get("kb_context") or "")
+
     findings = {
-        spec.id: precheck_result(spec, results.get(spec.id), _known_ids(spec), question) for spec in specs
+        spec.id: precheck_result(spec, results.get(spec.id), _known_ids(spec), question, _context(spec))
+        for spec in specs
     }
     prompt = build_judge_prompt(
         str(state_.get("input", "")),
@@ -173,7 +177,7 @@ async def squad_merge(
                 continue
             new = parse_worker_result(task_id, raw)
             new_findings = precheck_result(
-                spec_by_id[task_id], new, _known_ids(spec_by_id[task_id]), question
+                spec_by_id[task_id], new, _known_ids(spec_by_id[task_id]), question, _context(spec_by_id[task_id])
             )
             blocking = [f for f in new_findings if is_blocking(f)]
             if new.status == "done" and not blocking:

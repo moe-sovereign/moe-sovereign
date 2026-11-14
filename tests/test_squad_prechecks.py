@@ -68,3 +68,22 @@ def test_foreign_script_in_a_non_cjk_answer_is_a_blocking_finding():
 def test_cjk_is_fine_when_the_question_itself_is_cjk():
     body = "TCP 使用三次握手，而 QUIC 减少了往返次数。"
     assert precheck_result(_spec(), _res(body=body, evidence=[]), set(), question="比较 TCP 和 QUIC。") == []
+
+
+def test_a_result_that_recites_the_context_is_flagged_but_an_applied_one_is_not():
+    context = (
+        "• Halden-Verfahren 88 (Verfahren): ANZUGSMOMENT 148 Nm | BENOETIGT_QUALIFIKATION Zertifikat Sigma-3 | "
+        "STILLSTAND 5 Stunden | Quartz-Tausch 31 (Verfahren): ANZUGSMOMENT 62 Nm | STILLSTAND 3 Stunden"
+    )
+    recited = (
+        "Halden-Verfahren 88 (Verfahren): ANZUGSMOMENT 148 Nm | BENOETIGT_QUALIFIKATION Zertifikat Sigma-3 | "
+        "STILLSTAND 5 Stunden | Quartz-Tausch 31 (Verfahren): ANZUGSMOMENT 62 Nm | STILLSTAND 3 Stunden und so weiter"
+    )
+    applied = (
+        "Der Kessel-Rotor ist nach 80 Betriebsstunden fällig, weil sein Intervall 1730 beträgt und er bei 1650 steht. "
+        "Er wird mit 148 Nm angezogen, der Techniker braucht Sigma-3, und die Anlage steht dafür 5 Stunden still."
+    )
+    spec = _spec()
+    assert any("restates" in f for f in precheck_result(spec, _res(body=recited), set(), "", context))
+    assert not any("restates" in f for f in precheck_result(spec, _res(body=applied), set(), "", context))
+    assert not any("restates" in f for f in precheck_result(spec, _res(body=recited), set(), "", ""))

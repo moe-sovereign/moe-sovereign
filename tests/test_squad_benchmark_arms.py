@@ -72,3 +72,13 @@ async def test_native_query_keeps_an_explicit_node(monkeypatch):
     await bench.query_native_ollama(None, "qwen3.5:9b@N02-M60-02", [])
     await bench.query_native_ollama(None, "qwen3.6:35b", [])
     assert seen == ["qwen3.5:9b@N02-M60-02", f"qwen3.6:35b@{bench.JUDGE_NODE}"]
+
+
+def test_deterministic_score_runs_the_interpreter_and_regex_patterns(monkeypatch):
+    bench = _load(monkeypatch)
+    cfg = {"interpreter": "quillon", "expected_output": ["1", "2"]}
+    assert bench.deterministic_score("```\ncycle i from 1 until 3 << shout(i)! >>\n```", cfg) == 10.0
+    assert bench.deterministic_score("for i in range(1, 3): print(i)", cfg) == 0.0
+    patterns = {"required_keywords": ["Sigma-3"], "required_patterns": [r"\b80\s*(Betriebsstunden|h)"]}
+    assert bench.deterministic_score("Sigma-3 nach 80 Betriebsstunden", patterns) == 10.0
+    assert bench.deterministic_score("Sigma-3 nach 300 Betriebsstunden", patterns) == 5.0
