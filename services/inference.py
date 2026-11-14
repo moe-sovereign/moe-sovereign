@@ -733,6 +733,7 @@ def _url_api_type(url: str) -> str:
 async def _invoke_judge_with_retry(
     state: "AgentState", prompt: str, max_retries: int = 3, temperature: float | None = None,
     repeat_penalty: float | None = None, repeat_last_n: int | None = None,
+    max_output_tokens: int | None = None, think: bool | None = None,
 ):
     """Invoke the judge LLM with retry logic for empty/failed responses.
     On failure: waits 5s (model reload time), re-discovers the node, retries.
@@ -751,6 +752,10 @@ async def _invoke_judge_with_retry(
     response off mid code-fence). Left unset (Ollama defaults) for callers
     that don't pass them, to avoid changing behavior for stages that never
     exhibited this failure mode.
+
+    max_output_tokens: when set, lowers the output cap for this call (never raises it above the
+    configured judge limit). think: when set, overrides JUDGE_THINKING_ENABLED for this call.
+    The squad-mode review uses both to keep the verdict short and free of hidden reasoning.
     """
     from types import SimpleNamespace as _NS
     last_error = None
@@ -786,6 +791,8 @@ async def _invoke_judge_with_retry(
                     state,
                     MAX_JUDGE_TOKENS,
                 )
+                if max_output_tokens is not None and max_output_tokens > 0:
+                    _judge_output_limit = min(_judge_output_limit, int(max_output_tokens))
                 _ctx = adaptive_context_window(
                     _ctx,
                     prompt,
@@ -831,7 +838,7 @@ async def _invoke_judge_with_retry(
                 _opts: dict = {}
                 if _ctx > 0:
                     _opts["num_ctx"] = _ctx
-                if MAX_JUDGE_TOKENS > 0:
+                if MAX_JUDGE_TOKENS > 0 or (max_output_tokens is not None and max_output_tokens > 0):
                     _opts["num_predict"] = _judge_output_limit
                 if temperature is not None:
                     _opts["temperature"] = temperature
@@ -843,7 +850,7 @@ async def _invoke_judge_with_retry(
                     "model":      _jm,
                     "messages":   _judge_messages(prompt),
                     "stream":     False,
-                    "think":      JUDGE_THINKING_ENABLED,
+                    "think":      JUDGE_THINKING_ENABLED if think is None else bool(think),
                     "keep_alive": _DEFAULT_OLLAMA_KEEP_ALIVE,
                 }
                 _payload["stream"] = enforce_streaming_capability(
@@ -897,12 +904,10 @@ async def _invoke_judge_with_retry(
             else:
                 # Non-Ollama path (AIHUB, cloud providers): use LangChain ChatOpenAI
                 llm = await _get_judge_llm(state)
-                llm = llm.bind(
-                    max_tokens=bounded_output_tokens(
-                        state,
-                        MAX_JUDGE_TOKENS,
-                    )
-                )
+                _cloud_limit = bounded_output_tokens(state, MAX_JUDGE_TOKENS)
+                if max_output_tokens is not None and max_output_tokens > 0:
+                    _cloud_limit = min(_cloud_limit, int(max_output_tokens))
+                llm = llm.bind(max_tokens=_cloud_limit)
                 if temperature is not None:
                     llm = llm.bind(temperature=temperature)
                 res, _ = await _invoke_llm_with_fallback(

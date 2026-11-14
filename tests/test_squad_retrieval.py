@@ -1,0 +1,86 @@
+import asyncio
+import time
+
+import pytest
+
+import state as runtime_state
+from services.squad.contracts import SquadTaskSpec
+from services.squad.retrieval import fetch_task_context, make_context_fetcher, number_context
+
+
+def _spec(kb_query: str = "entropy") -> SquadTaskSpec:
+    return SquadTaskSpec(id="a", task="explain entropy", kb_query=kb_query, acceptance=["c"])
+
+
+class FakeManager:
+    def __init__(self, text: str = "", delay: float = 0.0, fail: bool = False):
+        self.text, self.delay, self.fail = text, delay, fail
+        self.calls: list[dict] = []
+
+    async def query_context(self, query, categories=None, max_hops=2, tenant_ids=None):
+        self.calls.append({"query": query, "categories": categories, "tenant_ids": tenant_ids})
+        if self.fail:
+            raise RuntimeError("neo4j down")
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        return self.text
+
+
+def test_numbering_skips_blank_lines_and_assigns_ids():
+    text, ids = number_context("Entity: A\n\n  \nEntity: B", 1000)
+    assert text == "[K1] Entity: A\n[K2] Entity: B"
+    assert ids == ["K1", "K2"]
+
+
+def test_numbering_is_cut_at_max_chars():
+    raw = "\n".join(f"fact number {i}" for i in range(100))
+    text, ids = number_context(raw, 120)
+    assert len(text) <= 120
+    assert 0 < len(ids) < 100
+    assert text.count("[K") == len(ids)
+
+
+@pytest.mark.asyncio
+async def test_tenant_ids_are_passed_exactly_and_never_invented(monkeypatch):
+    manager = FakeManager("Entity: Entropy (concept) confidence=0.9")
+    monkeypatch.setattr(runtime_state, "graph_manager", manager, raising=False)
+    text, ids = await fetch_task_context(_spec(), {"tenant_ids": ["user:42"]}, 1000)
+    assert manager.calls[0]["tenant_ids"] == ["user:42"]
+    assert manager.calls[0]["query"] == "entropy"
+    assert ids == ["K1"]
+    assert text.startswith("[K1] Entity: Entropy")
+
+    manager.calls.clear()
+    await fetch_task_context(_spec(), {}, 1000)
+    assert manager.calls[0]["tenant_ids"] is None
+
+
+@pytest.mark.asyncio
+async def test_no_graph_manager_returns_empty(monkeypatch):
+    monkeypatch.setattr(runtime_state, "graph_manager", None, raising=False)
+    assert await fetch_task_context(_spec(), {}, 1000) == ("", [])
+
+
+@pytest.mark.asyncio
+async def test_failure_degrades_to_empty(monkeypatch):
+    monkeypatch.setattr(runtime_state, "graph_manager", FakeManager(fail=True), raising=False)
+    assert await fetch_task_context(_spec(), {}, 1000) == ("", [])
+
+
+@pytest.mark.asyncio
+async def test_deadline_timeout_degrades_to_empty(monkeypatch):
+    monkeypatch.setattr(runtime_state, "graph_manager", FakeManager("x", delay=5.0), raising=False)
+    state_ = {"request_deadline_monotonic": time.monotonic() + 0.3}
+    started = time.monotonic()
+    assert await fetch_task_context(_spec(), state_, 1000) == ("", [])
+    assert time.monotonic() - started < 2.0
+
+
+@pytest.mark.asyncio
+async def test_fetcher_factory_uses_configured_limit(monkeypatch):
+    raw = "\n".join(f"fact number {i}" for i in range(50))
+    monkeypatch.setattr(runtime_state, "graph_manager", FakeManager(raw), raising=False)
+    fetch = make_context_fetcher(max_chars=100)
+    text, ids = await fetch(_spec(), {})
+    assert len(text) <= 100
+    assert ids

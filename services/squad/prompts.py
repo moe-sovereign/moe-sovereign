@@ -1,0 +1,126 @@
+"""Prompt builders for squad mode. Pure string functions, no I/O."""
+
+from __future__ import annotations
+
+from typing import Mapping, Sequence
+
+from services.squad.contracts import SquadTaskSpec, SquadWorkerResult
+
+WORKER_BODY_JUDGE_LIMIT = 6000
+
+PLANNER_SQUAD_ADDENDUM = """
+
+SQUAD MODE (this overrides the MULTI-DISCIPLINARY CO-EVALUATION rule above).
+Split the request into up to {max_workers} independent work orders that small worker models execute in parallel.
+- Use category "general" for every work order that needs a language model.
+- Every work order MUST add these fields:
+  "role" (the specialist perspective, e.g. "Network engineer"),
+  "focus" (what to concentrate on, one sentence),
+  "kb_query" (a short search phrase for the knowledge base),
+  "output_format" (exact shape of the answer, e.g. "3 bullet points, German"),
+  "acceptance" (1-5 short, checkable criteria a reviewer can verify without solving the task).
+- A worker sees ONLY its own work order. Put every needed fact, constraint, name and interface into "task".
+- Workers must not write an introduction or a conclusion. A reviewer assembles the parts.
+- Do not split when the request has only one part. Never create overlapping work orders.
+- The precision_tools and research rules above stay valid.
+Example:
+[{{"id": "a", "task": "Explain how TCP slow start works and name its two phases.", "category": "general", "role": "Network engineer", "focus": "congestion control basics", "kb_query": "TCP slow start congestion avoidance", "output_format": "max 5 sentences", "acceptance": ["names slow start and congestion avoidance", "max 5 sentences"]}},
+ {{"id": "b", "task": "Explain how QUIC differs from TCP in connection setup.", "category": "general", "role": "Protocol specialist", "focus": "handshake differences", "kb_query": "QUIC handshake 0-RTT", "output_format": "max 5 sentences", "acceptance": ["mentions handshake round trips", "max 5 sentences"]}}]
+"""
+
+
+def build_worker_system_prompt(spec: SquadTaskSpec) -> str:
+    """System prompt of one worker: role, focus, format and the answer protocol."""
+    parts = [
+        f"You are a {spec.role} working as one member of a team on a larger request.",
+        "You receive exactly one work order. Do only that work order, nothing else.",
+    ]
+    if spec.focus:
+        parts.append(f"Focus: {spec.focus}")
+    if spec.output_format:
+        parts.append(f"Required output format: {spec.output_format}")
+    parts.append(
+        "Do not write an introduction, a conclusion or remarks about the team. "
+        "A reviewer assembles all parts afterwards."
+    )
+    parts.append(
+        "Use the KNOWLEDGE CONTEXT of the work order as your primary source and cite it "
+        "with its [K<n>] ids. Do not invent sources."
+    )
+    parts.append(
+        "Answer in exactly this format:\n"
+        "STATUS: done | blocked\n"
+        "RESULT:\n"
+        "<your result>\n"
+        "EVIDENCE:\n"
+        "- [K<n>] <short quote from the knowledge context that supports a claim>\n"
+        "If the work order cannot be completed, answer 'STATUS: blocked' followed by one line "
+        "with the reason. Do not guess."
+    )
+    return "\n\n".join(parts)
+
+
+def build_worker_task_text(spec: SquadTaskSpec, kb_context: str) -> str:
+    """User message of one worker: the order, numbered criteria and KB context."""
+    criteria = "\n".join(f"{i}. {c}" for i, c in enumerate(spec.acceptance, start=1))
+    text = (
+        f"[WORK ORDER {spec.id}]\n{spec.task}\n\n"
+        f"[ACCEPTANCE CRITERIA - the reviewer checks exactly these]\n{criteria}"
+    )
+    context = (kb_context or "").strip()
+    if context:
+        text += f"\n\n[KNOWLEDGE CONTEXT]\n{context}"
+    else:
+        text += "\n\n[KNOWLEDGE CONTEXT]\n(none retrieved - state in EVIDENCE that nothing was cited)"
+    return text
+
+
+def build_judge_prompt(
+    question: str,
+    specs: Sequence[SquadTaskSpec],
+    results: Sequence[SquadWorkerResult],
+    precheck_notes: Mapping[str, Sequence[str]],
+) -> str:
+    """Review-only judge prompt. The judge returns verdicts, never a solution."""
+    by_id = {r.task_id: r for r in results}
+    blocks: list[str] = []
+    for spec in specs:
+        res = by_id.get(spec.id)
+        criteria = "\n".join(f"  {i}. {c}" for i, c in enumerate(spec.acceptance, start=1))
+        if res is None:
+            body = "(no result)"
+        elif res.status == "blocked":
+            body = f"(worker blocked: {res.blocked_reason})"
+        else:
+            body = res.body[:WORKER_BODY_JUDGE_LIMIT]
+        evidence = "\n".join(f"  - {e}" for e in (res.evidence if res else [])) or "  (none)"
+        notes = "; ".join(precheck_notes.get(spec.id, ())) or "none"
+        blocks.append(
+            f"### WORK ORDER {spec.id} (role: {spec.role})\n"
+            f"Task: {spec.task}\n"
+            f"Acceptance criteria:\n{criteria}\n"
+            f"Automatic pre-check findings: {notes}\n"
+            f"Worker result:\n{body}\n"
+            f"Worker evidence:\n{evidence}"
+        )
+    ids = ", ".join(spec.id for spec in specs)
+    return (
+        "You are an acceptance reviewer, not an author.\n"
+        "Do not solve the tasks. Do not rewrite or improve results. "
+        "Check each worker result only against its numbered acceptance criteria and its evidence, "
+        "and check that the result is plausible for the original question.\n\n"
+        f"ORIGINAL QUESTION:\n{question}\n\n"
+        + "\n\n".join(blocks)
+        + "\n\nAnswer with ONE JSON object and nothing else:\n"
+        '{"verdicts": [{"id": "<work order id>", "verdict": "ok" | "fix" | "redo", '
+        '"failed": [<numbers of violated criteria>], "reason": "<max 25 words>"}],\n'
+        ' "order": [<work order ids in the best reading order>],\n'
+        ' "intro": "<optional 1-2 sentence opening, max 80 words>",\n'
+        ' "bridges": {"<id>": "<optional one-sentence transition placed before that part>"},\n'
+        ' "outro": "<optional closing sentence, max 60 words>"}\n'
+        f"There must be exactly one verdict for each of: {ids}.\n"
+        "Use 'ok' when the criteria are met and the content is plausible. "
+        "Use 'fix' for a small defect a worker can repair when told about it. "
+        "Use 'redo' when the result is unusable or contradicts the question. "
+        "Never put result text of a work order into the JSON."
+    )

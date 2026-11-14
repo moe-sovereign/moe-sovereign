@@ -162,6 +162,7 @@ for _h in logging.getLogger().handlers:
 logger = logging.getLogger("MOE-SOVEREIGN")
 
 import state
+from services.squad.template import squad_state_fields
 from prompts import (
     SYNTHESIS_PERSISTENCE_INSTRUCTION,
     PROVENANCE_INSTRUCTION,
@@ -1910,7 +1911,8 @@ async def stream_response(user_input: str, chat_id: str, mode: str = "default",
                           no_cache: bool = False,
                           client_max_output_tokens: int = 0,
                           local_only: bool = False,
-                          query_embedding: Optional[List[float]] = None):
+                          query_embedding: Optional[List[float]] = None,
+                          squad: Optional[dict] = None):
     from services.helpers import current_chat_id
     current_chat_id.set(chat_id)
     _deregistered = False
@@ -1961,6 +1963,7 @@ async def stream_response(user_input: str, chat_id: str, mode: str = "default",
                  "local_only_routing": local_only,
                  "planner_prompt": planner_prompt or "",
                  "judge_prompt":   judge_prompt or "",
+                 **squad_state_fields(squad),
                  "judge_model_override":   judge_model_override or "",
                  "judge_url_override":     judge_url_override or "",
                  "judge_token_override":   judge_token_override or "",

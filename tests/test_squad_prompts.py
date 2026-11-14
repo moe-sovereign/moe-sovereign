@@ -1,0 +1,71 @@
+from services.squad.contracts import SquadTaskSpec, SquadWorkerResult
+from services.squad.prompts import (
+    PLANNER_SQUAD_ADDENDUM,
+    build_judge_prompt,
+    build_worker_system_prompt,
+    build_worker_task_text,
+)
+
+
+def _spec(task_id: str = "a") -> SquadTaskSpec:
+    return SquadTaskSpec(
+        id=task_id,
+        task="Explain TCP slow start.",
+        role="Network engineer",
+        focus="congestion control",
+        output_format="max 5 sentences",
+        acceptance=["names slow start", "max 5 sentences"],
+    )
+
+
+def test_addendum_formats_with_max_workers():
+    text = PLANNER_SQUAD_ADDENDUM.format(max_workers=8)
+    assert "up to 8 independent work orders" in text
+    assert '"acceptance"' in text
+
+
+def test_worker_prompt_carries_role_format_and_protocol():
+    prompt = build_worker_system_prompt(_spec())
+    assert "Network engineer" in prompt
+    assert "max 5 sentences" in prompt
+    assert "STATUS: done | blocked" in prompt
+    assert "EVIDENCE:" in prompt
+    assert "Do not guess" in prompt
+
+
+def test_worker_task_text_lists_every_criterion_and_context():
+    text = build_worker_task_text(_spec(), "[K1] slow start doubles the window")
+    assert "1. names slow start" in text
+    assert "2. max 5 sentences" in text
+    assert "[K1] slow start doubles the window" in text
+
+
+def test_worker_task_text_without_context_says_so():
+    assert "none retrieved" in build_worker_task_text(_spec(), "")
+
+
+def test_judge_prompt_is_review_only():
+    spec = _spec()
+    result = SquadWorkerResult(task_id="a", body="Slow start doubles cwnd.", evidence=["[K1] x"])
+    prompt = build_judge_prompt("How does TCP work?", [spec], [result], {"a": ["no evidence"]})
+    assert "Do not solve the tasks" in prompt
+    assert "Do not rewrite" in prompt
+    assert "names slow start" in prompt
+    assert "no evidence" in prompt
+    assert "Synthesize" not in prompt
+    assert "complete answer" not in prompt
+
+
+def test_judge_prompt_truncates_long_bodies():
+    spec = _spec()
+    result = SquadWorkerResult(task_id="a", body="x" * 20000)
+    prompt = build_judge_prompt("q", [spec], [result], {})
+    assert prompt.count("x") <= 6000 + 50
+
+
+def test_judge_prompt_marks_blocked_and_missing_workers():
+    specs = [_spec("a"), _spec("b")]
+    blocked = SquadWorkerResult(task_id="a", status="blocked", blocked_reason="no schema")
+    prompt = build_judge_prompt("q", specs, [blocked], {})
+    assert "worker blocked: no schema" in prompt
+    assert "(no result)" in prompt
