@@ -83,5 +83,25 @@ def test_judge_prompt_keeps_internal_process_out_of_the_user_visible_texts():
 
 def test_worker_prompt_demands_the_language_of_the_work_order():
     prompt = build_worker_system_prompt(_spec())
-    assert "language of the work order" in prompt
+    assert "language of the USER REQUEST" in prompt
     assert "never mix writing systems" in prompt
+
+
+def test_worker_task_text_repeats_the_no_block_rule_for_small_models():
+    for context in ("", "[K1] unrelated fact"):
+        text = build_worker_task_text(_spec(), context)
+        assert text.rstrip().endswith("only if the work order cannot be done at all.")
+        assert "answer it from your general knowledge anyway" in text
+
+
+def test_worker_text_carries_the_user_request_as_language_reference():
+    text = build_worker_task_text(_spec(), "", "Erkläre bitte, wie Scheduling funktioniert.")
+    assert "[USER REQUEST - write your result in the language of this text]" in text
+    assert "Erkläre bitte, wie Scheduling funktioniert." in text
+    assert "[USER REQUEST" not in build_worker_task_text(_spec(), "", "")
+
+
+def test_planner_addendum_requires_the_language_of_the_request():
+    text = PLANNER_SQUAD_ADDENDUM.format(max_workers=4)
+    assert "in the language of the user's request" in text
+    assert '"German, max 5 sentences"' in text

@@ -35,9 +35,10 @@ def build_rework_task_text(
     kb_context: str,
     feedback: str,
     previous_body: str,
+    question: str = "",
 ) -> str:
     """Work order text plus reviewer feedback (and the previous answer for a fix)."""
-    text = build_worker_task_text(spec, kb_context)
+    text = build_worker_task_text(spec, kb_context, question)
     if previous_body.strip():
         text += f"\n\n[YOUR PREVIOUS ANSWER]\n{previous_body.strip()[:6000]}"
     text += f"\n\n[REVIEWER FEEDBACK - fix exactly this]\n{feedback.strip()}"
@@ -115,7 +116,9 @@ async def rework_worker(
                 {"role": "system", "content": build_worker_system_prompt(spec) + CORRECTION_ROUND_RULE},
                 {
                     "role": "user",
-                    "content": build_rework_task_text(spec, kb_context, feedback, previous_body),
+                    "content": build_rework_task_text(
+                        spec, kb_context, feedback, previous_body, str(state_.get("input", ""))
+                    ),
                 },
             ],
             "stream": False,

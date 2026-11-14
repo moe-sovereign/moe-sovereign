@@ -55,7 +55,7 @@ async def run_squad_task(
             _squad_worker=True,
         )
         item = dict(task)
-        item["task"] = build_worker_task_text(spec, kb_context)
+        item["task"] = build_worker_task_text(spec, kb_context, str(state_.get("input", "")))
         started = time.monotonic()
         result = await run_single(cfg, item, idx, 0)
         seconds = round(time.monotonic() - started, 2)

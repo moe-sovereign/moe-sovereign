@@ -19,6 +19,8 @@ Split the request into up to {max_workers} independent work orders that small wo
   "kb_query" (a short search phrase for the knowledge base),
   "output_format" (exact shape of the answer, e.g. "3 bullet points, German"),
   "acceptance" (1-5 short, checkable criteria a reviewer can verify without solving the task).
+- Write every field of every work order in the language of the user's request and name the answer language
+  in "output_format" (for example "German, max 5 sentences").
 - A worker sees ONLY its own work order. Put every needed fact, constraint, name and interface into "task".
 - Workers must not write an introduction or a conclusion. A reviewer assembles the parts.
 - Do not split when the request has only one part. Never create overlapping work orders.
@@ -40,7 +42,7 @@ def build_worker_system_prompt(spec: SquadTaskSpec) -> str:
     if spec.output_format:
         parts.append(f"Required output format: {spec.output_format}")
     parts.append(
-        "Write the RESULT in the language of the work order (the text under [WORK ORDER]). "
+        "Write the RESULT in the language of the USER REQUEST shown in the work order. "
         "Never switch language and never mix writing systems."
     )
     parts.append(
@@ -66,18 +68,28 @@ def build_worker_system_prompt(spec: SquadTaskSpec) -> str:
     return "\n\n".join(parts)
 
 
-def build_worker_task_text(spec: SquadTaskSpec, kb_context: str) -> str:
+def build_worker_task_text(spec: SquadTaskSpec, kb_context: str, question: str = "") -> str:
     """User message of one worker: the order, numbered criteria and KB context."""
     criteria = "\n".join(f"{i}. {c}" for i, c in enumerate(spec.acceptance, start=1))
     text = (
         f"[WORK ORDER {spec.id}]\n{spec.task}\n\n"
         f"[ACCEPTANCE CRITERIA - the reviewer checks exactly these]\n{criteria}"
     )
+    reference = (question or "").strip()[:300]
+    if reference:
+        text += (
+            f"\n\n[USER REQUEST - write your result in the language of this text]\n{reference}"
+        )
     context = (kb_context or "").strip()
     if context:
         text += f"\n\n[KNOWLEDGE CONTEXT]\n{context}"
     else:
         text += "\n\n[KNOWLEDGE CONTEXT]\n(none retrieved - state in EVIDENCE that nothing was cited)"
+    # Small models weigh the user message more than the system prompt, so the rule is repeated here.
+    text += (
+        "\n\n[REMINDER] If the knowledge context does not cover this work order, answer it from your "
+        "general knowledge anyway. Write 'STATUS: blocked' only if the work order cannot be done at all."
+    )
     return text
 
 
