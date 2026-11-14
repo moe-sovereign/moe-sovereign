@@ -84,3 +84,24 @@ async def test_fetcher_factory_uses_configured_limit(monkeypatch):
     text, ids = await fetch(_spec(), {})
     assert len(text) <= 100
     assert ids
+
+
+def test_entity_names_are_searched_in_groups_instead_of_the_leading_sentence():
+    from services.squad.retrieval import query_variants
+
+    spec = SquadTaskSpec(
+        id="a", acceptance=["c"], kb_query="",
+        task="Recherchiere die Intervalle für den Kessel-Rotor KR-12, den Dichtring Orsted-D4 und die Lagerschale Brenner-L2.",
+    )
+    assert query_variants(spec) == ["Kessel-Rotor KR-12 Orsted-D4", "Brenner-L2"]
+    assert query_variants(_spec("entropy")) == ["entropy"]
+
+
+@pytest.mark.asyncio
+async def test_each_group_is_queried_and_duplicate_lines_are_merged(monkeypatch):
+    manager = FakeManager(text="Entity: A\nEntity: B")
+    monkeypatch.setattr(runtime_state, "graph_manager", manager, raising=False)
+    spec = SquadTaskSpec(id="a", acceptance=["c"], task="Prüfe Kessel-Rotor, Orsted-D4, Brenner-L2 und Halden-Verfahren")
+    text, ids = await fetch_task_context(spec, {"tenant_ids": ["user:x"]}, 1000)
+    assert len(manager.calls) == 2
+    assert ids == ["K1", "K2"]

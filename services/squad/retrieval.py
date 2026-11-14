@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from typing import Any, Mapping
 
 import state
@@ -30,6 +31,34 @@ def _max_chars() -> int:
     except ValueError:
         return DEFAULT_MAX_CHARS
     return value if value > 0 else DEFAULT_MAX_CHARS
+
+
+_ENTITY_TOKEN = re.compile(r"\b[A-ZÄÖÜ][\wäöüß]*(?:-[\wäöüß]+)+\b")
+_QUERIES_MAX = 3
+_TOKENS_PER_QUERY = 3
+
+
+def query_variants(spec: SquadTaskSpec) -> list[str]:
+    """Search phrases for one work order.
+
+    The graph matches at most six terms per call, so a long sentence loses the names that matter
+    (it is cut after the first six words). Hyphenated proper names ("Kessel-Rotor", "KR-12") are the
+    strongest anchors; they are searched in groups of three. Without such names the planner's
+    ``kb_query`` (or the task text) is used as before.
+    """
+    base = (spec.kb_query or spec.task).strip()
+    tokens: list[str] = []
+    for token in _ENTITY_TOKEN.findall(f"{spec.kb_query} {spec.task}"):
+        if token not in tokens:
+            tokens.append(token)
+    if not tokens:
+        return [base] if base else []
+    groups = [
+        " ".join(tokens[i:i + _TOKENS_PER_QUERY])
+        for i in range(0, _TOKENS_PER_QUERY * _QUERIES_MAX, _TOKENS_PER_QUERY)
+        if tokens[i:i + _TOKENS_PER_QUERY]
+    ]
+    return groups
 
 
 def number_context(raw: str, max_chars: int) -> tuple[str, list[str]]:
@@ -60,23 +89,32 @@ async def fetch_task_context(
     manager = getattr(state, "graph_manager", None)
     if manager is None:
         return "", []
-    query = (spec.kb_query or spec.task).strip()
-    if not query:
+    queries = query_variants(spec)
+    if not queries:
         return "", []
     tenant_ids = list(state_.get("tenant_ids") or []) or None
-    try:
-        raw = await wait_for_budget(
-            manager.query_context(query, [], tenant_ids=tenant_ids),
-            state_,
-            squad_kb_timeout(),
-            stage="squad_kb",
-        )
-    except RequestDeadlineExceeded:
-        logger.warning("squad: knowledge retrieval for %s hit the deadline", spec.id)
-        return "", []
-    except Exception as exc:  # optional dependency: a failing graph must not fail the worker
-        logger.warning("squad: knowledge retrieval for %s failed: %s", spec.id, exc)
-        return "", []
+    seen: set[str] = set()
+    lines: list[str] = []
+    for query in queries:
+        try:
+            raw = await wait_for_budget(
+                manager.query_context(query, [], tenant_ids=tenant_ids),
+                state_,
+                squad_kb_timeout(),
+                stage="squad_kb",
+            )
+        except RequestDeadlineExceeded:
+            logger.warning("squad: knowledge retrieval for %s hit the deadline", spec.id)
+            break
+        except Exception as exc:  # optional dependency: a failing graph must not fail the worker
+            logger.warning("squad: knowledge retrieval for %s failed: %s", spec.id, exc)
+            break
+        for line in (raw or "").splitlines():
+            text = line.strip()
+            if text and text not in seen:
+                seen.add(text)
+                lines.append(text)
+    raw = "\n".join(lines)
     return number_context(raw or "", max_chars)
 
 

@@ -45,6 +45,17 @@ def run_once(base: str, key: str, model: str, prompt: str, timeout: float, no_ca
         )
     elapsed = round(time.monotonic() - started, 1)
     out: dict[str, Any] = {"status": response.status_code, "seconds": elapsed}
+    if response.status_code == 202:
+        # Trust gate holding the draft: approve it like the benchmark harness does, time stays the pipeline time.
+        gate = response.json().get("gate_id")
+        with httpx.Client(timeout=120.0) as client:
+            approved = client.post(f"{base.rstrip('/')}/gates/{gate}/approve", headers={"Authorization": f"Bearer {key}"})
+        out["gate"] = response.json().get("reason")
+        if approved.status_code == 200:
+            out["answer"] = approved.json().get("response_draft", "")
+            return out
+        out["error"] = f"gate approval failed: HTTP {approved.status_code}"
+        return out
     try:
         body = response.json()
     except ValueError:

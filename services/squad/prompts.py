@@ -23,6 +23,8 @@ Split the request into up to {max_workers} independent work orders that small wo
 - Write every field of every work order in the language of the user's request and name the answer language
   in "output_format" (for example "German, max 5 sentences").
 - A worker sees ONLY its own work order. Put every needed fact, constraint, name and interface into "task".
+- If the request limits where values may come from (for example "only values from the knowledge base"), repeat that
+  limit in every work order that needs such values.
 - Workers must not write an introduction or a conclusion. A reviewer assembles the parts.
 - Do not split when the request has only one part. Never create overlapping work orders.
 - Use ONLY category "general". Do not create precision_tools or research tasks: the workers have no tools, so a
@@ -55,7 +57,8 @@ def build_worker_system_prompt(spec: SquadTaskSpec) -> str:
     parts.append(
         "Use the KNOWLEDGE CONTEXT of the work order first and cite the [K<n>] ids of the lines you "
         "rely on. Where the context is silent or irrelevant, answer from your own general knowledge "
-        "and do not cite. Never invent [K<n>] ids or sources."
+        "and do not cite. If the work order limits you to the knowledge context, never fill a gap from general "
+        "knowledge: say which value is missing. Never invent [K<n>] ids or sources."
     )
     parts.append(
         "Answer in exactly this format:\n"
