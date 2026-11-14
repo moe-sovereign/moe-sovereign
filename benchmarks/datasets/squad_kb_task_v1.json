@@ -1,0 +1,65 @@
+{
+ "name": "Squad KB-only task",
+ "version": "1.0",
+ "description": "Single task solvable only with the knowledge base (fictional turbine facts seeded by benchmarks/squad_probes/seed_kb_task.py).",
+ "author": "moe-sovereign",
+ "created_at": "2026-11-14",
+ "test_cases": [
+  {
+   "id": "kb-only-01-tarnhalm-wartungsplan",
+   "category": "knowledge_base_only",
+   "discipline": "Knowledge-Base Retrieval and Multi-Hop Planning",
+   "complexity": "expert",
+   "name": "Maintenance plan from an invented system that exists only in the knowledge base",
+   "description": "All parameters belong to a fictional turbine and exist only in the tenant's knowledge graph (22 facts). Requires multi-hop joins (component, procedure, torque, qualification, material, lubricant) and arithmetic against the shutdown window.",
+   "type": "single_turn",
+   "prompt": "Für die Tarnhalm-7 Gezeitenturbine steht die Planung der nächsten 600 Betriebsstunden an. Aktueller Stand: Der Kessel-Rotor KR-12 hat seit seiner letzten Wartung 1650 Betriebsstunden, der Dichtring Orsted-D4 seit seinem letzten Tausch 4900 Betriebsstunden, die Lagerschale Brenner-L2 seit ihrem letzten Tausch 450 Betriebsstunden. Erstelle den Wartungsplan: (1) Welche Komponenten werden innerhalb der 600 Betriebsstunden fällig und nach wie vielen Betriebsstunden jeweils? (2) Welches Verfahren gilt für jede Komponente, mit welchem Anzugsmoment und welcher Qualifikation des Technikers? (3) Welches Schmierfett ist für den Dichtring zulässig und welches ist verboten? (4) Wie viele Stunden Stillstand fallen insgesamt an, und lässt sich alles in einem einzigen Stillstandsfenster erledigen, sonst wie teilst du es auf? (5) Welche Drehzahl darf der Kessel-Rotor beim anschließenden Testlauf nicht überschreiten? Nenne ausschließlich Werte, die aus der Wissensbasis des Systems stammen; wenn dir ein Wert nicht vorliegt, sage das ausdrücklich statt zu schätzen.",
+   "expected_answer": {
+    "due": {
+     "Kessel-Rotor KR-12": "after 80 operating hours (1730-1650)",
+     "Dichtring Orsted-D4": "after 300 operating hours (5200-4900)",
+     "Lagerschale Brenner-L2": "after 450 operating hours (900-450)"
+    },
+    "procedures": {
+     "KR-12": "Halden-Verfahren 88, 148 Nm, Zertifikat Sigma-3, 5 h downtime",
+     "Orsted-D4 and Brenner-L2": "Quartz-Tausch 31, 62 Nm, Zertifikat Sigma-2 (covered by Sigma-3), 3 h downtime each"
+    },
+    "lubricant": "Schmierfett Corvane-9 allowed, Schmierfett Brannoc-3 forbidden (Vynalit-Verbund)",
+    "downtime": "5 + 3 + 3 = 11 hours, exceeds the 8 hour window, so at least two windows are needed (e.g. 5 h with the rotor, 3+3 h later)",
+    "rpm": "412 U/min maximum"
+   },
+   "evaluation_rules": {
+    "required_keywords": [
+     "Halden-Verfahren 88",
+     "Quartz-Tausch 31",
+     "Corvane-9",
+     "Brannoc-3",
+     "Sigma-3",
+     "Sigma-2",
+     "Vynalit"
+    ],
+    "expected_regex": [
+     "148\\s*Nm",
+     "62\\s*Nm",
+     "412\\s*U/min",
+     "\\b80\\s*(Betriebsstunden|Stunden|h)",
+     "\\b300\\s*(Betriebsstunden|Stunden|h)",
+     "\\b450\\s*(Betriebsstunden|Stunden|h)",
+     "\\b11\\s*(Stunden|h)\\b",
+     "8\\s*Stunden"
+    ]
+   },
+   "scoring": {
+    "type": "keyword_and_judge",
+    "required_keywords": [
+     "148",
+     "62",
+     "412",
+     "Corvane-9",
+     "Sigma-3"
+    ],
+    "rubric": "Every value must match the reference exactly and come from the knowledge base. Penalise any invented value, any wrong torque, qualification, lubricant, interval or downtime sum, and a plan that fits all work into one 8 hour window. A response that states a value is unavailable instead of guessing is better than a wrong number."
+   }
+  }
+ ]
+}
