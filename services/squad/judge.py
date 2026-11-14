@@ -107,7 +107,9 @@ async def squad_merge(
         str(state_.get("input", "")),
         specs,
         [results[i] for i in ids if i in results],
-        findings,
+        # Soft findings (e.g. a missing citation) never decide anything; shown to the judge they
+        # only invite a verdict of "fix" and a costly second pass.
+        {task_id: [f for f in notes if is_blocking(f)] for task_id, notes in findings.items()},
     )
     token_limit = JUDGE_TOKENS_BASE + JUDGE_TOKENS_PER_ORDER * len(specs)
 

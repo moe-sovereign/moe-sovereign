@@ -3,8 +3,10 @@
 
 Calls use the ``model@node`` native route. A unique nonce at the start of every prompt defeats
 Ollama's prompt-prefix cache, which would otherwise make repeated prefill timings meaningless.
-Prefill rate = prompt_tokens / time of a 1-token answer; decode rate = 128 tokens / (time of a
-129-token answer - time of the 1-token answer). A warm-up call absorbs a model load.
+Prefill rate = prompt_tokens / time of a 1-token answer (includes request overhead, so it is a
+lower bound for short prompts). Decode rate = generated tokens / time of a second request with the
+identical prompt: its prefix is served from Ollama's cache, so that time is almost pure decode.
+A warm-up call absorbs a model load.
 
 Usage: MOE_API_KEY=... python3 probe_speed.py --models "qwen3.5:9b@N02-M60-02" --out result.json
 """
@@ -31,7 +33,7 @@ FILLER = (
 def make_prompt(target_words: int) -> str:
     nonce = uuid.uuid4().hex
     body = (FILLER * (target_words // len(FILLER.split()) + 1)).split()[:target_words]
-    return f"[{nonce}] " + " ".join(body) + "\n\nSummarise the text in one sentence."
+    return f"[{nonce}] " + " ".join(body) + "\n\nWrite a long, detailed analysis of this text of at least 400 words."
 
 
 def call(client: httpx.Client, base: str, key: str, model: str, prompt: str, max_tokens: int) -> tuple[float, dict]:
@@ -57,13 +59,14 @@ def probe(client, base, key, model, words, repeats) -> dict[str, Any]:
     for _ in range(repeats):
         prompt = make_prompt(words)
         t1, body1 = call(client, base, key, model, prompt, 1)
-        t2, _ = call(client, base, key, model, prompt, 129)  # same prompt: prefix is cached, decode dominates
+        t2, body2 = call(client, base, key, model, prompt, 129)  # same prompt: prefix is cached
         tokens = int((body1.get("usage") or {}).get("prompt_tokens") or 0)
+        generated = int((body2.get("usage") or {}).get("completion_tokens") or 0)
         prompt_tokens.append(tokens)
         if tokens and t1 > 0:
             prefill.append(tokens / t1)
-        if t2 > t1:
-            decode.append(128 / (t2 - t1))
+        if generated >= 64 and t2 > 0:
+            decode.append(generated / t2)
     return {
         "model": model, "target_words": words, "repeats": repeats,
         "prompt_tokens_mean": round(statistics.mean(prompt_tokens)) if prompt_tokens else 0,

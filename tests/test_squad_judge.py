@@ -218,3 +218,18 @@ async def test_reasons_of_non_ok_verdicts_are_reported_for_analysis():
     })
     out = await squad_merge(_state(), FakeJudge(verdicts), FakeRework(_worker_raw(BODY_B)))
     assert out["metrics"]["verdict_reasons"] == {"b": {"verdict": "fix", "reason": "too vague", "failed": [1]}}
+
+
+@pytest.mark.asyncio
+async def test_judge_does_not_see_soft_findings():
+    judge = FakeJudge(_verdicts())
+    await squad_merge(_state(kb_ids=("K1", "K2")), judge, FakeRework())
+    assert "no evidence is cited" not in judge.calls[0]["prompt"]
+    assert "Automatic pre-check findings: none" in judge.calls[0]["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_judge_sees_blocking_findings():
+    judge = FakeJudge(_verdicts())
+    await squad_merge(_state(raw_a="[qwen3.5:9b ERROR]: VRAM/HTTP"), judge, FakeRework(_worker_raw(BODY_A)))
+    assert "worker blocked" in judge.calls[0]["prompt"]
