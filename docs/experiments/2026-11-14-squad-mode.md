@@ -90,11 +90,11 @@ column compares like with like.
 
 ## 4. Open risks and limits
 
-- **Knowledge graph pollution.** Committed squad answers are fact-extracted into the production graph. 31 relations
-  with `source_model = 'qwen3.5:9b::general'` were created by these test runs, including statements the judge rated as
-  wrong. They were **not** deleted. Find them with
-  `MATCH ()-[r]->() WHERE r.source_model = 'qwen3.5:9b::general' AND r.created >= '2026-11-14' RETURN r` and decide on
-  deletion; 18 nodes were added at the same time.
+- **Knowledge graph pollution (resolved).** Committed squad answers are fact-extracted into the production graph. 31
+  relations with `source_model = 'qwen3.5:9b::general'` were created by these test runs, including statements the judge
+  rated as wrong. They were deleted on 2026-11-14 at the owner's request. `created` is an epoch integer, so the filter is
+  `r.created >= 1794614400`. 25 neighbour nodes that only had these relations remain without relations. The gate that keeps
+  unreviewed worker facts out of the graph is still open (section 5).
 - **Retrieval quality.** The graph mostly returns entity names without facts and some unrelated entities; workers then
   cite irrelevant lines. This is the known term-overlap scoring gap, not changed here.
 - **No quality score.** An independent scorer (not `qwen3.6:35b`) over the scientific benchmark with the new `squad`
