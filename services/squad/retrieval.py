@@ -61,6 +61,58 @@ def query_variants(spec: SquadTaskSpec) -> list[str]:
     return groups
 
 
+_EXPAND_MAX_NAMES = 24
+_EXPAND_MAX_RELATIONS = 8
+
+
+def neighbour_names(lines: list[str]) -> list[str]:
+    """Entity names mentioned as targets or via-nodes in rendered graph lines.
+
+    The graph renders only two lines of second-hop facts per entity, so the values that hang one
+    step behind a hub (a procedure's torque, a material's allowed lubricant) are not shown. Their
+    owners appear as targets in the first-hop lines and are loaded by exact name afterwards.
+    """
+    names: list[str] = []
+    for line in lines:
+        text = line.strip()
+        if text.startswith("•") and ": " in text:
+            for part in text.split(": ", 1)[1].split(" | "):
+                pieces = part.strip().split(" ", 1)
+                target = pieces[1].split(" [", 1)[0].strip() if len(pieces) == 2 else ""
+                if target and target not in names:
+                    names.append(target)
+        elif text.startswith("↳"):
+            for part in text.lstrip("↳ ").split(" | "):
+                segments = [seg.strip() for seg in part.split("→")]
+                for name in (segments[0], segments[-1]):
+                    if len(segments) == 3 and name and name not in names:
+                        names.append(name)
+    return names[:_EXPAND_MAX_NAMES]
+
+
+async def expand_neighbours(manager: Any, names: list[str], tenant_ids: list[str] | None) -> list[str]:
+    """Direct facts of the given entities, matched by exact name inside the caller's tenant scope."""
+    driver = getattr(manager, "driver", None)
+    if driver is None or not names:
+        return []
+    tenant_filter = "AND (e.tenant_id IN $tenant_ids OR e.tenant_id IS NULL)" if tenant_ids else ""
+    out: list[str] = []
+    async with driver.session() as session:
+        result = await session.run(
+            f"""
+            MATCH (e:Entity) WHERE e.name IN $names {tenant_filter}
+            MATCH (e)-[r]->(n:Entity)
+            WITH e, type(r) AS rel, n.name AS target
+            WITH e, collect(rel + ' ' + target)[..{_EXPAND_MAX_RELATIONS}] AS facts
+            RETURN e.name AS name, e.type AS etype, facts
+            """,
+            {"names": names, "tenant_ids": tenant_ids or []},
+        )
+        async for record in result:
+            out.append(f"• {record['name']} ({record['etype']}): {' | '.join(record['facts'])}")
+    return out
+
+
 def number_context(raw: str, max_chars: int) -> tuple[str, list[str]]:
     """Number the non-empty lines as [K1], [K2], ... and cut at ``max_chars``."""
     lines: list[str] = []
@@ -114,6 +166,15 @@ async def fetch_task_context(
             if text and text not in seen:
                 seen.add(text)
                 lines.append(text)
+    try:
+        extra = await expand_neighbours(manager, neighbour_names(lines), tenant_ids)
+    except Exception as exc:  # expansion is an optional refinement of the first-hop context
+        logger.warning("squad: neighbour expansion for %s failed: %s", spec.id, exc)
+        extra = []
+    for line in extra:
+        if line not in seen:
+            seen.add(line)
+            lines.append(line)
     raw = "\n".join(lines)
     return number_context(raw or "", max_chars)
 

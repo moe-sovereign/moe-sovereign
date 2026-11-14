@@ -105,3 +105,55 @@ async def test_each_group_is_queried_and_duplicate_lines_are_merged(monkeypatch)
     text, ids = await fetch_task_context(spec, {"tenant_ids": ["user:x"]}, 1000)
     assert len(manager.calls) == 2
     assert ids == ["K1", "K2"]
+
+
+def test_neighbour_names_come_from_targets_and_via_nodes():
+    from services.squad.retrieval import neighbour_names
+
+    lines = [
+        "[Knowledge Graph]",
+        "• Kessel-Rotor KR-12 (Komponente): WARTUNGSINTERVALL 1730 Betriebsstunden | WARTUNG_PER Halden-Verfahren 88",
+        "  ↳ Halden-Verfahren 88 → STILLSTAND → 5 Stunden | Vynalit-Verbund → FREIGEGEBEN_MIT → Corvane-9",
+    ]
+    names = neighbour_names(lines)
+    assert "Halden-Verfahren 88" in names and "1730 Betriebsstunden" in names
+    assert "Vynalit-Verbund" in names and "5 Stunden" in names
+
+
+@pytest.mark.asyncio
+async def test_expansion_adds_direct_facts_of_hub_entities(monkeypatch):
+    class Result:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def __aiter__(self):
+            async def gen():
+                for row in self.rows:
+                    yield row
+            return gen()
+
+    class Session:
+        def __init__(self, seen):
+            self.seen = seen
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def run(self, cypher, params):
+            self.seen.update(params)
+            return Result([{"name": "Halden-Verfahren 88", "etype": "Verfahren", "facts": ["ANZUGSMOMENT 148 Nm"]}])
+
+    class Manager(FakeManager):
+        seen: dict = {}
+        driver = type("D", (), {"session": lambda self: Session(Manager.seen)})()
+
+    manager = Manager(text="• Kessel-Rotor KR-12 (Komponente): WARTUNG_PER Halden-Verfahren 88")
+    monkeypatch.setattr(runtime_state, "graph_manager", manager, raising=False)
+    spec = SquadTaskSpec(id="a", acceptance=["c"], task="Prüfe Kessel-Rotor KR-12")
+    text, ids = await fetch_task_context(spec, {"tenant_ids": ["user:x"]}, 2000)
+    assert "ANZUGSMOMENT 148 Nm" in text
+    assert Manager.seen["names"] == ["Halden-Verfahren 88"]
+    assert Manager.seen["tenant_ids"] == ["user:x"]
