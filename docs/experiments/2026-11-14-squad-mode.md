@@ -18,7 +18,7 @@ context, a review-only judge returns verdicts, and code assembles the answer fro
 | Planner and judge | `qwen3.6:35b` with `num_ctx` 262144 on N04-RTX, N02-M60-01 or N11-M10 |
 | Runs | `benchmarks/squad_probes/e2e.py --no-cache` (planner and answer caches bypassed), non-streaming |
 | Revisions | `fdd4d75b` (series A and B), `e27c6b9d` (series C), `359da978` (series D, final) |
-| Fork | Ollama `0.40.6` (legacy GPU fork), single-GPU instances `:11435` to `:11442` on N02 |
+| Fork | Ollama `0.40.6` (legacy GPU fork), single-GPU instances `:11435` to `:11442` on N02. All measurements in this document ran on `0.40.6`; on 2026-11-14 all 9 N02-M60 instances were updated to `0.40.10` (digest `cca2aa32…`), so later runs are not directly comparable. |
 
 Prompts: **short** = four-part TCP/QUIC comparison, at most five sentences per part; **long** = eight-section
 overview of process scheduling, about 200 words per section, German.
