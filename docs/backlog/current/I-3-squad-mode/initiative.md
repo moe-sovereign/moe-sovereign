@@ -30,8 +30,11 @@ previous synthesis judge cancelled by solving every task a second time.
 
 ## Evidence boundary
 
-Unit and contract tests exist for every module. End-to-end measurements are recorded in
-`docs/experiments/` with date, version, sample size and limits; nothing here is a performance claim without them.
+Unit and contract tests exist for every module. End-to-end measurements of 2026-11-14 (revisions `fdd4d75b` to
+`359da978`, 2 to 3 runs per cell) are in
+[docs/experiments/2026-11-14-squad-mode.md](../../../experiments/2026-11-14-squad-mode.md): the review-only flow works
+on the named instance, it is faster than the 9b alone on long answers, slower than the 35b alone on the RTX node and
+slower than both on short prompts. No quality benchmark with an independent scorer has been run yet.
 
 ## Open items
 

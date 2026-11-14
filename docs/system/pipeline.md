@@ -141,3 +141,25 @@ The LangGraph state object passes through all pipeline nodes to retain execution
 - `review_required` creates an owner-bound HITL gate and returns HTTP 202 for
   non-streaming calls. `block` returns HTTP 422. Streaming calls emit an
   explicit gate/block control event instead of answer text.
+
+### 3g. Squad mode (template switch, status: implemented, partially validated)
+
+Templates with `squad_mode: true` and a validated local `squad_pool` replace the expert and merger stages for
+non-trivial requests (details: `docs/backlog/current/I-3-squad-mode/initiative.md`, measurements:
+`docs/experiments/2026-11-14-squad-mode.md`).
+
+- **Planner:** writes work orders (`role`, `kb_query`, `output_format`, 1 to 5 checkable `acceptance` criteria) in the
+  language of the request; capped at `squad_max_workers`.
+- **Workers:** one work order per endpoint from a slot pool, own system prompt, own tenant-scoped GraphRAG context,
+  constant `num_ctx` (`squad_ctx`, default 180224) and `keep_alive` -1 so single-GPU instances never reload.
+- **Judge:** review only. It returns one `ok`/`fix`/`redo` verdict per order against the criteria; it never writes the
+  answer. Deterministic pre-checks (blocked or empty result, unknown citation, CJK in a non-CJK answer) run first.
+  A defective order gets exactly one rework by its own worker; if that fails, a note replaces the text.
+- **Assembly:** worker texts are copied verbatim in the judge's order; intro/outro text that talks about the internal
+  process is dropped. The chain-of-thought, refinement loop, self-critique and critic stages are skipped for a composed
+  answer.
+- **Fallbacks:** invalid judge output (two attempts) or extra web/MCP/math context sends all worker texts to the regular
+  merger. An invalid or non-local pool disables the mode (fail closed).
+- **Observability:** `moe_squad_*` Prometheus metrics and `metadata.squad` (judge/worker tokens, verdicts, reasons,
+  rework outcomes, retention, per-worker seconds and endpoints) on every composed response.
+- **Known limit:** committed squad answers are fact-extracted into the production graph like any other answer.
