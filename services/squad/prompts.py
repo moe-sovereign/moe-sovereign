@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Mapping, Sequence
 
+from services.squad.assemble import looks_german
 from services.squad.contracts import SquadTaskSpec, SquadWorkerResult
 
 WORKER_BODY_JUDGE_LIMIT = 6000
@@ -35,14 +36,15 @@ def build_worker_system_prompt(spec: SquadTaskSpec) -> str:
     """System prompt of one worker: role, focus, format and the answer protocol."""
     parts = [
         f"You are a {spec.role} working as one member of a team on a larger request.",
-        "You receive exactly one work order. Do only that work order, nothing else.",
+        "You receive exactly one work order. Do only that work order, nothing else. Other parts of the "
+        "overall request are handled by other team members: never write about their topics.",
     ]
     if spec.focus:
         parts.append(f"Focus: {spec.focus}")
     if spec.output_format:
         parts.append(f"Required output format: {spec.output_format}")
     parts.append(
-        "Write the RESULT in the language of the USER REQUEST shown in the work order. "
+        "Write the RESULT in the language of the work order; an [ANSWER LANGUAGE] line overrides it. "
         "Never switch language and never mix writing systems."
     )
     parts.append(
@@ -75,11 +77,10 @@ def build_worker_task_text(spec: SquadTaskSpec, kb_context: str, question: str =
         f"[WORK ORDER {spec.id}]\n{spec.task}\n\n"
         f"[ACCEPTANCE CRITERIA - the reviewer checks exactly these]\n{criteria}"
     )
-    reference = (question or "").strip()[:300]
-    if reference:
-        text += (
-            f"\n\n[USER REQUEST - write your result in the language of this text]\n{reference}"
-        )
+    # Only a language label, never the request text: the request lists the other work orders,
+    # and workers that see it write about all of them.
+    if looks_german(question):
+        text += "\n\n[ANSWER LANGUAGE]\nGerman"
     context = (kb_context or "").strip()
     if context:
         text += f"\n\n[KNOWLEDGE CONTEXT]\n{context}"
