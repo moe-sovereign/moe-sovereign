@@ -202,6 +202,10 @@ async def squad_merge(
     metrics = {
         "workers": len(specs),
         "verdicts": dict(Counter(v.verdict for v in judge.verdicts)),
+        "verdict_reasons": {
+            v.id: {"verdict": v.verdict, "reason": v.reason[:200], "failed": v.failed}
+            for v in judge.verdicts if v.verdict != "ok"
+        },
         "reworked": len(to_rework),
         "reworked_accepted": len(accepted_after_rework),
         "rework_outcomes": rework_outcomes,

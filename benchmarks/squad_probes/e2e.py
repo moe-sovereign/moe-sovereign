@@ -30,7 +30,7 @@ DEFAULT_PROMPT = (
 )
 
 
-def run_once(base: str, key: str, model: str, prompt: str, timeout: float) -> dict[str, Any]:
+def run_once(base: str, key: str, model: str, prompt: str, timeout: float, no_cache: bool = False) -> dict[str, Any]:
     started = time.monotonic()
     with httpx.Client(timeout=timeout) as client:
         response = client.post(
@@ -40,6 +40,7 @@ def run_once(base: str, key: str, model: str, prompt: str, timeout: float) -> di
                 "model": model,
                 "messages": [{"role": "user", "content": prompt}],
                 "stream": False,
+                **({"no_cache": True} if no_cache else {}),
             },
         )
     elapsed = round(time.monotonic() - started, 1)
@@ -67,6 +68,8 @@ def main() -> int:
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--timeout", type=float, default=18000.0)
     parser.add_argument("--json", action="store_true", help="print full JSON per run")
+    parser.add_argument("--no-cache", action="store_true",
+                        help="bypass the answer and planner caches so every run plans afresh")
     args = parser.parse_args()
     key = os.environ.get("MOE_API_KEY", "")
     if not key:
@@ -74,7 +77,7 @@ def main() -> int:
         return 2
     for index in range(args.runs):
         label = "cold" if index == 0 else f"warm{index}"
-        result = run_once(args.base, key, args.model, args.prompt, args.timeout)
+        result = run_once(args.base, key, args.model, args.prompt, args.timeout, args.no_cache)
         squad = (result.get("metadata") or {}).get("squad") or {}
         print(f"== {args.model} [{label}] status={result['status']} seconds={result['seconds']}")
         if args.json:

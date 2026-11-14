@@ -1945,6 +1945,12 @@ async def thinking_node(state_: AgentState):
     # Agent mode: skip thinking node — coding agents need low latency, not CoT
     if state_.get("mode") == "agent":
         return {"reasoning_trace": ""}
+    # Squad mode: the workers did the reasoning per work order and the squad judge only reviews
+    # the results. A chain-of-thought pass on the large judge model would repeat that work and
+    # its trace is never used by the review.
+    if state_.get("squad_mode") and state_.get("squad_results"):
+        logger.info("⚡ Thinking node skipped (squad mode: work was done by the workers)")
+        return {"reasoning_trace": ""}
     # Complexity routing: trivial/moderate requests skip thinking
     if state_.get("skip_thinking"):
         logger.info("⚡ Thinking node skipped (complexity routing)")

@@ -208,3 +208,13 @@ async def test_foreign_script_forces_a_rework_even_if_the_judge_says_ok():
     out = await squad_merge(_state(raw_a=bad), judge, rework)
     assert [c[0] for c in rework.calls] == ["a"]
     assert "拥塞" not in out["final"]
+
+
+@pytest.mark.asyncio
+async def test_reasons_of_non_ok_verdicts_are_reported_for_analysis():
+    verdicts = json.dumps({
+        "verdicts": [{"id": "a", "verdict": "ok"}, {"id": "b", "verdict": "fix", "reason": "too vague", "failed": [1]}],
+        "order": ["a", "b"],
+    })
+    out = await squad_merge(_state(), FakeJudge(verdicts), FakeRework(_worker_raw(BODY_B)))
+    assert out["metrics"]["verdict_reasons"] == {"b": {"verdict": "fix", "reason": "too vague", "failed": [1]}}
