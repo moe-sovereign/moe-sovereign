@@ -89,6 +89,7 @@ async def squad_merge(
     if not specs or not records:
         return None
     ids = [spec.id for spec in specs]
+    question = str(state_.get("input", ""))
 
     results: dict[str, SquadWorkerResult] = {}
     for spec in specs:
@@ -100,7 +101,7 @@ async def squad_merge(
         return set((records.get(spec.id) or {}).get("kb_ids") or [])
 
     findings = {
-        spec.id: precheck_result(spec, results.get(spec.id), _known_ids(spec)) for spec in specs
+        spec.id: precheck_result(spec, results.get(spec.id), _known_ids(spec), question) for spec in specs
     }
     prompt = build_judge_prompt(
         str(state_.get("input", "")),
@@ -169,7 +170,9 @@ async def squad_merge(
                 logger.warning("squad rework %s: no answer", task_id)
                 continue
             new = parse_worker_result(task_id, raw)
-            new_findings = precheck_result(spec_by_id[task_id], new, _known_ids(spec_by_id[task_id]))
+            new_findings = precheck_result(
+                spec_by_id[task_id], new, _known_ids(spec_by_id[task_id]), question
+            )
             blocking = [f for f in new_findings if is_blocking(f)]
             if new.status == "done" and not blocking:
                 accepted_after_rework[task_id] = new

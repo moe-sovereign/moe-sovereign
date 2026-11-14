@@ -358,11 +358,16 @@ async def expert_worker(state_: AgentState):
                 model_cfg.get("_system_prompt")
                 or _get_expert_prompt(cat, state_.get("user_experts"))
             )
-            _base_static_sys = (
-                _expert_sys
-                + mode_cfg["expert_suffix"]
-                + _conf_format_for_mode(mode)
-            )
+            if model_cfg.get("_squad_worker"):
+                # The work order defines the answer protocol (STATUS/RESULT/EVIDENCE); the generic
+                # expert confidence format would conflict with it and leak into the answer.
+                _base_static_sys = _expert_sys
+            else:
+                _base_static_sys = (
+                    _expert_sys
+                    + mode_cfg["expert_suffix"]
+                    + _conf_format_for_mode(mode)
+                )
             sys_prompt = _base_static_sys
             # _dynamic_sys_parts: per-session or per-query additions — not cached.
             _dynamic_sys_parts: list = []

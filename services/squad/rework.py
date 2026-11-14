@@ -23,6 +23,13 @@ from services.squad.template import SQUAD_DEFAULT_CTX, squad_keep_alive, squad_r
 logger = logging.getLogger("MOE-SOVEREIGN")
 
 
+CORRECTION_ROUND_RULE = (
+    "\n\nCORRECTION ROUND: A reviewer found a defect in an earlier answer to this work order. "
+    "You must deliver a corrected result now. 'STATUS: blocked' is not allowed in this round: if the "
+    "knowledge context is insufficient, answer from your general knowledge and do not cite."
+)
+
+
 def build_rework_task_text(
     spec: SquadTaskSpec,
     kb_context: str,
@@ -31,9 +38,13 @@ def build_rework_task_text(
 ) -> str:
     """Work order text plus reviewer feedback (and the previous answer for a fix)."""
     text = build_worker_task_text(spec, kb_context)
-    text += f"\n\n[REVIEWER FEEDBACK - fix exactly this]\n{feedback.strip()}"
     if previous_body.strip():
         text += f"\n\n[YOUR PREVIOUS ANSWER]\n{previous_body.strip()[:6000]}"
+    text += f"\n\n[REVIEWER FEEDBACK - fix exactly this]\n{feedback.strip()}"
+    text += (
+        "\n\nNow write the corrected result for the work order above, in the required format "
+        "(STATUS: done, RESULT, EVIDENCE). Answer the work order itself, not the feedback."
+    )
     return text
 
 
@@ -101,7 +112,7 @@ async def rework_worker(
         payload = {
             "model": model,
             "messages": [
-                {"role": "system", "content": build_worker_system_prompt(spec)},
+                {"role": "system", "content": build_worker_system_prompt(spec) + CORRECTION_ROUND_RULE},
                 {
                     "role": "user",
                     "content": build_rework_task_text(spec, kb_context, feedback, previous_body),

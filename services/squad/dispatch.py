@@ -52,6 +52,7 @@ async def run_squad_task(
             context_window=ctx,
             _fixed_ctx=True,
             _keep_alive=squad_keep_alive(),
+            _squad_worker=True,
         )
         item = dict(task)
         item["task"] = build_worker_task_text(spec, kb_context)

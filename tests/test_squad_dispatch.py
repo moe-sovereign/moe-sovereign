@@ -105,3 +105,15 @@ async def test_exception_in_worker_releases_the_slot():
     with pytest.raises(RuntimeError):
         await run_squad_task(0, _tasks(1)[0], {"model": "m"}, {}, boom, pool, URLS, TOKENS)
     assert pool.free_count == 1
+
+
+@pytest.mark.asyncio
+async def test_workers_are_marked_so_the_generic_expert_format_is_not_appended():
+    seen = {}
+
+    async def fake_run_single(cfg, item, t_idx, e_idx):
+        seen.update(cfg)
+        return {"res": "[m / general]: ok"}
+
+    await run_squad_task(0, _tasks(1)[0], {"model": "m"}, {}, fake_run_single, SlotPool(["w1"]), URLS, TOKENS)
+    assert seen["_squad_worker"] is True

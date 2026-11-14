@@ -199,3 +199,12 @@ async def test_rework_outcomes_are_reported():
     outcomes = out["metrics"]["rework_outcomes"]
     assert set(outcomes) == {"a", "b"}
     assert all(v.startswith("rejected") for v in outcomes.values())
+
+
+@pytest.mark.asyncio
+async def test_foreign_script_forces_a_rework_even_if_the_judge_says_ok():
+    judge, rework = FakeJudge(_verdicts()), FakeRework(_worker_raw(BODY_A))
+    bad = _worker_raw("Slow start doubles the window, 拥塞控制 mechanism is then used for avoidance.")
+    out = await squad_merge(_state(raw_a=bad), judge, rework)
+    assert [c[0] for c in rework.calls] == ["a"]
+    assert "拥塞" not in out["final"]

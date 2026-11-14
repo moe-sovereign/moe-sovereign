@@ -40,6 +40,10 @@ def build_worker_system_prompt(spec: SquadTaskSpec) -> str:
     if spec.output_format:
         parts.append(f"Required output format: {spec.output_format}")
     parts.append(
+        "Write the RESULT in the language of the work order (the text under [WORK ORDER]). "
+        "Never switch language and never mix writing systems."
+    )
+    parts.append(
         "Do not write an introduction, a conclusion or remarks about the team. "
         "A reviewer assembles all parts afterwards."
     )

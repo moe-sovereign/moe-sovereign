@@ -79,3 +79,9 @@ def test_judge_prompt_keeps_internal_process_out_of_the_user_visible_texts():
     assert "empty string when the verdict is ok" in prompt
     assert '"intro": ""' in prompt
     assert "never mention work orders" in prompt
+
+
+def test_worker_prompt_demands_the_language_of_the_work_order():
+    prompt = build_worker_system_prompt(_spec())
+    assert "language of the work order" in prompt
+    assert "never mix writing systems" in prompt

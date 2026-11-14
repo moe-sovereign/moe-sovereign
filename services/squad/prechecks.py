@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import re
+
 from services.squad.contracts import EVIDENCE_ID_RE, SquadTaskSpec, SquadWorkerResult
+
+# CJK/Hangul/Kana: small multilingual models occasionally slip into these mid-sentence.
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
 
 MIN_BODY_CHARS = 20
 # Findings the judge should see but that never force a rework on their own: small workers often
@@ -19,6 +24,7 @@ def precheck_result(
     spec: SquadTaskSpec,
     result: SquadWorkerResult | None,
     known_evidence_ids: set[str],
+    question: str = "",
 ) -> list[str]:
     """Return findings for one result; an empty list means the result passed."""
     if result is None:
@@ -28,6 +34,8 @@ def precheck_result(
     findings: list[str] = []
     if len(result.body.strip()) < MIN_BODY_CHARS:
         findings.append("result is empty or shorter than 20 characters")
+    if _CJK_RE.search(result.body) and not _CJK_RE.search(question):
+        findings.append("contains characters of a foreign writing system (CJK) in a non-CJK answer")
     cited = set()
     for line in [result.body, *result.evidence]:
         cited.update(EVIDENCE_ID_RE.findall(line))

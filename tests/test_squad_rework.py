@@ -123,3 +123,21 @@ async def test_non_local_endpoint_is_refused_when_local_only(monkeypatch):
 async def test_missing_model_or_pool_means_no_rework():
     assert await rework_worker(_spec(), "", "f", "", {"squad_pool": ["x"], "user_experts": {}}) == (None, {})
     assert await rework_worker(_spec(), "", "f", "", {"user_experts": {"general": [{"model": "m"}]}}) == (None, {})
+
+
+@pytest.mark.asyncio
+async def test_correction_round_forbids_blocking_and_puts_feedback_after_the_previous_answer(monkeypatch):
+    seen = {}
+
+    def handler(request):
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": []})
+        seen["payload"] = json.loads(request.content)
+        return httpx.Response(200, json={"message": {"content": "STATUS: done\nRESULT:\nok"}})
+
+    _install(monkeypatch, handler)
+    await rework_worker(_spec(), "[K1] fact", "sentence 5 is off-topic", "old answer", _state())
+    system, user = (m["content"] for m in seen["payload"]["messages"])
+    assert "CORRECTION ROUND" in system and "'STATUS: blocked' is not allowed" in system
+    assert user.index("[YOUR PREVIOUS ANSWER]") < user.index("[REVIEWER FEEDBACK")
+    assert user.rstrip().endswith("not the feedback.")
