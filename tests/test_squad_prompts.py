@@ -30,7 +30,8 @@ def test_worker_prompt_carries_role_format_and_protocol():
     assert "max 5 sentences" in prompt
     assert "STATUS: done | blocked" in prompt
     assert "EVIDENCE:" in prompt
-    assert "Do not guess" in prompt
+    assert "own general knowledge" in prompt  # missing context must not force a block
+    assert "only if the work order itself cannot be done" in prompt
 
 
 def test_worker_task_text_lists_every_criterion_and_context():
@@ -69,3 +70,12 @@ def test_judge_prompt_marks_blocked_and_missing_workers():
     prompt = build_judge_prompt("q", specs, [blocked], {})
     assert "worker blocked: no schema" in prompt
     assert "(no result)" in prompt
+
+
+def test_judge_prompt_keeps_internal_process_out_of_the_user_visible_texts():
+    spec = _spec()
+    result = SquadWorkerResult(task_id="a", body="Slow start doubles cwnd.")
+    prompt = build_judge_prompt("q", [spec], [result], {})
+    assert "empty string when the verdict is ok" in prompt
+    assert '"intro": ""' in prompt
+    assert "never mention work orders" in prompt

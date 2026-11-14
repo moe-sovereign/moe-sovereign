@@ -110,7 +110,7 @@ def main() -> int:
     if args.limit:
         items = items[: args.limit]
     summary: list[dict[str, Any]] = []
-    with httpx.Client(timeout=900.0) as client:
+    with httpx.Client(timeout=7200.0) as client:
         for model in args.models:
             correct = empty = 0
             for item in items:

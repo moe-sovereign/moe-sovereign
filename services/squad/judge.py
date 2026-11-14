@@ -15,7 +15,12 @@ import time
 from collections import Counter
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
-from services.squad.assemble import assemble_response, retention_ratio
+from services.squad.assemble import (
+    assemble_response,
+    looks_german,
+    retention_ratio,
+    unverified_note,
+)
 from services.squad.contracts import (
     SquadContractError,
     SquadJudgeOutput,
@@ -36,7 +41,7 @@ JUDGE_TOKENS_BASE = 400
 
 InvokeJudge = Callable[..., Awaitable[Any]]
 Rework = Callable[
-    [SquadTaskSpec, str, str, str, Mapping[str, Any]],
+    [SquadTaskSpec, str, str, str, Mapping[str, Any], "str | None"],
     Awaitable[tuple["str | None", dict]],
 ]
 
@@ -146,11 +151,13 @@ async def squad_merge(
             _feedback(spec, verdict, findings[spec.id]),
             previous if verdict.verdict == "fix" else "",
             state_,
+            str(record.get("endpoint") or "") or None,
         )
         return spec.id, raw, usage
 
     rework_prompt_tokens = rework_completion_tokens = 0
     accepted_after_rework: dict[str, SquadWorkerResult] = {}
+    rework_outcomes: dict[str, str] = {}
     if to_rework:
         outcomes = await asyncio.gather(*[_one_rework(spec) for spec in to_rework])
         spec_by_id = {spec.id: spec for spec in specs}
@@ -158,22 +165,32 @@ async def squad_merge(
             rework_prompt_tokens += int(usage.get("prompt_tokens", 0))
             rework_completion_tokens += int(usage.get("completion_tokens", 0))
             if not raw:
+                rework_outcomes[task_id] = "no_answer"
+                logger.warning("squad rework %s: no answer", task_id)
                 continue
             new = parse_worker_result(task_id, raw)
             new_findings = precheck_result(spec_by_id[task_id], new, _known_ids(spec_by_id[task_id]))
-            if new.status == "done" and not any(is_blocking(f) for f in new_findings):
+            blocking = [f for f in new_findings if is_blocking(f)]
+            if new.status == "done" and not blocking:
                 accepted_after_rework[task_id] = new
+                rework_outcomes[task_id] = "accepted"
+            else:
+                rework_outcomes[task_id] = "rejected: " + (
+                    new.blocked_reason if new.status == "blocked" else "; ".join(blocking)
+                )[:160]
+                logger.warning("squad rework %s: %s", task_id, rework_outcomes[task_id])
 
     bodies: dict[str, str] = {}
     notes: dict[str, str] = {}
     unverified = 0
+    german = looks_german(str(state_.get("input", "")))
     for spec in specs:
         if spec.id in accepted_after_rework:
             bodies[spec.id] = accepted_after_rework[spec.id].body
         elif spec in to_rework:
             unverified += 1
             reason = verdicts[spec.id].reason or "; ".join(findings[spec.id]) or "criteria not met"
-            notes[spec.id] = f"This part could not be verified ({spec.id}): {reason}"
+            notes[spec.id] = unverified_note(spec.id, reason, german)
         else:
             bodies[spec.id] = results[spec.id].body
 
@@ -184,6 +201,7 @@ async def squad_merge(
         "verdicts": dict(Counter(v.verdict for v in judge.verdicts)),
         "reworked": len(to_rework),
         "reworked_accepted": len(accepted_after_rework),
+        "rework_outcomes": rework_outcomes,
         "unverified": unverified,
         "retention_ratio": round(retention_ratio(final, list(bodies.values())), 4),
         "judge_prompt_tokens": judge_prompt_tokens,

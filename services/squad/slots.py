@@ -34,11 +34,16 @@ class SlotPool:
         return len(self._free)
 
     @asynccontextmanager
-    async def slot(self) -> AsyncIterator[str]:
+    async def slot(self, prefer: str | None = None) -> AsyncIterator[str]:
+        """Reserve a free endpoint; ``prefer`` is taken when free (its model is already warm)."""
         async with self._cond:
             while not self._free:
                 await self._cond.wait()
-            endpoint = self._free.pop(0)
+            if prefer is not None and prefer in self._free:
+                self._free.remove(prefer)
+                endpoint = prefer
+            else:
+                endpoint = self._free.pop(0)
         try:
             yield endpoint
         finally:
@@ -48,6 +53,8 @@ class SlotPool:
     async def _release(self, endpoint: str) -> None:
         async with self._cond:
             self._free.append(endpoint)
+            # keep the configured order so the first endpoints (and their loaded models) are used first
+            self._free.sort(key=self._all.index)
             self._cond.notify()
 
 

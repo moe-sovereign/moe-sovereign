@@ -58,9 +58,11 @@ class FakeRework:
     def __init__(self, raw=None):
         self.raw = raw
         self.calls: list[tuple] = []
+        self.preferred: list = []
 
-    async def __call__(self, spec, kb_context, feedback, previous_body, state_):
+    async def __call__(self, spec, kb_context, feedback, previous_body, state_, preferred_endpoint=None):
         self.calls.append((spec.id, feedback, previous_body))
+        self.preferred.append(preferred_endpoint)
         return self.raw, {"prompt_tokens": 100, "completion_tokens": 40}
 
 
@@ -133,6 +135,7 @@ async def test_worker_error_forces_rework_even_if_judge_says_ok():
     out = await squad_merge(state_, judge, rework)
     assert [c[0] for c in rework.calls] == ["a"]
     assert out["final"].startswith(BODY_A)
+    assert rework.preferred == ["w1"]  # the rework goes back to the endpoint that already holds the model
 
 
 @pytest.mark.asyncio
@@ -167,3 +170,32 @@ async def test_judge_intro_bridges_and_order_are_used():
     })
     out = await squad_merge(_state(), FakeJudge(verdicts), FakeRework())
     assert out["final"] == f"Short answer below.\n\n{BODY_B}\n\nOn TCP:\n\n{BODY_A}\n\nThat is the difference."
+
+
+@pytest.mark.asyncio
+async def test_process_talk_in_intro_and_outro_is_not_shown_to_the_user():
+    verdicts = json.dumps({
+        "verdicts": [{"id": "a", "verdict": "ok"}, {"id": "b", "verdict": "ok"}],
+        "order": ["a", "b"],
+        "intro": "Evaluation of the four work orders regarding TCP.",
+        "outro": "Task 2 requires factual correction.",
+    })
+    out = await squad_merge(_state(), FakeJudge(verdicts), FakeRework())
+    assert out["final"] == f"{BODY_A}\n\n{BODY_B}"
+
+
+@pytest.mark.asyncio
+async def test_unverified_note_follows_the_language_of_the_question():
+    state_ = _state()
+    state_["input"] = "Erkläre bitte, wie sich TCP und QUIC unterscheiden und was das für die Latenz bedeutet."
+    out = await squad_merge(state_, FakeJudge(_verdicts(a="redo")), FakeRework(None))
+    assert "Dieser Teil konnte nicht verifiziert werden (a)" in out["final"]
+
+
+@pytest.mark.asyncio
+async def test_rework_outcomes_are_reported():
+    judge, rework = FakeJudge(_verdicts(a="redo", b="fix")), FakeRework("STATUS: blocked\nno data")
+    out = await squad_merge(_state(), judge, rework)
+    outcomes = out["metrics"]["rework_outcomes"]
+    assert set(outcomes) == {"a", "b"}
+    assert all(v.startswith("rejected") for v in outcomes.values())

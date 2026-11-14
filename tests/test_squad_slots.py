@@ -81,3 +81,15 @@ def test_pool_requires_endpoints_and_is_cached_by_sorted_names():
     with pytest.raises(ValueError):
         SlotPool([])
     assert get_pool(["b", "a"]) is get_pool(["a", "b"])
+
+
+@pytest.mark.asyncio
+async def test_preferred_endpoint_is_taken_when_free_else_any():
+    pool = SlotPool(["e1", "e2", "e3"])
+    async with pool.slot(prefer="e3") as ep:
+        assert ep == "e3"
+        async with pool.slot(prefer="e3") as other:
+            assert other == "e1"  # preferred is busy, first free is used
+    assert pool.free_count == 3
+    async with pool.slot(prefer="unknown") as ep:
+        assert ep == "e1"

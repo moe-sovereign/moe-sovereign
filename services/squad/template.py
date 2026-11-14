@@ -9,6 +9,7 @@ squad mode is switched off and the normal pipeline runs unchanged.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Callable, Mapping
 
 logger = logging.getLogger("MOE-SOVEREIGN")
@@ -21,6 +22,38 @@ SQUAD_STATE_KEYS = (
     "squad_kb",
     "squad_ctx",
 )
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def squad_keep_alive() -> int | str:
+    """``keep_alive`` sent with every squad worker/rework call.
+
+    Squad workers must not be unloaded after use: on legacy GPUs a reload costs far more than a
+    request. Default ``-1`` (never unload); ``SQUAD_KEEP_ALIVE`` may hold a duration such as ``24h``.
+    Ollama needs a JSON number for ``-1``, a duration string is rejected without a unit.
+    """
+    raw = os.getenv("SQUAD_KEEP_ALIVE", "-1").strip() or "-1"
+    try:
+        return int(raw)
+    except ValueError:
+        return raw
+
+
+# Legacy GPUs (Tesla M60/M10, K80) are slow: the limits are generous and only bounded by the
+# shared request deadline, which every stage also consumes.
+def squad_rework_timeout() -> float:
+    return _env_float("SQUAD_REWORK_TIMEOUT_S", 7200.0)
+
+
+def squad_kb_timeout() -> float:
+    return _env_float("SQUAD_KB_TIMEOUT_S", 300.0)
 
 
 def _disabled() -> dict[str, Any]:

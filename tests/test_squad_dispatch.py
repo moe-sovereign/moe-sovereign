@@ -58,6 +58,7 @@ async def test_eight_orders_on_three_slots_never_share_an_endpoint():
         assert cfg["url"] == URLS[cfg["endpoint"]]
         assert cfg["context_window"] == 180224
         assert cfg["_fixed_ctx"] is True
+        assert cfg["_keep_alive"] == -1  # models stay loaded after use
         assert cfg["forced"] is False
         assert "WORK ORDER" in call["item"]["task"]
 

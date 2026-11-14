@@ -18,11 +18,9 @@ import httpx
 from services.squad.contracts import SquadTaskSpec
 from services.squad.prompts import build_worker_system_prompt, build_worker_task_text
 from services.squad.slots import get_pool
-from services.squad.template import SQUAD_DEFAULT_CTX
+from services.squad.template import SQUAD_DEFAULT_CTX, squad_keep_alive, squad_rework_timeout
 
 logger = logging.getLogger("MOE-SOVEREIGN")
-
-REWORK_TIMEOUT_CAP_SECONDS = 900.0
 
 
 def build_rework_task_text(
@@ -48,12 +46,35 @@ def _worker_model(state_: Mapping[str, Any]) -> str:
     return ""
 
 
+async def warm_context(
+    ollama_base: str, token: str, model: str, requested: int
+) -> int:
+    """Context size to request: a loaded, larger window of the same model is reused.
+
+    Ollama reloads a model whenever the requested ``num_ctx`` differs from the loaded one; on a
+    legacy GPU that costs a minute or more. The regular expert path applies the same rule.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            response = await client.get(
+                f"{ollama_base}/api/ps", headers={"Authorization": f"Bearer {token}"}
+            )
+        for loaded in response.json().get("models", []):
+            same = loaded.get("name", "").split(":")[0] == model.split(":")[0]
+            if same and int(loaded.get("context_length", 0) or 0) >= requested:
+                return int(loaded["context_length"])
+    except (httpx.HTTPError, ValueError, KeyError):
+        pass  # non-fatal: fall back to the configured window
+    return requested
+
+
 async def rework_worker(
     spec: SquadTaskSpec,
     kb_context: str,
     feedback: str,
     previous_body: str,
     state_: Mapping[str, Any],
+    preferred_endpoint: str | None = None,
 ) -> tuple[str | None, dict[str, int]]:
     """Run the work order once more. Returns ``(raw_text_or_None, usage)``."""
     from config import TOKEN_MAP, URL_MAP
@@ -68,13 +89,15 @@ async def rework_worker(
     num_predict = bounded_output_tokens(
         state_, int(os.getenv("MAX_EXPERT_TOKENS", "4096")), minimum_internal=128
     )
-    async with get_pool(pool_names).slot() as endpoint:
+    async with get_pool(pool_names).slot(prefer=preferred_endpoint) as endpoint:
         base_url = URL_MAP.get(endpoint, "")
         if not base_url:
             logger.warning("squad rework: endpoint %s has no URL", endpoint)
             return None, {}
         assert_egress_allowed(base_url, bool(state_.get("local_only_routing")))
         ollama_base = base_url.rstrip("/").removesuffix("/v1")
+        token = TOKEN_MAP.get(endpoint, "ollama")
+        ctx = await warm_context(ollama_base, token, model, ctx)
         payload = {
             "model": model,
             "messages": [
@@ -86,15 +109,16 @@ async def rework_worker(
             ],
             "stream": False,
             "think": False,
+            "keep_alive": squad_keep_alive(),
             "options": {"num_ctx": ctx, "num_predict": num_predict},
         }
-        timeout = remaining_timeout(state_, REWORK_TIMEOUT_CAP_SECONDS, stage="squad_rework")
+        timeout = remaining_timeout(state_, squad_rework_timeout(), stage="squad_rework")
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 response = await client.post(
                     f"{ollama_base}/api/chat",
                     json=payload,
-                    headers={"Authorization": f"Bearer {TOKEN_MAP.get(endpoint, 'ollama')}"},
+                    headers={"Authorization": f"Bearer {token}"},
                 )
             response.raise_for_status()
             body = response.json()

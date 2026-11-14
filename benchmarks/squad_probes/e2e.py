@@ -65,7 +65,7 @@ def main() -> int:
     parser.add_argument("--model", required=True, help="template name or model@node")
     parser.add_argument("--prompt", default=DEFAULT_PROMPT)
     parser.add_argument("--runs", type=int, default=1)
-    parser.add_argument("--timeout", type=float, default=1500.0)
+    parser.add_argument("--timeout", type=float, default=18000.0)
     parser.add_argument("--json", action="store_true", help="print full JSON per run")
     args = parser.parse_args()
     key = os.environ.get("MOE_API_KEY", "")

@@ -39,3 +39,22 @@ def test_retention_is_one_without_intro_and_outro():
 def test_retention_drops_when_judge_rewrites():
     assert retention_ratio("a completely different text", ["Alpha part."]) == 0.0
     assert retention_ratio("", ["x"]) == 0.0
+
+
+def test_user_facing_drops_process_talk_and_keeps_content():
+    from services.squad.assemble import user_facing
+
+    assert user_facing("Evaluation of the four work orders.") == ""
+    assert user_facing("Task 2 requires factual correction.") == ""
+    assert user_facing("Der Worker hat das Urteil geprüft.") == ""
+    assert user_facing("TCP and QUIC differ mainly in the handshake.") == "TCP and QUIC differ mainly in the handshake."
+    assert user_facing("") == ""
+
+
+def test_language_detection_and_note_text():
+    from services.squad.assemble import looks_german, unverified_note
+
+    assert looks_german("Erkläre bitte, wie TCP und QUIC sich unterscheiden.")
+    assert not looks_german("Explain how TCP and QUIC differ in the handshake.")
+    assert unverified_note("t1", "unclear", german=True).startswith("Dieser Teil konnte nicht verifiziert werden (t1)")
+    assert unverified_note("t1", "", german=False) == "This part could not be verified (t1):"

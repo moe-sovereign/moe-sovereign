@@ -17,11 +17,11 @@ import state
 from services.deadline import RequestDeadlineExceeded, wait_for_budget
 from services.squad.contracts import SquadTaskSpec
 from services.squad.dispatch import ContextFetcher
+from services.squad.template import squad_kb_timeout
 
 logger = logging.getLogger("MOE-SOVEREIGN")
 
 DEFAULT_MAX_CHARS = 6000  # about 9 s of prefill on a Tesla M60 at ~166 tok/s
-RETRIEVAL_TIMEOUT_SECONDS = 10.0
 
 
 def _max_chars() -> int:
@@ -68,7 +68,7 @@ async def fetch_task_context(
         raw = await wait_for_budget(
             manager.query_context(query, [], tenant_ids=tenant_ids),
             state_,
-            RETRIEVAL_TIMEOUT_SECONDS,
+            squad_kb_timeout(),
             stage="squad_kb",
         )
     except RequestDeadlineExceeded:

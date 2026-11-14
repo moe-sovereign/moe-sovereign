@@ -9,7 +9,7 @@ from typing import Any, Awaitable, Callable, Mapping
 from services.squad.contracts import SquadTaskSpec
 from services.squad.prompts import build_worker_system_prompt, build_worker_task_text
 from services.squad.slots import SlotPool
-from services.squad.template import SQUAD_DEFAULT_CTX
+from services.squad.template import SQUAD_DEFAULT_CTX, squad_keep_alive
 
 logger = logging.getLogger("MOE-SOVEREIGN")
 
@@ -51,6 +51,7 @@ async def run_squad_task(
             forced=False,
             context_window=ctx,
             _fixed_ctx=True,
+            _keep_alive=squad_keep_alive(),
         )
         item = dict(task)
         item["task"] = build_worker_task_text(spec, kb_context)

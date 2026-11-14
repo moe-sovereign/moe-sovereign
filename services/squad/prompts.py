@@ -44,8 +44,9 @@ def build_worker_system_prompt(spec: SquadTaskSpec) -> str:
         "A reviewer assembles all parts afterwards."
     )
     parts.append(
-        "Use the KNOWLEDGE CONTEXT of the work order as your primary source and cite it "
-        "with its [K<n>] ids. Do not invent sources."
+        "Use the KNOWLEDGE CONTEXT of the work order first and cite the [K<n>] ids of the lines you "
+        "rely on. Where the context is silent or irrelevant, answer from your own general knowledge "
+        "and do not cite. Never invent [K<n>] ids or sources."
     )
     parts.append(
         "Answer in exactly this format:\n"
@@ -54,8 +55,9 @@ def build_worker_system_prompt(spec: SquadTaskSpec) -> str:
         "<your result>\n"
         "EVIDENCE:\n"
         "- [K<n>] <short quote from the knowledge context that supports a claim>\n"
-        "If the work order cannot be completed, answer 'STATUS: blocked' followed by one line "
-        "with the reason. Do not guess."
+        "Answer 'STATUS: blocked' followed by one line with the reason only if the work order itself "
+        "cannot be done (for example it needs data that was not given). A missing or irrelevant "
+        "knowledge context alone is no reason to block."
     )
     return "\n\n".join(parts)
 
@@ -113,14 +115,17 @@ def build_judge_prompt(
         + "\n\n".join(blocks)
         + "\n\nAnswer with ONE JSON object and nothing else:\n"
         '{"verdicts": [{"id": "<work order id>", "verdict": "ok" | "fix" | "redo", '
-        '"failed": [<numbers of violated criteria>], "reason": "<max 25 words>"}],\n'
+        '"failed": [<numbers of violated criteria>], '
+        '"reason": "<max 20 words; empty string when the verdict is ok>"}],\n'
         ' "order": [<work order ids in the best reading order>],\n'
-        ' "intro": "<optional 1-2 sentence opening, max 80 words>",\n'
-        ' "bridges": {"<id>": "<optional one-sentence transition placed before that part>"},\n'
-        ' "outro": "<optional closing sentence, max 60 words>"}\n'
+        ' "intro": "",\n'
+        ' "bridges": {},\n'
+        ' "outro": ""}\n'
         f"There must be exactly one verdict for each of: {ids}.\n"
         "Use 'ok' when the criteria are met and the content is plausible. "
         "Use 'fix' for a small defect a worker can repair when told about it. "
         "Use 'redo' when the result is unusable or contradicts the question. "
-        "Never put result text of a work order into the JSON."
+        "Never put result text of a work order into the JSON. Leave intro, bridges and outro empty "
+        "unless a transition is truly needed; they are shown to the end user as part of the answer, "
+        "so they must never mention work orders, tasks, workers, reviewing, verdicts or verification."
     )

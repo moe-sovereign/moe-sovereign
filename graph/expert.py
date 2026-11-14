@@ -739,6 +739,9 @@ async def expert_worker(state_: AgentState):
                         # instance's own server-configured OLLAMA_KEEP_ALIVE
                         # default instead of silently overriding it.
                     }
+                    if model_cfg.get("_keep_alive") not in (None, ""):
+                        # Squad workers: keep the model resident between work orders and requests.
+                        _native_payload["keep_alive"] = model_cfg["_keep_alive"]
                     from services.model_capabilities import (
                         enforce_streaming_capability,
                         get_model_caps,

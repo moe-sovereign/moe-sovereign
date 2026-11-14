@@ -85,7 +85,7 @@ def main() -> int:
         print("MOE_API_KEY is not set", file=sys.stderr)
         return 2
     results = []
-    with httpx.Client(timeout=900.0) as client:
+    with httpx.Client(timeout=7200.0) as client:
         for model in args.models:
             for words in args.words:
                 row = probe(client, args.base.rstrip("/"), key, model, words, args.repeats)
