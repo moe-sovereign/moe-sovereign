@@ -103,6 +103,35 @@ def _as_str_list(value: Any) -> list[str]:
     return []
 
 
+TOOL_CATEGORIES = frozenset({"precision_tools", "research"})
+_TOOL_TASK_FIELDS = ("mcp_tool", "mcp_args", "tool", "tool_args", "arguments")
+
+
+def demote_tool_tasks(tasks: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Turn tool tasks into ``general`` work orders (squad workers have no tools).
+
+    The planner's base rules route numbers to ``precision_tools`` even when the squad
+    addendum says otherwise, and such a task without a concrete ``mcp_tool`` makes the
+    whole plan invalid. The task text is kept, so the worker computes it. Returns
+    ``(tasks, events)``.
+    """
+    events: list[dict] = []
+    out: list[dict] = []
+    for index, task in enumerate(tasks):
+        if isinstance(task, dict) and task.get("category") in TOOL_CATEGORIES:
+            fixed = {k: v for k, v in task.items() if k not in _TOOL_TASK_FIELDS}
+            fixed["category"] = SQUAD_CATEGORY
+            events.append({
+                "event": "squad_tool_task_demoted",
+                "task_id": str(task.get("id") or f"task{index}"),
+                "from": task.get("category"),
+            })
+            out.append(fixed)
+        else:
+            out.append(task)
+    return out, events
+
+
 def apply_squad_plan_contract(
     tasks: list[dict],
     input_query: str,

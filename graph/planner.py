@@ -66,7 +66,7 @@ from services.helpers import (
     _shadow_request, _shadow_lock,
 )
 from services.templates import _read_expert_templates, _read_cc_profiles
-from services.squad.contracts import apply_squad_plan_contract
+from services.squad.contracts import apply_squad_plan_contract, demote_tool_tasks
 from services.squad.prompts import PLANNER_SQUAD_ADDENDUM
 from services.skills import _build_skill_catalog
 from services.trivial_fast_path import (
@@ -312,6 +312,10 @@ async def planner_node(state_: AgentState):
 
     def _prepare_handoff_plan(tasks: list[dict]) -> tuple[list[dict], list[dict]]:
         """Apply every mandatory planner handoff contract on every plan path."""
+        if _squad_active:
+            tasks, _demoted = demote_tool_tasks(tasks)
+            if _demoted:
+                logger.info("Planner squad tool tasks demoted: %s", json.dumps(_demoted, ensure_ascii=False))
         tasks, deterministic_repairs = _repair_precision_task_contracts(
             tasks,
             state_.get("input", ""),

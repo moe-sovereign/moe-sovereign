@@ -132,3 +132,19 @@ def test_worker_error_marker_is_a_blocked_result():
     res = parse_worker_result("t0", "[qwen3.5:9b ERROR]: VRAM/HTTP")
     assert res.status == "blocked"
     assert "VRAM/HTTP" in res.blocked_reason
+
+
+def test_tool_tasks_become_general_orders_and_keep_their_text():
+    from services.squad.contracts import demote_tool_tasks
+
+    tasks = [
+        {"id": "a", "task": "compute 1730-1650", "category": "precision_tools", "mcp_tool": ""},
+        {"id": "b", "task": "explain", "category": "general"},
+        {"id": "c", "task": "look up", "category": "research"},
+        {"id": "d", "task": "other", "category": "code_reviewer"},
+    ]
+    out, events = demote_tool_tasks(tasks)
+    assert [t["category"] for t in out] == ["general", "general", "general", "code_reviewer"]
+    assert out[0]["task"] == "compute 1730-1650" and "mcp_tool" not in out[0]
+    assert [e["task_id"] for e in events] == ["a", "c"]
+    assert tasks[0]["category"] == "precision_tools"  # input is not mutated
