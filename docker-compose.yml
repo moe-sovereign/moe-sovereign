@@ -196,7 +196,7 @@ services:
 
   # --- LangGraph Orchestrator (Dein Kern-System) ---
   langgraph-app:
-    image: moe-sovereign-orchestrator:local
+    image: moe-sovereign-orchestrator:hebel-local
     build:
       context: .
       dockerfile: Dockerfile
