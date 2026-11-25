@@ -5,10 +5,15 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
-## [Unreleased] - 2026-11-24
+## [Unreleased] - 2026-11-25
 
 ### Fixed
 
+- **Critic misclassified decoratively-wrapped CONFIRMED verdicts.** A genuine confirmation wrapped in
+  markdown bold/quotes/backticks (`**CONFIRMED**`, `"CONFIRMED"`) fell into the non-compliant branch and
+  was logged as wasted judge work. `_critic_leading_confirmed` (`graph/synthesis.py`) tolerates decorative
+  prefixes only (strict superset of the former `startswith` acceptance); trailing-CONFIRMED deliberations
+  and `CONFIRMED errors ...` diagnoses stay non-compliant. Tests: `tests/test_critic_format.py`.
 - **Native inference calls (`model@node`) ran into `ReadTimeout` after 300 s.** Six call sites
   (`services/pipeline/chat.py`: global endpoints, user connections, both non-streaming httpx
   calls; `main.py`: `_stream_native_llm` read timeout) used a hardcoded `300` fallback, and
@@ -19,6 +24,17 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Squad deterministic pre-checks for language and word target** (`services/squad/prechecks.py`): two
+  judge-flagged rework reasons moved into cheap code. Answer-language mismatch (reuses `looks_german`,
+  fires only on ≥8 words with unambiguous disagreement) and missed word target (first numeric
+  `words`/`Wörter` acceptance criterion, fires below half the target). Both blocking; defaults unchanged.
+  Tests: `tests/test_squad_prechecks.py`.
+- **`SQUAD_REWORK_POLICY`** (`all` | `redo_only` | `off`, default `all` bit-identical;
+  `services/squad/judge.py`): bounds the largest avoidable stage. `redo_only` reworks only `redo` verdicts
+  or blocking pre-check findings and reports skipped `fix` verdicts in `metrics["rework_skipped_by_policy"]`;
+  `off` skips rework and marks would-be reworks unverified (fail-closed). Adds `metrics["rework_policy"]`.
+  Tests: `tests/test_squad_judge.py`. A/B measurement runbook (deploy-gated, pending):
+  `docs/experiments/2026-11-25-rework-policy-ab-runbook.md`.
 - **`INFERENCE_DEFAULT_TIMEOUT`** (seconds, env, code default `300`, `.env.example` suggests
   `1800`): fallback read timeout for servers and user connections without an explicit `timeout`.
 - Documentation of the `INFERENCE_SERVERS` fields `timeout`, `vram_gb` and `gpu_count` and of the

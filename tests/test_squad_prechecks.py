@@ -87,3 +87,57 @@ def test_a_result_that_recites_the_context_is_flagged_but_an_applied_one_is_not(
     assert any("restates" in f for f in precheck_result(spec, _res(body=recited), set(), "", context))
     assert not any("restates" in f for f in precheck_result(spec, _res(body=applied), set(), "", context))
     assert not any("restates" in f for f in precheck_result(spec, _res(body=recited), set(), "", ""))
+
+
+def test_german_question_english_answer_is_flagged():
+    from services.squad.prechecks import is_blocking
+
+    body = (
+        "Slow start doubles the congestion window every round trip until the threshold is reached, "
+        "then congestion avoidance grows it linearly over time."
+    )
+    out = precheck_result(
+        _spec(), _res(body=body, evidence=[]), set(),
+        question="Erkläre bitte den Unterschied zwischen TCP und QUIC und was das für die Latenz bedeutet.",
+    )
+    assert any("answer language differs" in f for f in out)
+    assert all(is_blocking(f) for f in out if "answer language differs" in f)
+
+
+def test_matching_language_is_not_flagged():
+    body = "Slow start doubles the congestion window every round trip until the threshold is reached."
+    assert not any(
+        "answer language differs" in f
+        for f in precheck_result(_spec(), _res(body=body, evidence=[]), set(), question="How do TCP and QUIC differ?")
+    )
+    german = "Der Sender verdoppelt das Fenster pro Round Trip, bis der Schwellwert erreicht ist, danach wächst es linear."
+    assert not any(
+        "answer language differs" in f
+        for f in precheck_result(
+            _spec(), _res(body=german, evidence=[]), set(),
+            question="Erkläre bitte, wie TCP das Fenster steuert und was das bedeutet.",
+        )
+    )
+
+
+def test_short_body_language_check_is_silent():
+    assert not any(
+        "answer language differs" in f
+        for f in precheck_result(_spec(), _res(body="ok short", evidence=[]), set(), question="Erkläre bitte TCP und QUIC im Detail.")
+    )
+
+
+def test_word_target_miss_is_flagged():
+    spec = SquadTaskSpec(id="a", task="t", acceptance=["about 200 words per section"])
+    out = precheck_result(spec, _res(body="Too short.", evidence=[]), set())
+    assert any("below half the requested word target" in f for f in out)
+
+
+def test_word_target_met_is_not_flagged():
+    spec = SquadTaskSpec(id="a", task="t", acceptance=["about 20 words"])
+    body = " ".join(["word"] * 25) + " [K1]"
+    assert not any("below half" in f for f in precheck_result(spec, _res(body=body), {"K1"}))
+
+
+def test_no_word_target_means_no_check():
+    assert not any("below half" in f for f in precheck_result(_spec(), _res(body="Short.", evidence=[]), set()))

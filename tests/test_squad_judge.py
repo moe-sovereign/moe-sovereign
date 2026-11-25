@@ -233,3 +233,40 @@ async def test_judge_sees_blocking_findings():
     judge = FakeJudge(_verdicts())
     await squad_merge(_state(raw_a="[qwen3.5:9b ERROR]: VRAM/HTTP"), judge, FakeRework(_worker_raw(BODY_A)))
     assert "worker blocked" in judge.calls[0]["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_policy_redo_only_skips_fix_but_keeps_blocking(monkeypatch):
+    monkeypatch.setenv("SQUAD_REWORK_POLICY", "redo_only")
+    judge, rework = FakeJudge(_verdicts(b="fix")), FakeRework(_worker_raw(BODY_B))
+    out = await squad_merge(_state(), judge, rework)
+    assert rework.calls == []
+    assert out["metrics"]["rework_skipped_by_policy"] == ["b"]
+    assert BODY_B in out["final"]
+
+
+@pytest.mark.asyncio
+async def test_policy_redo_only_still_reworks_redo(monkeypatch):
+    monkeypatch.setenv("SQUAD_REWORK_POLICY", "redo_only")
+    judge, rework = FakeJudge(_verdicts(a="redo")), FakeRework(_worker_raw(BODY_A))
+    out = await squad_merge(_state(), judge, rework)
+    assert [c[0] for c in rework.calls] == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_policy_off_marks_unverified_without_rework(monkeypatch):
+    monkeypatch.setenv("SQUAD_REWORK_POLICY", "off")
+    judge, rework = FakeJudge(_verdicts(a="redo")), FakeRework(_worker_raw(BODY_A))
+    out = await squad_merge(_state(), judge, rework)
+    assert rework.calls == []
+    assert out["metrics"]["unverified"] == 1
+    assert "could not be verified (a)" in out["final"]
+
+
+@pytest.mark.asyncio
+async def test_policy_default_all_is_bit_identical(monkeypatch):
+    monkeypatch.delenv("SQUAD_REWORK_POLICY", raising=False)
+    judge, rework = FakeJudge(_verdicts(a="fix")), FakeRework(_worker_raw(BODY_A))
+    out = await squad_merge(_state(), judge, rework)
+    assert [c[0] for c in rework.calls] == ["a"]
+    assert out["metrics"]["rework_policy"] == "all"

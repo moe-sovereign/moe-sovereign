@@ -136,5 +136,18 @@ reasoning, not exhaustively).
 
 1. Quality benchmark: `MOE_BENCHMARK_ORDER=squad` with an independent scorer.
 2. Rework policy as a switch (rework only `redo`, or none), because rework is the largest avoidable stage.
+   **Done (branch `feature/deterministic-quality-loop`):** `SQUAD_REWORK_POLICY=all|redo_only|off`
+   (`services/squad/judge.py`, default `all` bit-identical). `redo_only` reworks only `redo` verdicts or
+   blocking pre-check findings and reports skipped `fix` verdicts in `metrics["rework_skipped_by_policy"]`;
+   `off` skips rework and marks would-be reworks unverified (fail-closed).
 3. Planner time: a short plan from a smaller model for simple splits.
 4. Retrieval relevance filter and a gate that keeps unreviewed worker facts out of the production graph.
+5. **Done (same branch):** two further judge-flagged rework reasons moved into deterministic pre-checks
+   (`services/squad/prechecks.py`): answer-language mismatch (reuses `looks_german`) and missed word target
+   (first numeric `words`/`Wörter` acceptance criterion, fires below half the target). Both blocking, both
+   fire only on unambiguous signal.
+6. **Pending (deploy-gated):** local A/B of `all` vs `redo_only` on the two frozen prompts (short/long),
+   3 runs per cell, `--no-cache`. The policy is read from the orchestrator environment, so each arm needs
+   its own orchestrator configuration. Run only when no benchmark is active and after the branch is merged
+   and deployed; report latency, judge tokens, rework rate, retention with n/date/revision/limits and no
+   quality claim without an independent scorer (see `docs/experiments/2026-11-25-rework-policy-ab-runbook.md`).

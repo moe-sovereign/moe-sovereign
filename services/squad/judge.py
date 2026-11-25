@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from collections import Counter
 from typing import Any, Awaitable, Callable, Mapping, Sequence
@@ -44,6 +45,23 @@ Rework = Callable[
     [SquadTaskSpec, str, str, str, Mapping[str, Any], "str | None"],
     Awaitable[tuple["str | None", dict]],
 ]
+
+
+def rework_policy() -> str:
+    """Active squad rework policy: ``all`` (default), ``redo_only`` or ``off``.
+
+    ``all`` reworks every non-ok verdict or blocking pre-check finding (historic
+    behaviour). ``redo_only`` reworks only ``redo`` verdicts or blocking findings;
+    skipped ``fix`` verdicts keep their worker text and are reported in metrics.
+    ``off`` skips rework entirely and marks every would-be rework as unverified
+    (fail-closed: known-defective parts are never silently accepted). An invalid
+    value falls back to ``all``.
+    """
+    raw = (os.getenv("SQUAD_REWORK_POLICY", "all") or "all").strip().lower()
+    if raw not in ("all", "redo_only", "off"):
+        logger.warning("squad: invalid SQUAD_REWORK_POLICY=%r, falling back to 'all'", raw)
+        return "all"
+    return raw
 
 
 def _specs_from_plan(plan: Sequence[Any]) -> list[SquadTaskSpec]:
@@ -143,10 +161,27 @@ async def squad_merge(
         return None
 
     verdicts = {v.id: v for v in judge.verdicts}
-    to_rework = [
+    policy = rework_policy()
+    blocking = {spec.id: any(is_blocking(f) for f in findings[spec.id]) for spec in specs}
+    would_rework = [
         spec for spec in specs
-        if verdicts[spec.id].verdict != "ok" or any(is_blocking(f) for f in findings[spec.id])
+        if verdicts[spec.id].verdict != "ok" or blocking[spec.id]
     ]
+    if policy == "off":
+        to_rework = []
+        forced_unverified = would_rework
+        skipped_fix: list[SquadTaskSpec] = []
+    elif policy == "redo_only":
+        to_rework = [
+            spec for spec in would_rework
+            if verdicts[spec.id].verdict == "redo" or blocking[spec.id]
+        ]
+        forced_unverified = []
+        skipped_fix = [spec for spec in would_rework if spec not in to_rework]
+    else:
+        to_rework = would_rework
+        forced_unverified = []
+        skipped_fix = []
 
     async def _one_rework(spec: SquadTaskSpec) -> tuple[str, str | None, dict]:
         record = records.get(spec.id) or {}
@@ -196,7 +231,7 @@ async def squad_merge(
     for spec in specs:
         if spec.id in accepted_after_rework:
             bodies[spec.id] = accepted_after_rework[spec.id].body
-        elif spec in to_rework:
+        elif spec in to_rework or spec in forced_unverified:
             unverified += 1
             reason = verdicts[spec.id].reason or "; ".join(findings[spec.id]) or "criteria not met"
             notes[spec.id] = unverified_note(spec.id, reason, german)
@@ -212,6 +247,8 @@ async def squad_merge(
             v.id: {"verdict": v.verdict, "reason": v.reason[:200], "failed": v.failed}
             for v in judge.verdicts if v.verdict != "ok"
         },
+        "rework_policy": policy,
+        "rework_skipped_by_policy": [spec.id for spec in skipped_fix],
         "reworked": len(to_rework),
         "reworked_accepted": len(accepted_after_rework),
         "rework_outcomes": rework_outcomes,
