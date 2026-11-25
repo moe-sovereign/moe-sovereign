@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import re
 
+from services.squad.assemble import looks_german
 from services.squad.contracts import EVIDENCE_ID_RE, SquadTaskSpec, SquadWorkerResult
 
 # CJK/Hangul/Kana: small multilingual models occasionally slip into these mid-sentence.
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
 
 MIN_BODY_CHARS = 20
+# Word target stated in an acceptance criterion ("about 200 words", "200 Wörter"). First match wins.
+_WORD_TARGET_RE = re.compile(r"(\d+)\s*(?:words|wörter|worten)", re.IGNORECASE)
+# Language check only fires on a substantial body; short fragments carry too little signal.
+MIN_LANGUAGE_WORDS = 8
 # Findings the judge should see but that never force a rework on their own: small workers often
 # omit citations, and a forced second pass for that alone would double the work.
 SOFT_FINDING_MARKERS = ("no evidence is cited",)
@@ -68,4 +73,15 @@ def precheck_result(
         findings.append(f"cites unknown evidence id(s): {', '.join(unknown)}")
     if known_evidence_ids and not cited:
         findings.append("knowledge context was provided but no evidence is cited")
+    body_words = len(result.body.split())
+    if question and body_words >= MIN_LANGUAGE_WORDS and looks_german(question) != looks_german(result.body):
+        findings.append("answer language differs from the request language")
+    target = 0
+    for criterion in spec.acceptance:
+        match = _WORD_TARGET_RE.search(criterion)
+        if match:
+            target = int(match.group(1))
+            break
+    if target > 0 and body_words < 0.5 * target:
+        findings.append("answer is below half the requested word target")
     return findings
