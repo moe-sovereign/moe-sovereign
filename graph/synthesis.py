@@ -2323,6 +2323,27 @@ def _log_hallucination_check(state_: AgentState, corrected: bool, upgraded: bool
 
 _CRITIC_TRAILING_CONFIRMED_RE = re.compile(r'\bCONFIRMED\b\s*$', re.IGNORECASE)
 
+# Leading decorations a judge sometimes wraps around a bare CONFIRMED verdict
+# (markdown bold/italic, quotes, backticks). Stripping them lets a genuine
+# confirmation be recognised instead of falling into the non-compliant branch.
+_CRITIC_LEAD_DECOR = " \t\r\n*_\"'`“”«»"
+
+
+def _critic_leading_confirmed(critic_out: str) -> bool:
+    """True when the reply opens with a CONFIRMED verdict, tolerating decorative
+    prefixes (``**CONFIRMED**``, ``"CONFIRMED"``, ``CONFIRMED.``). A trailing
+    CONFIRMED after a deliberation, or ``CONFIRMED errors were ...`` (a diagnosis,
+    not a confirmation), stays False. Strict superset of the former
+    ``.upper().startswith("CONFIRMED")`` acceptance for decorative prefixes only.
+    """
+    cleaned = (critic_out or "").lstrip(_CRITIC_LEAD_DECOR)
+    if cleaned[:9].upper() != "CONFIRMED":
+        return False
+    rest = cleaned[9:].lstrip(" \t\r\n.!*_\"'`“”«»-")
+    if not rest:
+        return True
+    return rest[0].isupper()
+
 # The critic prompt explicitly bans opening with meta-commentary and names
 # "Factual errors were found"/"The answer contains mistakes" as examples of
 # what NOT to write. Observed live, twice, across unrelated tasks: the judge
@@ -2599,7 +2620,7 @@ async def critic_node(state_: AgentState):
             await _report("⚠️ Critic: judge refused (content filter?) — merger answer preserved")
             return {"final_response": final_response}
 
-        if critic_out.upper().startswith("CONFIRMED"):
+        if _critic_leading_confirmed(critic_out):
             await _report("✅ Critic: answer confirmed correct")
             await _record_stage(state_.get("response_id", ""), "critic", "confirmed")
             logger.info("✅ Critic: no errors found")
