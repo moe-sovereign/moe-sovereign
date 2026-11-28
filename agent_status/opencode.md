@@ -69,3 +69,15 @@ Pre-conditions verified:
 Notes:
 - Full live A/B mit echten Templates erfordert Benchmark-Key aus Admin Dashboard. Runbook bereit.
 - Legacy-Judge-Doppelarbeit (86% Latenzanteil synthesis.py Merger-Kette) ist NÄCHSTER Hebel.
+
+## 2026-11-28T18:45:00Z — deterministic-quality-loop — final report
+
+Plan / progress:
+- K0-K4, K6 IMPLEMENTED + DEPLOYED + LIVE TESTED auf hebel-local image.
+- Container langgraph-app läuft mit Policy default=all (bit-identisch historisch). .env enthält redo_only zur Aktivierung.
+Pre-conditions verified:
+- Tests: Squad+Critic+Trust+Sovereignty alle grün; native API health/ok.
+- Live Test: Planner generiert korrekt Squad Work Orders (4 Tasks), Worker scheitern an Infra (Node :11442 down) — NICHT am Code.
+Notes:
+- Größter verbliebener Hebel: Legacy-Judge-Doppelarbeit (86% Latenzanteil synthesis.py Merger-Kette) erfordert Template-Ablation oder Architekturänderung.
+- Ollama-Node 192.168.155.222:11442 reparieren = Voraussetzung für vollständigen A/B Benchmark.
