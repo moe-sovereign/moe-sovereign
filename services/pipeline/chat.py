@@ -30,7 +30,7 @@ from config import (
     RESEARCH_ROUTES_ENABLED,
     JUDGE_MODEL, JUDGE_URL, JUDGE_TOKEN,
     PLANNER_MODEL, PLANNER_URL, PLANNER_TOKEN,
-    URL_MAP, TOKEN_MAP, API_TYPE_MAP, TIMEOUT_MAP, INFERENCE_SERVERS_LIST,
+    URL_MAP, TOKEN_MAP, API_TYPE_MAP, TIMEOUT_MAP, INFERENCE_SERVERS_LIST, INFERENCE_DEFAULT_TIMEOUT,
     MODES, _MODEL_ID_TO_MODE, _CLAUDE_PRETTY_NAMES, _model_display_name,
     MAX_GRAPH_CONTEXT_CHARS, MCP_URL, GRAPH_VIA_MCP,
     CACHE_HIT_THRESHOLD, SOFT_CACHE_THRESHOLD, SOFT_CACHE_MAX_EXAMPLES,
@@ -82,7 +82,7 @@ from metrics import (
 from services.auth import _validate_api_key, _extract_api_key, _extract_session_id
 from services.kafka import _kafka_publish
 from services.routing import (
-    _resolve_user_experts, _resolve_template_prompts,
+    _resolve_user_experts, _resolve_template_prompts, template_state_extras, request_tenant_ids,
     _server_info, _is_endpoint_error,
 )
 from services.tracking import (
@@ -1846,7 +1846,7 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                         "model":    _req_model_base,
                         "node":     _ep_node,
                         "api_type": API_TYPE_MAP.get(_ep_node, "ollama"),
-                        "timeout":  TIMEOUT_MAP.get(_ep_node, 300),
+                        "timeout":  TIMEOUT_MAP.get(_ep_node, INFERENCE_DEFAULT_TIMEOUT),
                     }
                     break
             if _native_endpoint:
@@ -1861,7 +1861,7 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                     "model":      _req_model_base,
                     "node":       _req_node_hint,
                     "api_type":   _uc.get("api_type", "openai"),
-                    "timeout":    _uc.get("timeout", 300),
+                    "timeout":    _uc.get("timeout", INFERENCE_DEFAULT_TIMEOUT),
                     "_user_conn": True,
                 }
             elif not _req_node_hint:
@@ -1880,7 +1880,7 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                             "model":      _req_model_base,
                             "node":       _cname,
                             "api_type":   _uc.get("api_type", "openai"),
-                            "timeout":    _uc.get("timeout", 300),
+                            "timeout":    _uc.get("timeout", INFERENCE_DEFAULT_TIMEOUT),
                             "_user_conn": True,
                         }
                         break  # first matching connection wins
@@ -2454,7 +2454,7 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                 # stuck ("GPU discovery watchdog timed out") for every
                 # subsequent request until the container is restarted -- this
                 # keeps our own cancellation from ever triggering that.
-                async with httpx.AsyncClient(timeout=float(_native_endpoint.get("timeout", 300))) as _hc:
+                async with httpx.AsyncClient(timeout=float(_native_endpoint.get("timeout", INFERENCE_DEFAULT_TIMEOUT))) as _hc:
                     return await _hc.post(
                         _ns_base + "/api/chat",
                         headers={"Authorization": f"Bearer {_native_endpoint['token']}", "Content-Type": "application/json"},
@@ -2568,7 +2568,7 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                 # Shielded for the same reason as the native-Ollama branch
                 # above: a client disconnect must not cancel an in-flight
                 # model load on the shared node.
-                async with httpx.AsyncClient(timeout=float(_native_endpoint.get("timeout", 300))) as _hc:
+                async with httpx.AsyncClient(timeout=float(_native_endpoint.get("timeout", INFERENCE_DEFAULT_TIMEOUT))) as _hc:
                     return await _hc.post(
                         _native_oai_url,
                         headers={"Authorization": f"Bearer {_native_endpoint['token']}", "Content-Type": "application/json"},
@@ -2918,7 +2918,9 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                             no_cache=request.no_cache,
                             client_max_output_tokens=_client_max_output_tokens,
                             local_only=local_only,
-                            query_embedding=_query_embedding)
+                            query_embedding=_query_embedding,
+                            template_state={**template_state_extras(_tmpl_prompts),
+                                            "tenant_ids": request_tenant_ids(user_id, user_perms)})
 
         async def _lineage_wrapped_stream():
             """Wrap the upstream generator so COMPLETE/FAIL fires when streaming ends."""
@@ -2965,21 +2967,16 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
          "local_only_routing": local_only,
          # Prepend personal namespace so user-created knowledge is private by default.
          # graph_tenant permissions add team/tenant namespaces on top.
-         "tenant_ids": ([f"user:{user_id}"] if user_id and user_id != "anon" else [])
-                       + [t for t in user_perms.get("graph_tenant", [])
-                          if t != f"user:{user_id}"],
+         "tenant_ids": request_tenant_ids(user_id, user_perms),
          "provenance_sources": [],
          "retrieved_graph_chunks": [],
          "output_skill_body": "",
-         "enable_cache": _tmpl_prompts.get("enable_cache", True),
-         "enable_graphrag": _tmpl_prompts.get("enable_graphrag", True),
-         "enable_web_research": _tmpl_prompts.get("enable_web_research", True),
+         **template_state_extras(_tmpl_prompts),
          "complexity_level": _tmpl_prompts.get("complexity_level", ""),
          "deliberation_policy": _tmpl_prompts.get("deliberation_policy", {}),
          "deliberation_capacity": {},
          "deliberation_events": [],
          "search_fallback_ddg": _tmpl_prompts.get("search_fallback_ddg", _WEB_SEARCH_FALLBACK_DDG),
-         "graphrag_max_chars": _tmpl_prompts.get("graphrag_max_chars", 0),
          "history_max_turns": _tmpl_prompts.get("history_max_turns", 0),
          "history_max_chars": _tmpl_prompts.get("history_max_chars", 0),
          "planner_prompt": _tmpl_prompts["planner_prompt"],
