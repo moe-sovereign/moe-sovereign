@@ -36,6 +36,20 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Knowledge Base MCP Service (`mcp-knowledge`)** (`mcp_knowledge/`, compose service,
+  docs: `docs/reference/mcp-knowledge.md`): tenant-scoped, API-key-authenticated (fail-closed,
+  Valkey → Postgres fallback mirroring `services/auth.py`) Streamable-HTTP MCP on
+  `127.0.0.1:8004/mcp` (stateless). Six read-only tools expose the persistent knowledge
+  infrastructure to external harnesses: `knowledge_query` (GraphRAG context),
+  `knowledge_search`, `knowledge_provenance`, `knowledge_corrections` (Correction Memory),
+  `knowledge_episode_hint` (user-private episodic routing memory), `knowledge_stats`.
+  Every read filters `(tenant_id IN $tenant_ids OR tenant_id IS NULL)`; foreign-tenant
+  isolation verified live with a probe entity. Tests: `tests/test_mcp_knowledge_tenancy.py`.
+- **Streamable HTTP transport for `mcp-precision`** (`/mcp-http/mcp`, stateless; legacy
+  SSE stays mounted at `/mcp`): OpenCode and other `type: "remote"` MCP clients connect
+  natively without an `mcp-remote` stdio bridge. The StreamableHTTP session manager runs
+  via the FastAPI lifespan (`_precision_lifespan`), since Starlette does not propagate
+  lifespan events into mounted sub-apps.
 - **Endpoint Monitoring for user API connections** (`/endpoint-monitoring`,
   `admin_ui/endpoint_monitor.py`): admin-side health checks (GET model list, no token cost)
   for every connection across all users on a configurable interval (`ENDPOINT_HEALTH_INTERVAL_S`,
@@ -76,6 +90,9 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   natively without an `mcp-remote` stdio bridge. The StreamableHTTP session manager runs
   via the FastAPI lifespan (`_precision_lifespan`), since Starlette does not propagate
   lifespan events into mounted sub-apps.
+- **Documentation**: measured per-node performance for `qwen3.6:35b` (prefill/decode,
+  direct vs. gateway) and an open N11 cooling note in `docs/system/toolstack/ollama_cluster.md`;
+  `model@node` silent-fallback example.
 
 ---
 

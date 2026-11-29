@@ -18,7 +18,28 @@ from pydantic import BaseModel
 
 import state
 from services.pipeline.disconnect import ClientDisconnected, run_until_disconnect
+from services.research_threads import research_thread_id
 import starfleet_config as _starfleet
+
+
+async def _direct_fallback_response(kind: str, chat_id: str, mode: str, user_input: str, tmpl: dict, user_id: str, extra: dict | None = None):
+    """JSONResponse with one direct judge answer when PIPELINE_FALLBACK_DIRECT allows it for this failure kind, else None (services/direct_fallback.py)."""
+    from services.direct_fallback import completion_payload, direct_answer, fallback_enabled, judge_state
+    from services.inference import _invoke_judge_with_retry
+
+    if not fallback_enabled(kind):
+        return None
+    answer = await direct_answer(judge_state(tmpl, user_id), user_input, _invoke_judge_with_retry)
+    if not answer:
+        return None
+    try:
+        from services.decision_log import DecisionType, log_decision
+        log_decision(DecisionType.FALLBACK_DIRECT, chat_id, f"pipeline {kind}: answered by one direct judge call", {"kind": kind, "mode": mode})
+    except Exception as exc:  # noqa: BLE001 - logging must not fail the request
+        logger.debug("fallback decision log failed: %s", exc)
+    payload = completion_payload(chat_id, MODES.get(mode, MODES["default"])["model_id"], answer, kind)
+    payload.update(extra or {})  # e.g. moe_thread_id: the research driver drops a response that does not echo its thread id (A5 first runs: 206 answers lost)
+    return JSONResponse(status_code=200, content=payload)
 import mission_context as _mission_context
 from parsing import _oai_content_to_str, _extract_oai_images
 from config import (
@@ -27,6 +48,7 @@ from config import (
     CLAUDE_CODE_MODE, CLAUDE_CODE_REASONING_MODEL, CLAUDE_CODE_REASONING_ENDPOINT,
     _CLAUDE_CODE_TOOL_URL, _CLAUDE_CODE_TOOL_TOKEN, _CLAUDE_CODE_REASONING_URL,
     JUDGE_TIMEOUT, EXPERT_TIMEOUT, PLANNER_TIMEOUT, ORCHESTRATION_TIMEOUT,
+    RESEARCH_ROUTES_ENABLED,
     JUDGE_MODEL, JUDGE_URL, JUDGE_TOKEN,
     PLANNER_MODEL, PLANNER_URL, PLANNER_TOKEN,
     URL_MAP, TOKEN_MAP, API_TYPE_MAP, TIMEOUT_MAP, INFERENCE_SERVERS_LIST, INFERENCE_DEFAULT_TIMEOUT,
@@ -81,7 +103,7 @@ from metrics import (
 from services.auth import _validate_api_key, _extract_api_key, _extract_session_id
 from services.kafka import _kafka_publish
 from services.routing import (
-    _resolve_user_experts, _resolve_template_prompts,
+    _resolve_user_experts, _resolve_template_prompts, template_state_extras, request_tenant_ids,
     _server_info, _is_endpoint_error,
 )
 from services.tracking import (
@@ -2169,7 +2191,7 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
             or "[ROUTING: Use reasoning or general expert" in _raw_user_input
         )
         _auto_skill = None if _routing_bypass else _detect_file_skill(
-            request.files, _raw_user_input, allowed_skills
+            request.files, allowed_skills
         )
         if _auto_skill:
             _auto_input = f"/{_auto_skill} {_raw_user_input}"
@@ -2922,7 +2944,9 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                             no_cache=request.no_cache,
                             client_max_output_tokens=_client_max_output_tokens,
                             local_only=local_only,
-                            query_embedding=_query_embedding)
+                            query_embedding=_query_embedding,
+                            template_state={**template_state_extras(_tmpl_prompts),
+                                            "tenant_ids": request_tenant_ids(user_id, user_perms)})
 
         async def _lineage_wrapped_stream():
             """Wrap the upstream generator so COMPLETE/FAIL fires when streaming ends."""
@@ -2953,6 +2977,7 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
         0.001,
         ORCHESTRATION_TIMEOUT - (time.monotonic() - _request_started),
     )
+    _thread_id = research_thread_id(raw_request.headers.get("x-moe-research-thread")) or str(uuid.uuid4())
     try:
         result = await run_until_disconnect(raw_request, state.app_graph.ainvoke(
         {"input": user_input, "response_id": chat_id, "mode": mode,
@@ -2968,21 +2993,16 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
          "local_only_routing": local_only,
          # Prepend personal namespace so user-created knowledge is private by default.
          # graph_tenant permissions add team/tenant namespaces on top.
-         "tenant_ids": ([f"user:{user_id}"] if user_id and user_id != "anon" else [])
-                       + [t for t in user_perms.get("graph_tenant", [])
-                          if t != f"user:{user_id}"],
+         "tenant_ids": request_tenant_ids(user_id, user_perms),
          "provenance_sources": [],
          "retrieved_graph_chunks": [],
          "output_skill_body": "",
-         "enable_cache": _tmpl_prompts.get("enable_cache", True),
-         "enable_graphrag": _tmpl_prompts.get("enable_graphrag", True),
-         "enable_web_research": _tmpl_prompts.get("enable_web_research", True),
+         **template_state_extras(_tmpl_prompts),
          "complexity_level": _tmpl_prompts.get("complexity_level", ""),
          "deliberation_policy": _tmpl_prompts.get("deliberation_policy", {}),
          "deliberation_capacity": {},
          "deliberation_events": [],
          "search_fallback_ddg": _tmpl_prompts.get("search_fallback_ddg", _WEB_SEARCH_FALLBACK_DDG),
-         "graphrag_max_chars": _tmpl_prompts.get("graphrag_max_chars", 0),
          "history_max_turns": _tmpl_prompts.get("history_max_turns", 0),
          "history_max_chars": _tmpl_prompts.get("history_max_chars", 0),
          "planner_prompt": _tmpl_prompts["planner_prompt"],
@@ -3068,7 +3088,7 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
          "response_commit_sinks": {},
          "response_commit_errors": [],
          },
-        {"configurable": {"thread_id": str(uuid.uuid4())}},
+        {"configurable": {"thread_id": _thread_id}},
         ), timeout=_remaining_timeout)
     except ClientDisconnected:
         _elapsed_ms = round((time.monotonic() - _t_start) * 1000)
@@ -3121,6 +3141,9 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
             _ol_run_id, job_name="chat_completion",
             error=f"orchestration timeout after {ORCHESTRATION_TIMEOUT}s",
         )
+        _fb = await _direct_fallback_response("timeout", chat_id, mode, user_input, _tmpl_prompts, user_id, {"moe_thread_id": _thread_id} if RESEARCH_ROUTES_ENABLED else None)
+        if _fb is not None:
+            return _fb
         return JSONResponse(
             status_code=504,
             content={"error": {
@@ -3166,6 +3189,9 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                 cynefin_domain=_progress.get("cynefin_domain"),
             )
         await _ol_fail(_ol_run_id, job_name="chat_completion", error=str(exc))
+        _fb = await _direct_fallback_response("error", chat_id, mode, user_input, _tmpl_prompts, user_id, {"moe_thread_id": _thread_id} if RESEARCH_ROUTES_ENABLED else None)
+        if _fb is not None:
+            return _fb
         return JSONResponse(
             status_code=500,
             content={"error": {
@@ -3302,6 +3328,8 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
             "total_tokens":      p_tok + c_tok,
         },
     }
+    if RESEARCH_ROUTES_ENABLED:
+        resp["moe_thread_id"] = _thread_id  # handle for routes/research.py history/fork
     # Add provenance metadata if available (non-standard, backward-compatible)
     _prov = result.get("provenance_sources")
     if _prov:

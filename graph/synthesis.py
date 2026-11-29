@@ -14,6 +14,7 @@ import httpx
 
 import state
 from config import (
+    RESEARCH_ROUTES_ENABLED,
     MODES, _MODEL_ID_TO_MODE, EXPERTS, EXPERT_TIMEOUT, JUDGE_TIMEOUT,
     PLANNER_TIMEOUT, MAX_EXPERT_OUTPUT_CHARS, JUDGE_MODEL,
     HISTORY_MAX_TURNS, HISTORY_MAX_CHARS,
@@ -245,6 +246,37 @@ async def _call_rust_loom_check(source: str) -> dict:
         return {"compiles": None, "passed": None}
 
 
+_MERGER_MODES = ("default", "judge_solo", "evidence", "best_member")
+
+
+def _merger_mode() -> str:
+    """Research switch MERGER_MODE (default `default` = unchanged behaviour): how the judge uses the experts' answers.
+
+    judge_solo   the judge sees the request and the tool/graph/web evidence but none of the experts' answers
+    evidence     the experts' answers are shown as hints that may be wrong; the judge solves the task itself and names contradictions
+    judge_solo and evidence also replace the merging instructions of the mode prefix by a neutral "answer completely and correctly" prefix.
+    best_member  the judge copies the single expert answer it judges most likely correct, unchanged (no merging)
+    Used to test where the workflow loses against the single model (pre-registration B); not a product mode. The single-expert fast path is skipped
+    in every mode but `default`, so that all modes reach the judge.
+    """
+    mode = os.getenv("MERGER_MODE", "default").strip().lower()
+    return mode if mode in _MERGER_MODES else "default"
+
+
+_MERGER_EVIDENCE_HEADER = (
+    "EXPERT HINTS (answers of small specialist models; they may be wrong or contradict each other). Solve the task yourself from the request "
+    "and the data it contains; use a hint only where it agrees with your own working, and name a contradiction instead of averaging it away:\n"
+)
+_MERGER_SOLVE_PREFIX = (
+    "Answer the request completely and correctly. If it has several parts, address every part. Work from the data contained in the request "
+    "and compute carefully. Priority: MCP calculations (copy their result verbatim) > knowledge graph > web research > everything else.\n"
+)
+_MERGER_BEST_MEMBER_PREFIX = (
+    "You are given the request and the answers of several specialist models. Do not merge them. Decide which single answer is most likely "
+    "correct and output exactly that answer, unchanged.\n\n"
+)
+
+
 async def merger_node(state_: AgentState):
     from datetime import datetime
     from parsing import _extract_usage, _parse_expert_confidence, _expert_category, _dedup_by_category, _collect_conflicts, _improvement_ratio
@@ -337,6 +369,8 @@ async def merger_node(state_: AgentState):
         else state_.get("mcp_result") or ""
     )
     graph_ctx        = state_.get("graph_context")     or ""
+    # infrastructure knowledge from the broker (graph/knowledge_broker.py); a non-empty block means the judge must see it
+    knowledge_blk    = (state_.get("knowledge_block") or "") if os.getenv("KNOWLEDGE_TO_MERGER", "1") != "0" else ""
     reasoning        = state_.get("reasoning_trace")   or ""
     strategy_feedback = state_.get("strategy_feedback") or ""
 
@@ -795,7 +829,13 @@ async def merger_node(state_: AgentState):
         # Store compression telemetry in state for causal-path logging
         state_["graphrag_entities"] = state_.get("graphrag_entities") or []
         sections.append(f"STRUCTURED KNOWLEDGE (Ontology/Knowledge Graph):\n{_gctx}")
-    if expert_results:
+    if knowledge_blk:
+        sections.append(
+            "INFRASTRUCTURE KNOWLEDGE (known before planning, authoritative first; prefer it over model memory, "
+            f"and flag a contradiction):\n{knowledge_blk}"
+        )
+    _merger_mode_now = _merger_mode()
+    if expert_results and _merger_mode_now != "judge_solo":
         # Dynamic per-expert truncation: budget scales with expert count so
         # multi-expert synthesis retains enough of each response to synthesise.
         # With 1 expert: 3500 chars. With 2: 2800 each. With 4+: 2000 each.
@@ -833,7 +873,9 @@ async def merger_node(state_: AgentState):
             else:
                 trimmed.append(er)
 
-        if _n_experts > 1:
+        if _merger_mode_now == "evidence":
+            expert_header = _MERGER_EVIDENCE_HEADER
+        elif _n_experts > 1:
             expert_header = (
                 f"EXPERT RESPONSES ({_n_experts} domains — confidence-weighted synthesis):\n"
                 + "\n".join(weight_rows) + "\n"
@@ -920,6 +962,10 @@ async def merger_node(state_: AgentState):
 
     _custom_judge = (state_.get("judge_prompt") or "").strip()
     merger_prefix = _custom_judge if _custom_judge else mode_cfg["merger_prefix"]
+    if _merger_mode_now == "best_member":
+        merger_prefix = _MERGER_BEST_MEMBER_PREFIX
+    elif _merger_mode_now in ("judge_solo", "evidence"):
+        merger_prefix = _MERGER_SOLVE_PREFIX  # the default prefix tells the judge to integrate every expert, which these arms must not do
     _behavioral = (state_.get("behavioral_directives") or "").strip()
     if _behavioral:
         merger_prefix = f"MANDATORY RESPONSE DIRECTIVES (override all other instructions):\n{_behavioral}\n\n{merger_prefix}"
@@ -1062,12 +1108,13 @@ async def merger_node(state_: AgentState):
     )
     if (len(expert_results) == 1
             and not ensemble_results
-            and not web and not mcp_res and not math_res and not graph_ctx
+            and not web and not mcp_res and not math_res and not graph_ctx and not knowledge_blk
             and (
                 _parse_expert_confidence(expert_results[0]) == "high"
                 or _is_trivial_direct
             )
-            and mode in _single_expert_modes):
+            and mode in _single_expert_modes
+            and _merger_mode_now == "default"):
         _raw_fp = re.sub(r'^\[[^\]]+\]:\s*', '', expert_results[0])
         _details_m = re.search(r'DETAILS:\n?(.*)', _raw_fp, re.DOTALL)
         fast_resp = _details_m.group(1).strip() if _details_m else _raw_fp.strip()
@@ -1109,7 +1156,7 @@ async def merger_node(state_: AgentState):
     # auxiliary context needs merging, the judge call adds tokens without
     # discriminative power — take the consensus answer directly.
     # Flag: MOE_JUDGE_GATE=1 (services/judge_gate.py).
-    if not ensemble_results and not web and not mcp_res and not math_res and not graph_ctx:
+    if not ensemble_results and not web and not mcp_res and not math_res and not graph_ctx and not knowledge_blk:
         from services.judge_gate import should_skip_judge as _sj_gate
         _gate_inputs = [re.sub(r'^\[[^\]]+\]:\s*', '', r or '') for r in expert_results]
         _g_skip, _g_reason, _g_idx = _sj_gate(_gate_inputs)
@@ -2677,7 +2724,7 @@ async def critic_node(state_: AgentState):
         return {"final_response": final_response}
 
 
-async def quality_gate_node(state_: AgentState):
+async def _quality_gate_core(state_: AgentState):
     """Apply the final, non-bypassable quality/HITL decision.
 
     Trust is calculated in ``merger_node`` so self-critique can improve the
@@ -2741,6 +2788,8 @@ async def quality_gate_node(state_: AgentState):
             "quality_block_reason": decision.reason,
             "cynefin_domain": decision.cynefin_domain,
             "quality_gate_status": "blocked",
+            # the withheld draft never leaves the pipeline; research forks score it to separate answer quality from the gate verdict
+            **({"quality_blocked_draft": final_response} if RESEARCH_ROUTES_ENABLED else {}),
         }
 
     if decision.action == "pass":
@@ -2796,3 +2845,25 @@ async def quality_gate_node(state_: AgentState):
         "cynefin_domain": decision.cynefin_domain,
         "quality_gate_status": "pending",
     }
+
+
+async def _escalation_answer(state_: AgentState) -> str:
+    """One direct judge answer to the original request (VERIFIER_ESCALATE)."""
+    res = await _invoke_judge_with_retry(state_, str(state_.get("input") or ""), max_retries=1, temperature=0.0)
+    return (getattr(res, "content", "") or "").strip()
+
+
+async def quality_gate_node(state_: AgentState):
+    """Quality gate with the optional answer verifier in front (VERIFIER_MODE=off|shadow|gate, default off).
+
+    The verifier score is computed first and handed to the unchanged gate logic as extra state; in `shadow` mode it is only recorded,
+    in `gate` mode `evaluate_quality_gate` uses its verdict in place of the trust verdict. With the verifier off the gate runs exactly as before.
+    """
+    from services.answer_verifier import apply_verifier
+
+    extra = await apply_verifier(dict(state_))
+    if extra:
+        from services.answer_verifier import escalate
+        extra = {**extra, **await escalate(dict(state_), extra, _escalation_answer)}
+    out = await _quality_gate_core({**state_, **extra} if extra else state_)
+    return {**extra, **out} if extra else out
