@@ -48,3 +48,8 @@ class TestBuildDiagnosticMetadata:
         assert resp["metadata"]["self_critique_round"] == 1
         assert resp["metadata"]["trust_score"] == 0.5
         assert resp["metadata"]["trust_verdict"] == "PASS"
+
+    def test_squad_metrics_are_exposed_only_when_present(self):
+        assert "squad" not in _build_diagnostic_metadata({})
+        metrics = {"workers": 3, "judge_completion_tokens": 120, "retention_ratio": 0.97}
+        assert _build_diagnostic_metadata({"squad_metrics": metrics})["squad"] == metrics

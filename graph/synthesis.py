@@ -431,6 +431,78 @@ async def merger_node(state_: AgentState):
             logger.debug("Direct-response Constitution enforcement skipped: %s", exc)
             return response, []
 
+    # ── Squad mode: review-only judge, deterministic assembly ──────────────────
+    # The squad judge only returns verdicts against the planner's acceptance criteria; the
+    # answer is composed from the verbatim worker texts. When the review cannot run (invalid
+    # judge output) or other context (web/MCP/math) must be merged, every worker text goes to
+    # the regular merger below: the category de-duplication above would otherwise keep a single
+    # one of the identically categorised workers.
+    if (
+        state_.get("squad_mode")
+        and state_.get("squad_results")
+        and not state_.get("precision_prompt_projection")
+    ):
+        from metrics import (
+            PROM_SQUAD_REQUESTS, PROM_SQUAD_WORKERS, PROM_SQUAD_VERDICTS,
+            PROM_SQUAD_JUDGE_TOKENS, PROM_SQUAD_RETENTION,
+        )
+        _squad_out = None
+        if mcp_res or math_res or web:
+            logger.info("squad: web/MCP/math context present — regular merger over all worker results")
+            PROM_SQUAD_REQUESTS.labels(outcome="legacy_aux_context").inc()
+        else:
+            from services.squad.judge import squad_merge as _squad_merge
+            from services.squad.rework import rework_worker as _squad_rework
+            await _report("🧑‍⚖️ Squad: reviewing worker results against their acceptance criteria...")
+            _squad_out = await _squad_merge(state_, _invoke_judge_with_retry, _squad_rework)
+            if _squad_out is None:
+                logger.warning("squad: review unavailable — regular merger over all worker results")
+                PROM_SQUAD_REQUESTS.labels(outcome="legacy_degraded").inc()
+        if _squad_out is not None:
+            _sq_metrics = _squad_out["metrics"]
+            _sq_resp, _sq_violations = _enforce_direct_response(_squad_out["final"])
+            PROM_SQUAD_REQUESTS.labels(outcome="composed").inc()
+            PROM_SQUAD_WORKERS.observe(_sq_metrics["workers"])
+            for _sq_verdict, _sq_count in _sq_metrics["verdicts"].items():
+                PROM_SQUAD_VERDICTS.labels(verdict=_sq_verdict).inc(_sq_count)
+            PROM_SQUAD_JUDGE_TOKENS.observe(_sq_metrics["judge_completion_tokens"])
+            PROM_SQUAD_RETENTION.observe(_sq_metrics["retention_ratio"])
+            logger.info("🧑‍⚖️ Squad composed: %s", json.dumps(
+                {k: v for k, v in _sq_metrics.items() if k not in ("worker_seconds", "endpoints")}
+            ))
+            await _report(
+                f"🧑‍⚖️ Squad: {_sq_metrics['workers']} work orders reviewed "
+                f"({_sq_metrics['reworked']} reworked, {_sq_metrics['unverified']} unverified)"
+            )
+            await _record_stage(
+                state_.get("response_id", ""), "merger", "squad_composed",
+                f"workers={_sq_metrics['workers']} reworked={_sq_metrics['reworked']}",
+            )
+            return {
+                "final_response": _sq_resp,
+                "prompt_tokens": _squad_out["usage"]["prompt_tokens"],
+                "completion_tokens": _squad_out["usage"]["completion_tokens"],
+                "constitution_violations": _sq_violations,
+                "response_commit_context": {
+                    "fast_path": True,
+                    "squad": True,
+                    "judge_refined_cats": [],
+                    "corrections": list(
+                        (state_.get("response_commit_context") or {}).get("corrections") or []
+                    ),
+                },
+                "squad_composed": True,
+                "squad_metrics": _sq_metrics,
+                **_trust_state,
+            }
+        _squad_texts = [
+            str(rec.get("raw", "")) for rec in state_.get("squad_results") or []
+            if isinstance(rec, dict) and str(rec.get("raw", "")).strip()
+        ]
+        if _squad_texts:
+            expert_results = _squad_texts
+            ensemble_results = []
+
     # ── 3B: Confidence analysis (normal + ensemble results) ────────────────
     low_conf_critical = [
         r for r in (expert_results + ensemble_results)
@@ -453,7 +525,7 @@ async def merger_node(state_: AgentState):
     # round costs 1 judge call + N expert re-invocations, so capping trivial/
     # moderate requests to a single pass saves LLM calls on the cheap paths
     # without hurting complex multi-task answers (which keep the full budget).
-    _max_refine = JUDGE_REFINE_MAX_ROUNDS
+    _max_refine = 0 if state_.get("squad_mode") else JUDGE_REFINE_MAX_ROUNDS
     _is_trivial_direct = (
         state_.get("complexity_level") == "trivial"
         and bool(state_.get("trivial_fast_path"))
@@ -1920,6 +1992,12 @@ async def thinking_node(state_: AgentState):
     # Agent mode: skip thinking node — coding agents need low latency, not CoT
     if state_.get("mode") == "agent":
         return {"reasoning_trace": ""}
+    # Squad mode: the workers did the reasoning per work order and the squad judge only reviews
+    # the results. A chain-of-thought pass on the large judge model would repeat that work and
+    # its trace is never used by the review.
+    if state_.get("squad_mode") and state_.get("squad_results"):
+        logger.info("⚡ Thinking node skipped (squad mode: work was done by the workers)")
+        return {"reasoning_trace": ""}
     # Complexity routing: trivial/moderate requests skip thinking
     if state_.get("skip_thinking"):
         logger.info("⚡ Thinking node skipped (complexity routing)")
@@ -2038,6 +2116,11 @@ def _should_replan(state_: AgentState) -> str:
         if _gap and _gap.upper() != "COMPLETE" and _gap.lower() not in ("none", ""):
             logger.info(f"🔄 Agentic router: iteration {_iter}/{_max}, gap='{_gap[:60]}'")
             return "planner"
+
+    # A squad answer was assembled from reviewed worker texts; a generic self-critique round
+    # would re-solve the request on the large model and bring the doubled work back.
+    if state_.get("squad_composed"):
+        return "critic"
 
     # A precision-hybrid candidate has already isolated its sole model-authored
     # part. Send it directly to the scoped critic; a generic self-critique sees
@@ -2287,6 +2370,27 @@ def _log_hallucination_check(state_: AgentState, corrected: bool, upgraded: bool
 
 _CRITIC_TRAILING_CONFIRMED_RE = re.compile(r'\bCONFIRMED\b\s*$', re.IGNORECASE)
 
+# Leading decorations a judge sometimes wraps around a bare CONFIRMED verdict
+# (markdown bold/italic, quotes, backticks). Stripping them lets a genuine
+# confirmation be recognised instead of falling into the non-compliant branch.
+_CRITIC_LEAD_DECOR = " \t\r\n*_\"'`“”«»"
+
+
+def _critic_leading_confirmed(critic_out: str) -> bool:
+    """True when the reply opens with a CONFIRMED verdict, tolerating decorative
+    prefixes (``**CONFIRMED**``, ``"CONFIRMED"``, ``CONFIRMED.``). A trailing
+    CONFIRMED after a deliberation, or ``CONFIRMED errors were ...`` (a diagnosis,
+    not a confirmation), stays False. Strict superset of the former
+    ``.upper().startswith("CONFIRMED")`` acceptance for decorative prefixes only.
+    """
+    cleaned = (critic_out or "").lstrip(_CRITIC_LEAD_DECOR)
+    if cleaned[:9].upper() != "CONFIRMED":
+        return False
+    rest = cleaned[9:].lstrip(" \t\r\n.!*_\"'`“”«»-")
+    if not rest:
+        return True
+    return rest[0].isupper()
+
 # The critic prompt explicitly bans opening with meta-commentary and names
 # "Factual errors were found"/"The answer contains mistakes" as examples of
 # what NOT to write. Observed live, twice, across unrelated tasks: the judge
@@ -2373,6 +2477,10 @@ async def critic_node(state_: AgentState):
          hallucinate its own "corrections" just as easily as the experts did.
     """
     if state_.get("cache_hit") or state_.get("guard_blocked"):
+        return {"final_response": state_.get("final_response", "")}
+    if state_.get("squad_composed"):
+        # The squad judge already reviewed every part against its acceptance criteria. A critic
+        # pass on the large model would re-derive the facts of every part a second time.
         return {"final_response": state_.get("final_response", "")}
 
     _SAFETY_CRITICAL_CATS = {"medical_consult", "legal_advisor"}
@@ -2559,7 +2667,7 @@ async def critic_node(state_: AgentState):
             await _report("⚠️ Critic: judge refused (content filter?) — merger answer preserved")
             return {"final_response": final_response}
 
-        if critic_out.upper().startswith("CONFIRMED"):
+        if _critic_leading_confirmed(critic_out):
             await _report("✅ Critic: answer confirmed correct")
             await _record_stage(state_.get("response_id", ""), "critic", "confirmed")
             logger.info("✅ Critic: no errors found")

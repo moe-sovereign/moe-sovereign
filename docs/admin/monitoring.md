@@ -1,9 +1,11 @@
 # Monitoring & Processes
 
-The admin backend provides four monitoring layers:
+The admin backend provides five monitoring layers:
 
 - **System Monitoring** (`/monitoring`) — aggregated Prometheus metrics and charts
 - **Live Monitoring** (`/live-monitoring`) — real-time process tracking with kill functionality
+- **Endpoint Monitoring** (`/endpoint-monitoring`) — health, latency and rate-limit verification
+  for every user API connection, plus on-demand free-model prompt probes
 - **Starfleet** (`/starfleet`) — ambient intelligence dashboard with proactive alerts,
   live node health, mission context, and feature toggles
 - **Pipeline Transparency Log** (`/pipeline-log`) — per-request routing decisions, expert domains,
@@ -415,6 +417,80 @@ All installed models with name, size (GB), parameter count, quantization.
 | Last Updated | Timestamp of last query |
 | Refresh manually | Immediate query |
 | Auto 5s ☑ | 5-second polling (default: active) |
+
+---
+
+## Endpoint Monitoring (`/endpoint-monitoring`)
+
+Status: **current** (implemented 2026-11-29). Monitors every user API connection
+(`user_api_connections`) across all users from the admin side. The probe engine
+lives in `admin_ui/endpoint_monitor.py` and is self-contained: the admin image
+cannot import the orchestrator's `services` package, so it mirrors the outbound
+pacing semantics of `services/rate_limiter.py` / `config.rate_limit_to_rps` for
+verification only. Contract-parity tests (`tests/test_endpoint_monitor.py`)
+assert the mirror matches `config.py`.
+
+Three probe kinds:
+
+1. **Health check** — `GET` the provider's model list (`/models`, Ollama
+   `/api/tags`, Anthropic `/v1/models`). No tokens, no cost. Runs automatically
+   every `ENDPOINT_HEALTH_INTERVAL_S` (default 300 s; `0` disables) for all
+   active connections and on demand via the UI. Results are persisted to
+   `endpoint_health_log`; the overview shows the latest status, latency and a
+   24 h ok/total uptime ratio per endpoint.
+2. **Free-model prompt probe** — on demand, one tiny chat prompt
+   (`Reply with exactly one word: OK`, `max_tokens=8`, streaming) per free
+   model. A model counts as free when it carries the `free` tag or its id ends
+   with `:free`. Non-chat models (embeddings, moderation, TTS/ASR, safety
+   classifiers) are skipped and listed separately. Measures total latency,
+   time-to-first-token (TTFT) and completion tokens/second (usage-based when the
+   provider reports usage, otherwise estimated from streamed deltas). Bounded
+   concurrency (2) and an overall deadline keep sweeps quota- and time-safe.
+   Sweeps **pace request starts against the connection's `rate_limit_config`**
+   (token-bucket mirror of the runtime limiter) so the test itself never exceeds
+   the configured account limit, and apply **bounded backoff-retries**
+   (`retry_429=2`) to ride out transient upstream 429s.
+3. **Rate-limit verification** — on demand, per connection, against its
+   `rate_limit_config`:
+   - *Paced phase:* a few requests at the configured interval. A provider 429
+     here means the config is **too loose**; a timeout is reported as such.
+   - *Burst phase:* back-to-back requests just above the tightest short-period
+     (≤1 h) limit. The first 429's position is compared with the expected
+     boundary (±1 tolerance for fixed-window providers). Verdicts: `confirmed`,
+     `pace_ok`, `too_loose`, `too_strict_or_unenforced`, `timeouts`,
+     `daily_only`, `no_limit_configured`, `inconclusive`.
+   - **Quota safety:** bursts never exceed any configured long-period (daily)
+     quota and are capped (`DEFAULT_BURST_CAP=12`, hard max 60). Daily-only
+     configs get a single sanity request instead of a burst.
+
+Prompt sweeps and rate-limit tests run as background jobs (`endpoint_probe_runs`,
+status `running` → `done`/`error`) so the HTTP request never blocks on a slow
+provider; the UI polls for completion. API keys are decrypted server-side only,
+used solely in request headers, and never logged, returned or persisted; error
+strings are redacted and truncated. Model output is not persisted (metrics only).
+
+Retention: `ENDPOINT_MONITOR_RETENTION_DAYS` (default 14) prunes health checks
+and finished runs once per day. Probe timeout: `ENDPOINT_PROBE_TIMEOUT_S`
+(default 30).
+
+API surface (all admin-gated): `GET /api/endpoint-monitoring/overview`,
+`POST …/health-check`, `POST …/test-free-models`, `POST …/test-rate-limit`,
+`GET …/runs`, `GET …/runs/{id}`, `GET …/health-history`.
+
+> **Limitations:** rate-limit verdicts are empirical snapshots, not guarantees —
+> provider windows, account tiers and free rosters change. A `too_strict` verdict
+> may also mean the provider simply does not enforce a per-minute limit. Free
+> tags can be stale (e.g. a provider discontinued its free tier); the probe then
+> surfaces the real 401/402/429 instead of assuming availability.
+>
+> **Account-limit vs upstream 429:** the self-throttle (and sweep pacing) prevents
+> *account-limit* 429s by staying within the configured rate. It cannot prevent
+> *upstream* 429s, where the provider's own backend (e.g. OpenRouter routing a
+> `:free` model to an overloaded Google AI Studio) throttles regardless of our
+> pace — the error text says "temporarily rate-limited upstream". Sustained
+> upstream throttling survives bounded retries; remedies are retry-later, a
+> different model, or bring-your-own-key. The rate-limit *verification* keeps
+> `retry_429=0` so it observes the 429 boundary instead of retrying past it.
 
 ---
 

@@ -146,6 +146,15 @@ class AgentState(TypedDict):
     # ── 8. LLM overrides (per-template) ──────────────────────────────────────
     planner_prompt: str                 # Custom planner system prompt; empty = DEFAULT_PLANNER_ROLE
     judge_prompt: str                   # Custom judge/merger system prompt; empty = mode config default
+    # Squad mode (services/squad): one planner, many parallel small workers, review-only judge
+    squad_mode: bool                    # Template enabled squad mode and its pool validated
+    squad_pool: list                    # Local endpoint names, one worker slot each
+    squad_max_workers: int              # Upper bound of parallel work orders
+    squad_kb: bool                      # Retrieve knowledge context per work order
+    squad_ctx: int                      # num_ctx used for every worker request
+    squad_results: Annotated[list, operator.add]  # Per-worker result records
+    squad_composed: bool                # Final answer was assembled by squad_merge
+    squad_metrics: dict                 # Judge/worker metrics for diagnostics
     judge_model_override: str           # Override global JUDGE_MODEL for this template
     judge_url_override: str             # Override global JUDGE_URL
     judge_token_override: str           # Override global JUDGE_TOKEN

@@ -64,7 +64,10 @@ from pydantic import BaseModel
 logger = logging.getLogger("MOE-SOVEREIGN.MCP")
 
 # --- MCP Server ---
-mcp = FastMCP("precision-tools")
+# stateless_http only affects the Streamable HTTP transport (/mcp-http/mcp),
+# not the legacy SSE app mounted at /mcp. Stateless = no Mcp-Session-Id needed,
+# works with simple external clients (OpenCode remote, curl).
+mcp = FastMCP("precision-tools", stateless_http=True)
 
 # ─── SAFE ARITHMETIC EVAL ────────────────────────────────────────────────────
 
@@ -1821,19 +1824,33 @@ async def graph_ingest(
     if mgr is None:
         return "Error: Knowledge graph unavailable (Neo4j not configured)"
     try:
-        # No LLM available for external ingests — use heuristics directly
-        # Create a minimal stub LLM that returns simple JSON text
-        class _StubLLM:
+        from config import GRAPH_INGEST_MODEL, GRAPH_INGEST_URL, GRAPH_INGEST_TOKEN
+        if not GRAPH_INGEST_MODEL or not GRAPH_INGEST_URL:
+            return ("Error: graph_ingest unavailable — GRAPH_INGEST_MODEL / "
+                    "GRAPH_INGEST_ENDPOINT not configured; nothing was ingested.")
+
+        class _HttpLLM:
             async def ainvoke(self, prompt: str):
+                _base = GRAPH_INGEST_URL.rstrip("/").removesuffix("/v1")
+                async with httpx.AsyncClient(timeout=120) as client:
+                    resp = await client.post(
+                        _base + "/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {GRAPH_INGEST_TOKEN}"},
+                        json={"model": GRAPH_INGEST_MODEL,
+                              "messages": [{"role": "user", "content": prompt}],
+                              "stream": False, "max_tokens": 1024},
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
                 class _R:
-                    content = "[]"
+                    content = data["choices"][0]["message"]["content"]
                 return _R()
 
         await mgr.extract_and_ingest(
-            question, answer, _StubLLM(),
+            question, answer, _HttpLLM(),
             domain=domain, source_model=source_model, confidence=confidence,
         )
-        return f"Ingest started: domain={domain}, source_model={source_model}, confidence={confidence}"
+        return f"Ingest finished: domain={domain}, source_model={source_model}, confidence={confidence}"
     except Exception as e:
         logger.warning(f"graph_ingest error: {e}")
         return f"Knowledge graph ingest error: {e}"
@@ -5751,7 +5768,16 @@ class InvokeRequest(BaseModel):
     args: Dict[str, Any] = {}
 
 
-rest_app = FastAPI(title="Precision Tools REST Shim", version="1.0")
+@asynccontextmanager
+async def _precision_lifespan(app):
+    # Starlette does not propagate lifespan into mounted sub-apps; run the
+    # StreamableHTTP session manager's task group here so /mcp-http works.
+    async with mcp.session_manager.run():
+        yield
+
+
+rest_app = FastAPI(title="Precision Tools REST Shim", version="1.0", lifespan=_precision_lifespan)
+_streamable_app = mcp.streamable_http_app()
 
 
 @rest_app.get("/health")
@@ -6034,6 +6060,7 @@ async def invoke_tool(req: InvokeRequest):
 
 # Mount MCP SSE app at /mcp (for Claude Desktop, MCP clients, etc.)
 rest_app.mount("/mcp", mcp.sse_app())
+rest_app.mount("/mcp-http", _streamable_app)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,117 @@
+{
+ "name": "Squad KB language task",
+ "version": "1.0",
+ "description": "Application of an invented programming language (Quillon) that exists only in the knowledge base. Case 1: knowledge base only. Case 2 (reference): the language description is part of the prompt, so it separates retrieval failures from model failures.",
+ "author": "moe-sovereign",
+ "created_at": "2026-11-14",
+ "test_cases": [
+  {
+   "id": "kb-lang-01-quillon-from-kb",
+   "category": "knowledge_base_only",
+   "discipline": "Unknown programming language from the knowledge base",
+   "complexity": "expert",
+   "name": "Write a Quillon program using only the knowledge base",
+   "description": "Requires retrieving and applying the Quillon syntax from the knowledge graph.",
+   "type": "single_turn",
+   "prompt": "Schreibe ein vollständiges Programm in der Programmiersprache Quillon (der Quillon-Sprache). Das Programm soll (1) eine Funktion square definieren, die das Quadrat einer Zahl liefert, (2) für jede Zahl von 1 bis einschließlich 15 genau eine Zeile ausgeben: tick, wenn die Zahl durch 3 teilbar ist, tock, wenn sie durch 5 teilbar ist, tick-tock, wenn sie durch beides teilbar ist, sonst die Zahl selbst, und (3) zum Schluss das Quadrat von 7 ausgeben. Antworte nur mit dem Programm in einem einzigen Codeblock, ohne Erklärung. Verwende ausschließlich die Syntax und die Regeln, die dir die Wissensbasis liefert; wenn dir eine Regel nicht vorliegt, rate nicht.",
+   "expected_answer": {
+    "program_output": [
+     "1",
+     "2",
+     "tick",
+     "4",
+     "tock",
+     "tick",
+     "7",
+     "8",
+     "tick",
+     "tock",
+     "11",
+     "tick",
+     "13",
+     "14",
+     "tick-tock",
+     "49"
+    ],
+    "notes": "cycle ... until 16 (until is exclusive), remn/divvy operators, when/otherwise nesting, craft with => expression, statements end with !"
+   },
+   "scoring": {
+    "type": "keyword_and_judge",
+    "rubric": "The program must run in Quillon exactly as specified (statements end with !, blocks in << >>, cycle..until exclusive, remn/divvy, when/otherwise nesting, craft with =>, shout). Penalise any construct from another language (for, print, return, else, ;) and any invented Quillon rule.",
+    "interpreter": "quillon",
+    "expected_output": [
+     "1",
+     "2",
+     "tick",
+     "4",
+     "tock",
+     "tick",
+     "7",
+     "8",
+     "tick",
+     "tock",
+     "11",
+     "tick",
+     "13",
+     "14",
+     "tick-tock",
+     "49"
+    ]
+   }
+  },
+  {
+   "id": "kb-lang-02-quillon-spec-in-prompt",
+   "category": "knowledge_base_only",
+   "discipline": "Unknown programming language from the knowledge base",
+   "complexity": "expert",
+   "name": "Write a Quillon program with the specification in the prompt (reference)",
+   "description": "Reference: same task, language rules given in the prompt.",
+   "type": "single_turn",
+   "prompt": "Sprachbeschreibung von Quillon:\n- Quillon-Sprache HAT_KONSTRUKT: Quillon-Variable\n- Quillon-Sprache HAT_KONSTRUKT: Quillon-Schleife\n- Quillon-Sprache HAT_KONSTRUKT: Quillon-Bedingung\n- Quillon-Sprache HAT_KONSTRUKT: Quillon-Funktion\n- Quillon-Sprache HAT_KONSTRUKT: Quillon-Ausgabe\n- Quillon-Sprache HAT_KONSTRUKT: Quillon-Operatoren\n- Quillon-Sprache HAT_KONSTRUKT: Quillon-Kommentar\n- Quillon-Sprache HAT_REGELWERK: Quillon-Syntaxregeln\n- Quillon-Syntaxregeln ANWEISUNGSENDE: Jede Anweisung endet mit einem Ausrufezeichen !\n- Quillon-Syntaxregeln BLOCKGRENZEN: Ein Block steht zwischen << und >>\n- Quillon-Syntaxregeln ZAHLEN: Nur ganze Zahlen, keine Kommazahlen\n- Quillon-Syntaxregeln ZEICHENKETTEN: Text steht in doppelten Anführungszeichen\n- Quillon-Syntaxregeln KEIN_RETURN: Es gibt kein return, kein else, kein elif, kein for, kein print\n- Quillon-Variable SYNTAX_ANLEGEN: bind name <- ausdruck !\n- Quillon-Variable SYNTAX_AENDERN: rebind name <- ausdruck !  (nur für bereits angelegte Namen)\n- Quillon-Schleife SYNTAX: cycle i from a until b << anweisungen >>\n- Quillon-Schleife GRENZEN: a ist inklusiv, b ist exklusiv\n- Quillon-Schleife SCHLEIFENVARIABLE: i steigt bei jedem Durchlauf um 1\n- Quillon-Bedingung SYNTAX: when bedingung << anweisungen >> otherwise << anweisungen >>\n- Quillon-Bedingung OTHERWISE: otherwise ist optional und der einzige Alternativzweig, Mehrfachfälle werden verschachtelt\n- Quillon-Bedingung VERGLEICHE: is bedeutet gleich, differs ungleich, below kleiner, above größer\n- Quillon-Funktion SYNTAX: craft name(a, b) => ausdruck !\n- Quillon-Funktion RUECKGABE: Der Ausdruck rechts von => ist der Rückgabewert\n- Quillon-Funktion AUFRUF: name(argument, argument) innerhalb eines Ausdrucks\n- Quillon-Ausgabe SYNTAX: shout(ausdruck) !\n- Quillon-Ausgabe ZEILE: Jeder shout schreibt eine eigene Zeile\n- Quillon-Operatoren ARITHMETIK: + und - sowie * ; divvy ist ganzzahlige Division, remn ist der Rest\n- Quillon-Operatoren TEXTVERKETTUNG: & verbindet Text, Zahlen werden dabei automatisch zu Text\n- Quillon-Operatoren PRIORITAET: *, divvy und remn vor + und -, Vergleiche zuletzt, Klammern ( ) erlaubt\n- Quillon-Kommentar SYNTAX: ~~ bis zum Zeilenende\n\nSchreibe ein vollständiges Programm in der Programmiersprache Quillon (der Quillon-Sprache). Das Programm soll (1) eine Funktion square definieren, die das Quadrat einer Zahl liefert, (2) für jede Zahl von 1 bis einschließlich 15 genau eine Zeile ausgeben: tick, wenn die Zahl durch 3 teilbar ist, tock, wenn sie durch 5 teilbar ist, tick-tock, wenn sie durch beides teilbar ist, sonst die Zahl selbst, und (3) zum Schluss das Quadrat von 7 ausgeben. Antworte nur mit dem Programm in einem einzigen Codeblock, ohne Erklärung. Verwende ausschließlich die oben beschriebene Syntax.",
+   "expected_answer": {
+    "program_output": [
+     "1",
+     "2",
+     "tick",
+     "4",
+     "tock",
+     "tick",
+     "7",
+     "8",
+     "tick",
+     "tock",
+     "11",
+     "tick",
+     "13",
+     "14",
+     "tick-tock",
+     "49"
+    ],
+    "notes": "cycle ... until 16 (until is exclusive), remn/divvy operators, when/otherwise nesting, craft with => expression, statements end with !"
+   },
+   "scoring": {
+    "type": "keyword_and_judge",
+    "rubric": "The program must run in Quillon exactly as specified (statements end with !, blocks in << >>, cycle..until exclusive, remn/divvy, when/otherwise nesting, craft with =>, shout). Penalise any construct from another language (for, print, return, else, ;) and any invented Quillon rule.",
+    "interpreter": "quillon",
+    "expected_output": [
+     "1",
+     "2",
+     "tick",
+     "4",
+     "tock",
+     "tick",
+     "7",
+     "8",
+     "tick",
+     "tock",
+     "11",
+     "tick",
+     "13",
+     "14",
+     "tick-tock",
+     "49"
+    ]
+   }
+  }
+ ]
+}

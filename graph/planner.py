@@ -67,6 +67,8 @@ from services.helpers import (
     _shadow_request, _shadow_lock,
 )
 from services.templates import _read_expert_templates, _read_cc_profiles
+from services.squad.contracts import apply_squad_plan_contract, demote_tool_tasks
+from services.squad.prompts import PLANNER_SQUAD_ADDENDUM
 from services.skills import _build_skill_catalog
 from services.trivial_fast_path import (
     MATH_SIGNAL_PATTERN as _MATH_TEMP_PATTERN,
@@ -279,6 +281,13 @@ async def planner_node(state_: AgentState):
 
     _plan_iteration = int(state_.get("agentic_iteration") or 0)
 
+    # Squad mode: trivial requests keep the normal single-expert path. The flag is refined
+    # below once the final complexity (incl. the Day-2 upgrade) is known.
+    from complexity_estimator import estimate_complexity as _squad_estimate
+    _squad_active = bool(state_.get("squad_mode")) and (
+        (state_.get("complexity_level") or _squad_estimate(state_["input"])) != "trivial"
+    )
+
     def _request_tool_schemas() -> dict:
         """Use the preflight snapshot for required tools within this request."""
         schemas = dict(state.MCP_TOOL_SCHEMAS)
@@ -301,6 +310,10 @@ async def planner_node(state_: AgentState):
 
     def _prepare_handoff_plan(tasks: list[dict]) -> tuple[list[dict], list[dict]]:
         """Apply every mandatory planner handoff contract on every plan path."""
+        if _squad_active:
+            tasks, _demoted = demote_tool_tasks(tasks)
+            if _demoted:
+                logger.info("Planner squad tool tasks demoted: %s", json.dumps(_demoted, ensure_ascii=False))
         tasks, deterministic_repairs = _repair_precision_task_contracts(
             tasks,
             state_.get("input", ""),
@@ -318,14 +331,28 @@ async def planner_node(state_: AgentState):
                 "Planner depends_on normalized: %s",
                 json.dumps(_dep_repairs, ensure_ascii=False),
             )
-        # Hotspot Dispersal across dedicated Ollama GPUs (Phase 3)
-        _template_cats = set(state_.get("user_experts", {}).keys()) if state_.get("user_experts") else None
-        prepared, _hotspot_repairs = _disperse_category_hotspots(prepared, available_categories=_template_cats)
-        if _hotspot_repairs:
-            logger.info(
-                "Planner category hotspots dispersed: %s",
-                json.dumps(_hotspot_repairs, ensure_ascii=False),
+        if _squad_active:
+            # Squad mode keeps every work order on the single worker category; the slot pool
+            # spreads them over the GPUs, so category hotspot dispersal must not remap them.
+            prepared, _squad_events = apply_squad_plan_contract(
+                prepared,
+                state_.get("input", ""),
+                int(state_.get("squad_max_workers") or 1),
             )
+            if _squad_events:
+                logger.info(
+                    "Planner squad contract normalized: %s",
+                    json.dumps(_squad_events, ensure_ascii=False),
+                )
+        else:
+            # Hotspot Dispersal across dedicated Ollama GPUs (Phase 3)
+            _template_cats = set(state_.get("user_experts", {}).keys()) if state_.get("user_experts") else None
+            prepared, _hotspot_repairs = _disperse_category_hotspots(prepared, available_categories=_template_cats)
+            if _hotspot_repairs:
+                logger.info(
+                    "Planner category hotspots dispersed: %s",
+                    json.dumps(_hotspot_repairs, ensure_ascii=False),
+                )
         # Prune artificial sequential chains lacking genuine data flow
         prepared, _prune_repairs = _prune_artificial_dependencies(prepared)
         if _prune_repairs:
@@ -431,6 +458,10 @@ async def planner_node(state_: AgentState):
                 "tools": _tool_contract_fp,
                 "planner_prompt": state_.get("planner_prompt") or "",
                 "role_limit": os.getenv("PLANNER_ROLE_MAX_CHARS", "8000"),
+                "squad": (
+                    int(state_.get("squad_max_workers") or 0)
+                    if state_.get("squad_mode") else 0
+                ),
                 **({"knowledge": _hashlib.sha256(_knowledge_for_planner.encode()).hexdigest()[:12]} if _knowledge_for_planner else {}),
             },
             ensure_ascii=False,
@@ -512,6 +543,23 @@ async def planner_node(state_: AgentState):
             _routing = dict(_routing)
             _routing["max_tasks"] = 2
             logger.info("🧠 Multi-fact memory_recall: max_tasks=2")
+    _squad_active = bool(state_.get("squad_mode")) and _complexity != "trivial"
+    if _squad_active:
+        _routing = dict(_routing)
+        _routing["max_tasks"] = max(
+            1, min(int(state_.get("squad_max_workers") or 1), PLANNER_MAX_TASKS)
+        )
+
+    def _squad_wrap(planner_prompt_text: str) -> str:
+        """Insert the squad addendum in front of the final request block of the prompt."""
+        if not _squad_active:
+            return planner_prompt_text
+        addendum = PLANNER_SQUAD_ADDENDUM.format(max_workers=_routing["max_tasks"])
+        head, sep, tail = planner_prompt_text.rpartition("\nRequest: " + state_["input"])
+        if not sep:
+            return planner_prompt_text + addendum
+        return head.rstrip() + "\n" + addendum + "\n" + sep.lstrip("\n") + tail
+
     PROM_COMPLEXITY.labels(level=_complexity).inc()
     logger.info(f"📊 Complexity: {_complexity} → {_routing}")
     # Map complexity to cost tier for OpEx tracking and expert-tier enforcement.
@@ -1108,9 +1156,9 @@ JSON array:"""
                     f"aim for at most {_routing['max_tasks']} executable tasks, "
                     f"never exceed {PLANNER_MAX_TASKS}"
                 )
-                _attempt_prompt = _build_compact_prompt(_retry_task_budget) + _contract_repair_hint
+                _attempt_prompt = _squad_wrap(_build_compact_prompt(_retry_task_budget)) + _contract_repair_hint
             else:
-                _attempt_prompt = prompt + _contract_repair_hint
+                _attempt_prompt = _squad_wrap(prompt) + _contract_repair_hint
             res, _planner_fb = await _invoke_planner_with_retry(
                 _attempt_state,
                 _attempt_prompt,

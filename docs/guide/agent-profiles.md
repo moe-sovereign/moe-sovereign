@@ -163,6 +163,32 @@ opencode
   configured in MoE Sovereign appear as selectable models.
 - Tool use support depends on the OpenCode version. Check the project
   documentation for the latest capabilities.
+- **Direct MCP attachment:** OpenCode can use the sovereign stack's tools
+  natively. The knowledge base is exposed via `mcp-knowledge` (Streamable HTTP,
+  API-key auth, tenant-scoped) and the precision tools via `mcp-precision`'s
+  Streamable endpoint — see [Knowledge Base MCP Service](../reference/mcp-knowledge.md):
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "moe-knowledge": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8004/mcp",
+        "oauth": false,
+        "headers": { "Authorization": "Bearer {env:MOE_API_KEY}" },
+        "codemode": false
+      },
+      "moe-precision": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8003/mcp-http/mcp",
+        "oauth": false,
+        "codemode": false
+      }
+    }
+  }
+}
+```
 - Streaming is fully supported.
 
 ---

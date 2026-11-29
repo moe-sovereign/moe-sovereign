@@ -17,6 +17,12 @@ PROM_REQUESTS        = Counter('moe_requests_total',           'Total requests',
 PROM_BUDGET_EXCEEDED = Counter('moe_budget_exceeded_total',    'Budget limit exceeded',       ['user_id', 'limit_type'])
 PROM_EXPERT_CALLS    = Counter('moe_expert_calls_total',       'Expert model calls',          ['model', 'category', 'node'])
 PROM_CONFIDENCE      = Counter('moe_expert_confidence_total',  'Expert confidence level',     ['level', 'category'])
+# Squad mode (services/squad): parallel small workers, review-only judge
+PROM_SQUAD_REQUESTS  = Counter('moe_squad_requests_total',     'Squad-mode merges',            ['outcome'])
+PROM_SQUAD_WORKERS   = Histogram('moe_squad_workers',          'Work orders per squad request', buckets=(1, 2, 3, 4, 5, 6, 7, 8, 12))
+PROM_SQUAD_VERDICTS  = Counter('moe_squad_verdict_total',      'Squad judge verdicts',         ['verdict'])
+PROM_SQUAD_JUDGE_TOKENS = Histogram('moe_squad_judge_completion_tokens', 'Squad judge output tokens', buckets=(32, 64, 128, 256, 512, 1024, 2048))
+PROM_SQUAD_RETENTION = Histogram('moe_squad_retention_ratio',  'Share of the final answer taken verbatim from worker results', buckets=(0.5, 0.7, 0.8, 0.9, 0.95, 0.99, 1.0))
 # Two-tier escalation outcome per category. decision:
 #   t1_high_skip  — a T1 expert returned high confidence; T2 was skipped (cheap path won)
 #   t2_escalated  — no T1 high confidence; T2 (large fallback models) ran

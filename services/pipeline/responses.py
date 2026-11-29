@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+from services.squad.template import squad_state_fields
 import re
 import time
 import uuid
@@ -290,6 +291,7 @@ async def _invoke_pipeline_for_responses(
             user_experts=user_experts,
             planner_prompt=_tp.get("planner_prompt", ""),
             judge_prompt=_tp.get("judge_prompt", ""),
+            squad=squad_state_fields(_tp),
             judge_model_override=_tp.get("judge_model_override", ""),
             judge_url_override=_tp.get("judge_url_override", ""),
             judge_token_override=_tp.get("judge_token_override", ""),

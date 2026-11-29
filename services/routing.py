@@ -24,6 +24,7 @@ from services.debate_analysis.contracts import (
     parse_debate_analysis_policy,
 )
 from services.templates import _read_expert_templates
+from services.squad.template import resolve_squad_config, squad_state_fields
 
 logger = logging.getLogger("MOE-SOVEREIGN")
 
@@ -355,6 +356,7 @@ def _resolve_template_prompts(
         "agent_cache": AGENT_CACHE_ENABLED,
         "agent_graphrag": AGENT_GRAPHRAG_ENABLED,
         "agent_ingest": AGENT_INGEST_ENABLED,
+        **squad_state_fields(None),
     }
     try:
         selection = _resolve_template_selection(
@@ -468,6 +470,7 @@ def _resolve_template_prompts(
             "agent_cache":             bool(tmpl.get("agent_cache", AGENT_CACHE_ENABLED)),
             "agent_graphrag":          bool(tmpl.get("agent_graphrag", AGENT_GRAPHRAG_ENABLED)),
             "agent_ingest":            bool(tmpl.get("agent_ingest", AGENT_INGEST_ENABLED)),
+            **resolve_squad_config(tmpl, URL_MAP),
         }
     except DeliberationPolicyError:
         raise

@@ -4,6 +4,7 @@ import asyncio
 import json
 import hashlib
 import os
+from services.squad.template import squad_state_fields
 import re
 import time
 import uuid
@@ -248,6 +249,7 @@ async def _ollama_internal_stream(
         user_experts=user_experts,
         planner_prompt=tmpl_prompts["planner_prompt"],
         judge_prompt=tmpl_prompts["judge_prompt"],
+        squad=squad_state_fields(tmpl_prompts),
         judge_model_override=tmpl_prompts["judge_model_override"],
         judge_url_override=tmpl_prompts["judge_url_override"],
         judge_token_override=tmpl_prompts["judge_token_override"],

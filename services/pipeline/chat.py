@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+from services.squad.template import squad_state_fields
 import re
 import time
 import uuid
@@ -1623,11 +1624,15 @@ def _build_diagnostic_metadata(result: dict) -> dict:
     never a direct assignment, so it can never clobber the "sources" or
     "candidate" metadata keys set elsewhere in chat_completions().
     """
-    return {
+    meta = {
         "self_critique_round": int(result.get("self_critique_round") or 0),
         "trust_score": result.get("trust_score"),
         "trust_verdict": result.get("trust_verdict") or None,
     }
+    if result.get("squad_metrics"):
+        # Only present when squad mode composed the answer: judge/worker token and time metrics.
+        meta["squad"] = result["squad_metrics"]
+    return meta
 
 
 async def chat_completions(raw_request: Request, request: ChatCompletionRequest):
@@ -2912,6 +2917,7 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                             user_permissions=user_perms, user_experts=user_experts,
                             planner_prompt=_tmpl_prompts["planner_prompt"],
                             judge_prompt=_tmpl_prompts["judge_prompt"],
+                            squad=squad_state_fields(_tmpl_prompts),
                             judge_model_override=_tmpl_prompts["judge_model_override"],
                             judge_url_override=_tmpl_prompts["judge_url_override"],
                             judge_token_override=_tmpl_prompts["judge_token_override"],
@@ -3001,6 +3007,7 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
          "history_max_chars": _tmpl_prompts.get("history_max_chars", 0),
          "planner_prompt": _tmpl_prompts["planner_prompt"],
          "judge_prompt":   _tmpl_prompts["judge_prompt"],
+         **squad_state_fields(_tmpl_prompts),
          "judge_model_override":   _tmpl_prompts["judge_model_override"],
          "judge_url_override":     _tmpl_prompts["judge_url_override"],
          "judge_token_override":   _tmpl_prompts["judge_token_override"],

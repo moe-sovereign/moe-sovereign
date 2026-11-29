@@ -360,11 +360,16 @@ async def expert_worker(state_: AgentState):
             )
             if os.getenv("EXPERT_SYSTEM_PROMPT", "default") == "plain":
                 _expert_sys = ""  # research switch (pre-registration O4): the experts' fine-tuning prompt halves their accuracy when it is used at inference (F33)
-            _base_static_sys = (
-                _expert_sys
-                + mode_cfg["expert_suffix"]
-                + _conf_format_for_mode(mode)
-            )
+            if model_cfg.get("_squad_worker"):
+                # The work order defines the answer protocol (STATUS/RESULT/EVIDENCE); the generic
+                # expert confidence format would conflict with it and leak into the answer.
+                _base_static_sys = _expert_sys
+            else:
+                _base_static_sys = (
+                    _expert_sys
+                    + mode_cfg["expert_suffix"]
+                    + _conf_format_for_mode(mode)
+                )
             sys_prompt = _base_static_sys
             # _dynamic_sys_parts: per-session or per-query additions — not cached.
             _dynamic_sys_parts: list = []
@@ -643,15 +648,20 @@ async def expert_worker(state_: AgentState):
             # Only send num_ctx when the template explicitly sets context_window.
             # Without an explicit override, rely on OLLAMA_CONTEXT_LENGTH / Modelfile defaults —
             # sending the GGUF training context would downgrade and reload an already-warm model.
-            _expert_ctx_for_api = (
-                adaptive_context_window(
-                    _expert_ctx_window,
-                    f"{sys_prompt}\n\n{task_text}",
-                    _expert_max_tokens,
+            if model_cfg.get("_fixed_ctx") and _expert_ctx_override > 0:
+                # Squad workers: one constant num_ctx on every request. Scaling it down for short
+                # prompts would make a single-GPU Ollama instance reload the model on every change.
+                _expert_ctx_for_api = _expert_ctx_window
+            else:
+                _expert_ctx_for_api = (
+                    adaptive_context_window(
+                        _expert_ctx_window,
+                        f"{sys_prompt}\n\n{task_text}",
+                        _expert_max_tokens,
+                    )
+                    if _expert_ctx_override > 0
+                    else 0
                 )
-                if _expert_ctx_override > 0
-                else 0
-            )
             # Never downgrade a warm model: adaptive_context_window() scales DOWN
             # to save VRAM on short prompts, but llama-server can't resize a
             # running instance's context -- a smaller request for the SAME model
@@ -744,6 +754,9 @@ async def expert_worker(state_: AgentState):
                         # instance's own server-configured OLLAMA_KEEP_ALIVE
                         # default instead of silently overriding it.
                     }
+                    if model_cfg.get("_keep_alive") not in (None, ""):
+                        # Squad workers: keep the model resident between work orders and requests.
+                        _native_payload["keep_alive"] = model_cfg["_keep_alive"]
                     from services.model_capabilities import (
                         enforce_streaming_capability,
                         get_model_caps,
@@ -1054,6 +1067,22 @@ async def expert_worker(state_: AgentState):
             ]
             if _local_experts:
                 all_experts = _local_experts
+
+        # Squad mode: a work order written by the planner runs on its own worker endpoint with its
+        # own prompt and knowledge context; no tier escalation, no shadow experts, no ensemble.
+        if state_.get("squad_mode") and cat == "general" and all_experts and task.get("_squad"):
+            from config import TOKEN_MAP as _SQUAD_TOKEN_MAP
+            from services.squad.dispatch import run_squad_task
+            from services.squad.slots import get_pool as _squad_get_pool
+            _squad_fetch = None
+            if state_.get("squad_kb"):
+                from services.squad.retrieval import make_context_fetcher
+                _squad_fetch = make_context_fetcher()
+            return await run_squad_task(
+                i, task, all_experts[0], state_, run_single,
+                _squad_get_pool(state_.get("squad_pool") or []),
+                URL_MAP, _SQUAD_TOKEN_MAP, fetch_context=_squad_fetch,
+            )
 
         # Collect forced shadow experts — skip any whose domain/category or single-slot endpoint
         # is already explicitly planned as a separate task in this plan, avoiding endpoint queue collisions.
@@ -1940,7 +1969,7 @@ async def expert_worker(state_: AgentState):
             tid = orig_task.get("id", "")
             if tid:
                 combined = " | ".join(r.get("res", "") for r in group if r.get("res"))
-                prior_outputs[tid] = combined[:400]
+                prior_outputs[tid] = combined[:4000 if state_.get("squad_mode") else 400]
                 successful_models = [
                     r.get("model_cat")
                     for r in group
@@ -1958,7 +1987,12 @@ async def expert_worker(state_: AgentState):
                     }
                 )
 
-    review_results, review_conflicts, review_replaces_sc = await _run_review_wave(all_results)
+    if state_.get("squad_mode") and any(r.get("squad") for r in all_results):
+        # The squad judge reviews against acceptance criteria; extra review lenses would add
+        # model work on the already finished work orders.
+        review_results, review_conflicts, review_replaces_sc = [], [], False
+    else:
+        review_results, review_conflicts, review_replaces_sc = await _run_review_wave(all_results)
     all_results.extend(review_results)
     local_conflicts.extend(review_conflicts)
 
@@ -1966,6 +2000,7 @@ async def expert_worker(state_: AgentState):
     return {
         "review_replaces_self_critique": bool(review_replaces_sc and review_results),
         "expert_results":              [r["res"] for r in all_results if "res" in r],
+        "squad_results":               [r["squad"] for r in all_results if r.get("squad")],
         "expert_models_used":          used,
         "prompt_tokens":               sum(r.get("prompt_tokens",               0) for r in all_results),
         "completion_tokens":           sum(r.get("completion_tokens",           0) for r in all_results),

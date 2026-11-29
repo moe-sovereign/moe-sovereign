@@ -1,0 +1,650 @@
+{% extends "base.html" %}
+{% block title %}{{ t(request, 'page.endpoint_monitor') }} — MoE Admin{% endblock %}
+
+{% block content %}
+<div class="d-flex align-items-center justify-content-between mb-3 flex-wrap gap-2">
+  <div>
+    <h5 class="mb-0 fw-bold"><i class="bi bi-hdd-network me-2 text-primary"></i>{{ t(request, 'page.endpoint_monitor') }}</h5>
+    <div class="text-muted small">{{ t(request, 'em.subtitle') }}</div>
+  </div>
+  <div class="d-flex align-items-center gap-2">
+    <span class="text-muted small" id="em-last-update">{{ t(request, 'lbl.loading') }}</span>
+    <button class="btn btn-sm btn-outline-primary" id="em-btn-health" onclick="emHealthNow()">
+      <i class="bi bi-heart-pulse me-1"></i>{{ t(request, 'em.btn.health_now') }}
+    </button>
+    <button class="btn btn-sm btn-outline-success" id="em-btn-all-free" onclick="emTestAllFree()">
+      <i class="bi bi-lightning-charge me-1"></i>{{ t(request, 'em.btn.test_all_free') }}
+    </button>
+  </div>
+</div>
+
+{# ── Summary gauges ── #}
+<div class="row g-3 mb-4">
+  {% set em_gauges = [
+    ("endpoints",   t(request, 'em.card.endpoints'),   "bi-hdd-network",      "primary"),
+    ("healthy",     t(request, 'em.card.healthy'),     "bi-check-circle",     "success"),
+    ("unhealthy",   t(request, 'em.card.unhealthy'),   "bi-exclamation-circle","danger"),
+    ("free_models", t(request, 'em.card.free_models'), "bi-lightning-charge", "info"),
+  ] %}
+  {% for key, label, icon, color in em_gauges %}
+  <div class="col-6 col-md-3">
+    <div class="card text-center h-100 border-{{ color }} border-opacity-25">
+      <div class="card-body py-3">
+        <i class="bi {{ icon }} fs-4 text-{{ color }} mb-1 d-block"></i>
+        <div class="fs-4 fw-bold" id="em-gauge-{{ key }}">–</div>
+        <div class="text-muted" style="font-size:.75rem">{{ label }}</div>
+      </div>
+    </div>
+  </div>
+  {% endfor %}
+</div>
+
+{# ── Endpoint overview table ── #}
+<div class="card mb-4">
+  <div class="card-header d-flex align-items-center justify-content-between" style="background:rgba(99,102,241,.08)">
+    <span><i class="bi bi-table me-2"></i>{{ t(request, 'em.table.title') }}</span>
+    <span class="text-muted small" id="em-health-interval"></span>
+  </div>
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-dark table-hover align-middle mb-0 small">
+        <thead>
+          <tr>
+            <th>{{ t(request, 'em.col.endpoint') }}</th>
+            <th>{{ t(request, 'em.col.status') }}</th>
+            <th class="text-end">{{ t(request, 'em.col.latency') }}</th>
+            <th class="text-end">{{ t(request, 'em.col.models') }}</th>
+            <th>{{ t(request, 'em.col.rate_limit') }}</th>
+            <th class="text-end">{{ t(request, 'em.col.uptime') }}</th>
+            <th>{{ t(request, 'em.col.last_check') }}</th>
+            <th class="text-end">{{ t(request, 'em.col.actions') }}</th>
+          </tr>
+        </thead>
+        <tbody id="em-tbody">
+          <tr><td colspan="8" class="text-muted">{{ t(request, 'lbl.loading') }}</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+{# ── Probe results ── #}
+<div class="row g-3 mb-4">
+  <div class="col-12 col-xl-6">
+    <div class="card h-100">
+      <div class="card-header d-flex align-items-center justify-content-between" style="background:rgba(16,185,129,.08)">
+        <span><i class="bi bi-lightning-charge me-2"></i>{{ t(request, 'em.free.title') }}</span>
+        <select class="form-select form-select-sm bg-dark text-white border-secondary w-auto" id="em-free-select" onchange="emShowFreeRun(this.value)"></select>
+      </div>
+      <div class="card-body py-2" id="em-free-body">
+        <span class="text-muted small">{{ t(request, 'em.free.no_run') }}</span>
+      </div>
+    </div>
+  </div>
+  <div class="col-12 col-xl-6">
+    <div class="card h-100">
+      <div class="card-header d-flex align-items-center justify-content-between" style="background:rgba(245,166,35,.08)">
+        <span><i class="bi bi-speedometer2 me-2"></i>{{ t(request, 'em.rl.title') }}</span>
+        <select class="form-select form-select-sm bg-dark text-white border-secondary w-auto" id="em-rl-select" onchange="emShowRateRun(this.value)"></select>
+      </div>
+      <div class="card-body py-2" id="em-rl-body">
+        <span class="text-muted small">{{ t(request, 'em.rl.no_run') }}</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+{# ── Run history ── #}
+<div class="card mb-4">
+  <div class="card-header d-flex align-items-center justify-content-between">
+    <span><i class="bi bi-clock-history me-2"></i>{{ t(request, 'em.runs.title') }}</span>
+    <button class="btn btn-sm btn-outline-secondary" onclick="emLoadRuns()">
+      <i class="bi bi-arrow-clockwise me-1"></i>{{ t(request, 'btn.refresh') }}
+    </button>
+  </div>
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-dark table-hover align-middle mb-0 small">
+        <thead>
+          <tr>
+            <th>{{ t(request, 'em.col.time') }}</th>
+            <th>{{ t(request, 'em.col.endpoint') }}</th>
+            <th>{{ t(request, 'em.col.type') }}</th>
+            <th>{{ t(request, 'em.col.status') }}</th>
+            <th>{{ t(request, 'em.col.result') }}</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="em-runs-tbody">
+          <tr><td colspan="6" class="text-muted">{{ t(request, 'lbl.loading') }}</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+// ─── i18n strings for dynamically built DOM (all data rendered via textContent) ───
+const EM_I18N = {
+  status_ok:        {{ t(request, 'em.status.ok') | tojson }},
+  status_unknown:   {{ t(request, 'em.status.unknown') | tojson }},
+  status_running:   {{ t(request, 'em.status.running') | tojson }},
+  status_done:      {{ t(request, 'em.status.done') | tojson }},
+  status_error:     {{ t(request, 'em.status.error') | tojson }},
+  no_limit:         {{ t(request, 'em.lbl.no_limit') | tojson }},
+  free_test:        {{ t(request, 'em.btn.free_test') | tojson }},
+  rl_test:          {{ t(request, 'em.btn.rl_test') | tojson }},
+  details:          {{ t(request, 'em.btn.details') | tojson }},
+  confirm_rl:       {{ t(request, 'em.confirm.rl') | tojson }},
+  confirm_all_free: {{ t(request, 'em.confirm.test_all_free') | tojson }},
+  toast_started:    {{ t(request, 'em.toast.started') | tojson }},
+  toast_no_free:    {{ t(request, 'em.toast.no_free') | tojson }},
+  toast_error:      {{ t(request, 'em.toast.error') | tojson }},
+  free_no_run:      {{ t(request, 'em.free.no_run') | tojson }},
+  rl_no_run:        {{ t(request, 'em.rl.no_run') | tojson }},
+  runs_empty:       {{ t(request, 'em.runs.empty') | tojson }},
+  free_summary:     {{ t(request, 'em.free.summary') | tojson }},
+  free_skipped:     {{ t(request, 'em.free.skipped_note') | tojson }},
+  rl_model:         {{ t(request, 'em.rl.model') | tojson }},
+  rl_expected:      {{ t(request, 'em.rl.expected429') | tojson }},
+  rl_first429:      {{ t(request, 'em.rl.first429') | tojson }},
+  rl_timeouts:      {{ t(request, 'em.rl.timeouts') | tojson }},
+  rl_burst_skipped: {{ t(request, 'em.rl.burst_skipped') | tojson }},
+  rl_capped:        {{ t(request, 'em.rl.interval_capped') | tojson }},
+  rl_pace:          {{ t(request, 'em.rl.pace') | tojson }},
+  rl_burst:         {{ t(request, 'em.rl.burst') | tojson }},
+  rl_sanity:        {{ t(request, 'em.rl.sanity') | tojson }},
+  skipped_deadline: {{ t(request, 'em.err.skipped_deadline') | tojson }},
+  skipped_non_chat: {{ t(request, 'em.err.skipped_non_chat') | tojson }},
+  err: {
+    ok:               {{ t(request, 'em.err.ok') | tojson }},
+    auth:             {{ t(request, 'em.err.auth') | tojson }},
+    payment_required: {{ t(request, 'em.err.payment_required') | tojson }},
+    rate_limited:     {{ t(request, 'em.err.rate_limited') | tojson }},
+    not_found:        {{ t(request, 'em.err.not_found') | tojson }},
+    bad_request:      {{ t(request, 'em.err.bad_request') | tojson }},
+    server_error:     {{ t(request, 'em.err.server_error') | tojson }},
+    timeout:          {{ t(request, 'em.err.timeout') | tojson }},
+    connect_error:    {{ t(request, 'em.err.connect_error') | tojson }},
+    error:            {{ t(request, 'em.err.error') | tojson }},
+  },
+  verdict: {
+    confirmed:               {{ t(request, 'em.verdict.confirmed') | tojson }},
+    pace_ok:                 {{ t(request, 'em.verdict.pace_ok') | tojson }},
+    too_loose:               {{ t(request, 'em.verdict.too_loose') | tojson }},
+    too_strict_or_unenforced:{{ t(request, 'em.verdict.too_strict_or_unenforced') | tojson }},
+    timeouts:                {{ t(request, 'em.verdict.timeouts') | tojson }},
+    daily_only:              {{ t(request, 'em.verdict.daily_only') | tojson }},
+    no_limit_configured:     {{ t(request, 'em.verdict.no_limit_configured') | tojson }},
+    inconclusive:            {{ t(request, 'em.verdict.inconclusive') | tojson }},
+  },
+};
+
+let emOverview = null;
+let emPollTimer = null;
+let emFreeConnId = null;
+let emRlConnId = null;
+
+// ─── DOM helpers (textContent only — provider data is untrusted) ───
+function emEl(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== null && text !== undefined) e.textContent = String(text);
+  if (cls) e.className = cls;
+  return e;
+}
+function emBadge(text, color) {
+  return emEl('span', text, 'badge bg-' + color);
+}
+function emErrClass(code) { return EM_I18N.err[code] || code || '–'; }
+function emErrBadge(code) {
+  const colors = { ok: 'success', auth: 'danger', payment_required: 'warning',
+    rate_limited: 'warning', not_found: 'secondary', bad_request: 'secondary',
+    server_error: 'danger', timeout: 'danger', connect_error: 'danger', error: 'danger',
+    skipped_deadline: 'secondary', skipped_non_chat: 'secondary' };
+  return emBadge(emErrClass(code), colors[code] || 'secondary');
+}
+function emFmtTime(iso) {
+  if (!iso) return '–';
+  const d = new Date(iso);
+  return isNaN(d) ? iso : d.toLocaleTimeString();
+}
+function emFmtLimits(cfg) {
+  const limits = (cfg && cfg.limits) || [];
+  if (!limits.length) return EM_I18N.no_limit;
+  const units = { second: 's', minute: 'min', hour: 'h' };
+  return limits.map(l => {
+    const u = units[l.period_unit] || l.period_unit;
+    const p = (l.period_amount && l.period_amount !== 1) ? l.period_amount + u : u;
+    return l.max_requests + '/' + p;
+  }).join(' + ');
+}
+function emToast(msg, ok) {
+  const t = emEl('div', msg, 'position-fixed bottom-0 end-0 m-3 p-2 px-3 rounded small ' +
+    (ok ? 'bg-success' : 'bg-danger') + ' text-white');
+  t.style.zIndex = 2000;
+  document.body.appendChild(t);
+  setTimeout(() => t.remove(), 4000);
+}
+
+// ─── Overview ───
+async function emLoadOverview() {
+  try {
+    const r = await fetch('/api/endpoint-monitoring/overview');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    emOverview = await r.json();
+    emRenderOverview();
+    document.getElementById('em-last-update').textContent =
+      new Date().toLocaleTimeString();
+  } catch (e) {
+    document.getElementById('em-last-update').textContent = EM_I18N.toast_error;
+  }
+}
+
+function emRenderOverview() {
+  const conns = (emOverview && emOverview.connections) || [];
+  const active = conns.filter(c => c.is_active);
+  const healthy = active.filter(c => c.latest_health && c.latest_health.ok).length;
+  const freeCount = conns.reduce((n, c) => n + (c.free_models || []).length, 0);
+  document.getElementById('em-gauge-endpoints').textContent = active.length;
+  document.getElementById('em-gauge-healthy').textContent = healthy;
+  document.getElementById('em-gauge-unhealthy').textContent = active.length - healthy;
+  document.getElementById('em-gauge-free_models').textContent = freeCount;
+  const iv = emOverview.health_interval_s;
+  document.getElementById('em-health-interval').textContent =
+    iv > 0 ? ('Auto-Check: ' + iv + 's') : '';
+
+  const tbody = document.getElementById('em-tbody');
+  tbody.textContent = '';
+  for (const c of conns) {
+    const tr = document.createElement('tr');
+    if (!c.is_active) tr.classList.add('opacity-50');
+
+    // Endpoint: name + owner + url
+    const tdEp = emEl('td');
+    const name = emEl('div', c.display_name || c.name, 'fw-semibold');
+    const meta = emEl('div', (c.owner_username || '?') + ' · ' + c.url, 'text-muted');
+    meta.style.fontSize = '.72rem';
+    tdEp.append(name, meta);
+    tr.appendChild(tdEp);
+
+    // Status
+    const tdStatus = emEl('td');
+    const running = (c.running_runs || []).length > 0;
+    if (running) {
+      tdStatus.appendChild(emBadge(EM_I18N.status_running, 'info'));
+    } else if (!c.latest_health) {
+      tdStatus.appendChild(emBadge(EM_I18N.status_unknown, 'secondary'));
+    } else if (c.latest_health.ok) {
+      tdStatus.appendChild(emBadge(EM_I18N.status_ok, 'success'));
+    } else {
+      tdStatus.appendChild(emErrBadge(c.latest_health.error_class));
+    }
+    tr.appendChild(tdStatus);
+
+    // Latency
+    const lat = c.latest_health && c.latest_health.latency_ms;
+    tr.appendChild(emEl('td', lat !== null && lat !== undefined ? lat + ' ms' : '–', 'text-end'));
+
+    // Models (free/total)
+    tr.appendChild(emEl('td', (c.free_models || []).length + ' / ' + (c.model_count || 0), 'text-end'));
+
+    // Rate limit
+    tr.appendChild(emEl('td', emFmtLimits(c.rate_limit_config)));
+
+    // Uptime 24h
+    const up = c.uptime_24h || { total: 0, ok: 0 };
+    const upText = up.total > 0 ? Math.round(100 * up.ok / up.total) + '% (' + up.ok + '/' + up.total + ')' : '–';
+    tr.appendChild(emEl('td', upText, 'text-end'));
+
+    // Last check
+    tr.appendChild(emEl('td', emFmtTime(c.latest_health && c.latest_health.checked_at)));
+
+    // Actions
+    const tdAct = emEl('td', null, 'text-end');
+    const btnFree = emEl('button', EM_I18N.free_test, 'btn btn-sm btn-outline-success me-1');
+    btnFree.disabled = !(c.free_models || []).length || running;
+    btnFree.onclick = () => emTestFree(c.id);
+    const btnRl = emEl('button', EM_I18N.rl_test, 'btn btn-sm btn-outline-warning');
+    btnRl.disabled = running;
+    btnRl.onclick = () => emTestRateLimit(c);
+    tdAct.append(btnFree, btnRl);
+    tr.appendChild(tdAct);
+
+    tbody.appendChild(tr);
+  }
+  emFillSelects(conns);
+}
+
+function emFillSelects(conns) {
+  const freeSel = document.getElementById('em-free-select');
+  const rlSel = document.getElementById('em-rl-select');
+  const prevFree = emFreeConnId || freeSel.value;
+  const prevRl = emRlConnId || rlSel.value;
+  freeSel.textContent = '';
+  rlSel.textContent = '';
+  for (const c of conns) {
+    if ((c.free_models || []).length) {
+      freeSel.appendChild(emEl('option', c.name, null)).value = c.id;
+    }
+    rlSel.appendChild(emEl('option', c.name, null)).value = c.id;
+  }
+  if (prevFree && [...freeSel.options].some(o => o.value === prevFree)) freeSel.value = prevFree;
+  if (prevRl && [...rlSel.options].some(o => o.value === prevRl)) rlSel.value = prevRl;
+}
+
+// ─── Actions ───
+async function emHealthNow(connId) {
+  const btn = document.getElementById('em-btn-health');
+  btn.disabled = true;
+  try {
+    const r = await fetch('/api/endpoint-monitoring/health-check', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(connId ? { conn_id: connId } : {}),
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    await emLoadOverview();
+  } catch (e) {
+    emToast(EM_I18N.toast_error, false);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function emTestFree(connId) {
+  try {
+    const r = await fetch('/api/endpoint-monitoring/test-free-models', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conn_id: connId }),
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || 'HTTP ' + r.status);
+    if (!data.runs.length) { emToast(EM_I18N.toast_no_free, false); return; }
+    emToast(EM_I18N.toast_started, true);
+    emFreeConnId = connId;
+    emStartPolling();
+    await emLoadOverview();
+  } catch (e) {
+    emToast(EM_I18N.toast_error + ': ' + e.message, false);
+  }
+}
+
+async function emTestAllFree() {
+  if (!confirm(EM_I18N.confirm_all_free)) return;
+  try {
+    const r = await fetch('/api/endpoint-monitoring/test-free-models', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || 'HTTP ' + r.status);
+    if (!data.runs.length) { emToast(EM_I18N.toast_no_free, false); return; }
+    emToast(EM_I18N.toast_started, true);
+    emStartPolling();
+    await emLoadOverview();
+  } catch (e) {
+    emToast(EM_I18N.toast_error + ': ' + e.message, false);
+  }
+}
+
+async function emTestRateLimit(conn) {
+  const limits = emFmtLimits(conn.rate_limit_config);
+  if (!confirm(EM_I18N.confirm_rl.replace('{name}', conn.name).replace('{limits}', limits))) return;
+  try {
+    const r = await fetch('/api/endpoint-monitoring/test-rate-limit', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conn_id: conn.id }),
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || 'HTTP ' + r.status);
+    emToast(EM_I18N.toast_started, true);
+    emRlConnId = conn.id;
+    emStartPolling();
+    await emLoadOverview();
+  } catch (e) {
+    emToast(EM_I18N.toast_error + ': ' + e.message, false);
+  }
+}
+
+// ─── Result panels ───
+function emConnName(connId) {
+  const c = emOverview && emOverview.connections.find(x => x.id === connId);
+  return c ? c.name : connId;
+}
+
+async function emShowFreeRun(connId) {
+  emFreeConnId = connId;
+  const body = document.getElementById('em-free-body');
+  if (!connId) { body.textContent = EM_I18N.free_no_run; return; }
+  const c = emOverview && emOverview.connections.find(x => x.id === connId);
+  const run = c && c.latest_free_run;
+  if (!run) { body.textContent = EM_I18N.free_no_run; return; }
+  emRenderFreeSummary(body, run.summary, run.status, connId);
+}
+
+function emRenderFreeSummary(body, s, status, connId) {
+  body.textContent = '';
+  if (status === 'running') {
+    body.appendChild(emBadge(EM_I18N.status_running, 'info'));
+    return;
+  }
+  if (status === 'error' || !s || s.total === undefined) {
+    body.appendChild(emBadge(EM_I18N.status_error, 'danger'));
+    if (s && s.error) body.appendChild(emEl('div', s.error, 'text-muted small mt-1'));
+    return;
+  }
+  const head = emEl('div', null, 'd-flex align-items-center gap-2 mb-2 flex-wrap');
+  head.appendChild(emBadge(EM_I18N.free_summary.replace('{ok}', s.ok).replace('{total}', s.total),
+    s.ok === s.total ? 'success' : 'warning'));
+  if (s.avg_latency_ms !== null && s.avg_latency_ms !== undefined)
+    head.appendChild(emEl('span', '⌀ ' + s.avg_latency_ms + ' ms', 'text-muted small'));
+  if (s.avg_tokens_per_s)
+    head.appendChild(emEl('span', '⌀ ' + s.avg_tokens_per_s + ' tok/s', 'text-muted small'));
+  body.appendChild(head);
+
+  const wrap = emEl('div', null, 'table-responsive');
+  const table = emEl('table', null, 'table table-dark table-sm align-middle mb-1 small');
+  const thead = emEl('thead');
+  const hr = document.createElement('tr');
+  [{{ t(request, 'em.col.model') | tojson }}, {{ t(request, 'em.col.status') | tojson }},
+   {{ t(request, 'em.col.latency') | tojson }}, 'TTFT', 'Tokens', 'Tok/s',
+   {{ t(request, 'em.col.error') | tojson }}].forEach(h => hr.appendChild(emEl('th', h)));
+  thead.appendChild(hr);
+  table.appendChild(thead);
+  const tb = emEl('tbody');
+  for (const r of s.results || []) {
+    const tr = document.createElement('tr');
+    tr.appendChild(emEl('td', r.model_id));
+    const tdS = emEl('td');
+    tdS.appendChild(r.ok ? emBadge(EM_I18N.status_ok, 'success') : emErrBadge(r.error_class));
+    tr.appendChild(tdS);
+    tr.appendChild(emEl('td', r.latency_ms !== null && r.latency_ms !== undefined ? r.latency_ms + ' ms' : '–'));
+    tr.appendChild(emEl('td', r.ttft_ms !== null && r.ttft_ms !== undefined ? r.ttft_ms + ' ms' : '–'));
+    tr.appendChild(emEl('td', r.completion_tokens || 0));
+    tr.appendChild(emEl('td', r.tokens_per_s || '–'));
+    tr.appendChild(emEl('td', r.ok ? '' : (r.error || emErrClass(r.error_class))));
+    tb.appendChild(tr);
+  }
+  table.appendChild(tb);
+  wrap.appendChild(table);
+  body.appendChild(wrap);
+  if ((s.skipped_non_chat || []).length) {
+    body.appendChild(emEl('div', EM_I18N.free_skipped + ': ' + s.skipped_non_chat.join(', '),
+      'text-muted small'));
+  }
+}
+
+async function emShowRateRun(connId) {
+  emRlConnId = connId;
+  const body = document.getElementById('em-rl-body');
+  if (!connId) { body.textContent = EM_I18N.rl_no_run; return; }
+  const c = emOverview && emOverview.connections.find(x => x.id === connId);
+  const run = c && c.latest_rate_run;
+  if (!run) { body.textContent = EM_I18N.rl_no_run; return; }
+  emRenderRateSummary(body, run.summary, run.status);
+}
+
+function emRenderRateSummary(body, s, status) {
+  body.textContent = '';
+  if (status === 'running') {
+    body.appendChild(emBadge(EM_I18N.status_running, 'info'));
+    return;
+  }
+  if (status === 'error' || !s || !s.verdict) {
+    body.appendChild(emBadge(EM_I18N.status_error, 'danger'));
+    if (s && s.error) body.appendChild(emEl('div', s.error, 'text-muted small mt-1'));
+    return;
+  }
+  const colors = { confirmed: 'success', pace_ok: 'success', daily_only: 'secondary',
+    no_limit_configured: 'secondary', too_strict_or_unenforced: 'warning',
+    inconclusive: 'warning', too_loose: 'danger', timeouts: 'danger' };
+  const head = emEl('div', null, 'd-flex align-items-center gap-2 mb-2 flex-wrap');
+  head.appendChild(emBadge(EM_I18N.verdict[s.verdict] || s.verdict, colors[s.verdict] || 'secondary'));
+  head.appendChild(emEl('span', EM_I18N.rl_model + ': ' + (s.model_id || '–'), 'text-muted small'));
+  body.appendChild(head);
+
+  const meta = emEl('div', null, 'text-muted small mb-2');
+  const parts = [];
+  if (s.limits && s.limits.length) {
+    parts.push(emFmtLimits({ limits: s.limits }));
+  }
+  if (s.expected_first_429) parts.push(EM_I18N.rl_expected + ': ' + s.expected_first_429);
+  if (s.first_429_index) parts.push(EM_I18N.rl_first429 + ': ' + s.first_429_index);
+  if (s.timeouts) parts.push(EM_I18N.rl_timeouts + ': ' + s.timeouts);
+  if (s.burst_skipped_reason) parts.push(EM_I18N.rl_burst_skipped + ' (' + s.burst_skipped_reason + ')');
+  if (s.interval_capped) parts.push(EM_I18N.rl_capped);
+  meta.textContent = parts.join(' · ');
+  body.appendChild(meta);
+
+  const wrap = emEl('div', null, 'table-responsive');
+  const table = emEl('table', null, 'table table-dark table-sm align-middle mb-0 small');
+  const thead = emEl('thead');
+  const hr = document.createElement('tr');
+  [{{ t(request, 'em.col.phase') | tojson }}, '#', {{ t(request, 'em.col.status') | tojson }},
+   {{ t(request, 'em.col.latency') | tojson }}, {{ t(request, 'em.col.error') | tojson }}
+  ].forEach(h => hr.appendChild(emEl('th', h)));
+  thead.appendChild(hr);
+  table.appendChild(thead);
+  const tb = emEl('tbody');
+  const phaseNames = { paced: EM_I18N.rl_pace, burst: EM_I18N.rl_burst, sanity: EM_I18N.rl_sanity };
+  for (const r of s.requests || []) {
+    const tr = document.createElement('tr');
+    tr.appendChild(emEl('td', phaseNames[r.phase] || r.phase));
+    tr.appendChild(emEl('td', r.index));
+    const tdS = emEl('td');
+    tdS.appendChild(r.ok ? emBadge('200', 'success') : emErrBadge(r.error_class));
+    tr.appendChild(tdS);
+    tr.appendChild(emEl('td', r.latency_ms !== null && r.latency_ms !== undefined ? r.latency_ms + ' ms' : '–'));
+    tr.appendChild(emEl('td', r.ok ? '' : (r.error || emErrClass(r.error_class))));
+    tb.appendChild(tr);
+  }
+  table.appendChild(tb);
+  wrap.appendChild(table);
+  body.appendChild(wrap);
+}
+
+// ─── Run history ───
+async function emLoadRuns() {
+  try {
+    const r = await fetch('/api/endpoint-monitoring/runs?limit=30');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const runs = await r.json();
+    const tbody = document.getElementById('em-runs-tbody');
+    tbody.textContent = '';
+    if (!runs.length) {
+      const tr = document.createElement('tr');
+      const td = emEl('td', EM_I18N.runs_empty, 'text-muted');
+      td.colSpan = 6;
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    for (const run of runs) {
+      const tr = document.createElement('tr');
+      tr.appendChild(emEl('td', emFmtTime(run.started_at)));
+      tr.appendChild(emEl('td', emConnName(run.conn_id)));
+      tr.appendChild(emEl('td', run.kind === 'free_models' ? EM_I18N.free_test : EM_I18N.rl_test));
+      const tdS = emEl('td');
+      const sc = { running: 'info', done: 'success', error: 'danger' };
+      tdS.appendChild(emBadge(EM_I18N['status_' + run.status] || run.status, sc[run.status] || 'secondary'));
+      tr.appendChild(tdS);
+      const s = run.summary || {};
+      let result = '–';
+      if (run.kind === 'free_models' && s.total !== undefined) result = s.ok + '/' + s.total + ' OK';
+      if (run.kind === 'rate_limit' && s.verdict) result = EM_I18N.verdict[s.verdict] || s.verdict;
+      tr.appendChild(emEl('td', result));
+      const tdA = emEl('td', null, 'text-end');
+      if (run.status !== 'running') {
+        const btn = emEl('button', EM_I18N.details, 'btn btn-sm btn-outline-secondary');
+        btn.onclick = () => emShowRunDetail(run);
+        tdA.appendChild(btn);
+      }
+      tr.appendChild(tdA);
+      tbody.appendChild(tr);
+    }
+  } catch (e) { /* keep previous table on transient errors */ }
+}
+
+async function emShowRunDetail(run) {
+  try {
+    const r = await fetch('/api/endpoint-monitoring/runs/' + encodeURIComponent(run.id));
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const detail = await r.json();
+    if (detail.kind === 'free_models') {
+      emFreeConnId = detail.conn_id;
+      const sel = document.getElementById('em-free-select');
+      if ([...sel.options].some(o => o.value === detail.conn_id)) sel.value = detail.conn_id;
+      emRenderFreeSummary(document.getElementById('em-free-body'), detail.summary, detail.status, detail.conn_id);
+      document.getElementById('em-free-body').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    } else {
+      emRlConnId = detail.conn_id;
+      const sel = document.getElementById('em-rl-select');
+      if ([...sel.options].some(o => o.value === detail.conn_id)) sel.value = detail.conn_id;
+      emRenderRateSummary(document.getElementById('em-rl-body'), detail.summary, detail.status);
+      document.getElementById('em-rl-body').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  } catch (e) {
+    emToast(EM_I18N.toast_error, false);
+  }
+}
+
+// ─── Polling while jobs run ───
+function emStartPolling() {
+  if (emPollTimer) return;
+  emPollTimer = setInterval(async () => {
+    try {
+      const r = await fetch('/api/endpoint-monitoring/runs?limit=20');
+      if (!r.ok) return;
+      const runs = await r.json();
+      const running = runs.some(x => x.status === 'running');
+      if (!running) {
+        clearInterval(emPollTimer);
+        emPollTimer = null;
+        await emLoadOverview();
+        emLoadRuns();
+        if (emFreeConnId) emShowFreeRun(emFreeConnId);
+        if (emRlConnId) emShowRateRun(emRlConnId);
+      } else {
+        await emLoadOverview();
+        if (emFreeConnId) emShowFreeRun(emFreeConnId);
+        if (emRlConnId) emShowRateRun(emRlConnId);
+      }
+    } catch (e) { /* transient */ }
+  }, 3000);
+}
+
+// ─── Init ───
+document.addEventListener('DOMContentLoaded', async () => {
+  await emLoadOverview();
+  emLoadRuns();
+  const firstFree = document.getElementById('em-free-select').value;
+  const firstRl = document.getElementById('em-rl-select').value;
+  if (firstFree) emShowFreeRun(firstFree);
+  if (firstRl) emShowRateRun(firstRl);
+  setInterval(emLoadOverview, 30000);
+  // Resume polling if a job is already running (e.g. page reload)
+  const conns = (emOverview && emOverview.connections) || [];
+  if (conns.some(c => (c.running_runs || []).length)) emStartPolling();
+});
+</script>
+{% endblock %}

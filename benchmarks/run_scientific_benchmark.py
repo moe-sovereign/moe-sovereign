@@ -44,8 +44,9 @@ logger = logging.getLogger("SCIENTIFIC-BENCHMARK")
 # Configuration
 # ---------------------------------------------------------------------------
 BASE_DIR = pathlib.Path(__file__).parent
-DATASET_PATH = BASE_DIR / "datasets" / "sovereign_scientific_benchmark_v1.json"
-RESULTS_DIR = BASE_DIR / "results"
+DATASET_PATH = pathlib.Path(os.environ.get("MOE_BENCHMARK_DATASET", "") or BASE_DIR / "datasets" / "sovereign_scientific_benchmark_v1.json")
+# MOE_BENCHMARK_RESULTS_DIR keeps an isolated run (own checkpoint and report) apart from earlier series.
+RESULTS_DIR = pathlib.Path(os.environ.get("MOE_BENCHMARK_RESULTS_DIR", "") or BASE_DIR / "results")
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
 ORCHESTRATOR_URL = os.environ.get("MOE_API_BASE", "http://localhost:8002")
@@ -73,6 +74,11 @@ API_KEY = os.environ.get("MOE_API_KEY", "YOUR_API_KEY_HERE")
 
 JUDGE_MODEL = os.environ.get("MOE_JUDGE_MODEL", "hf.co/h3rb3rn/sovereign-judge-27b:Q4_K_M")
 NATIVE_MODEL = os.environ.get("MOE_BENCHMARK_NATIVE_MODEL", "qwen3.8:27b")
+# Small native reference of the squad study: the worker model called directly, without orchestration.
+NATIVE_MODEL_SMALL = os.environ.get("MOE_BENCHMARK_NATIVE_MODEL_SMALL", "qwen3.5:9b@N02-M60-02")
+# Conditions that call a model directly through the API's "model@node" route. The second element
+# of the condition tuple is the model.
+NATIVE_CONDITIONS = ("native_baseline", "native_small_baseline")
 # Node for the "model@node" native-passthrough route on the MoE Sovereign API
 # (services/pipeline/chat.py) -- both the judge (scoring) and the native
 # baseline model live on this node. Never call Ollama directly: every LLM
@@ -102,7 +108,13 @@ TEMPLATES = {
     "prefinetune_ai": os.environ.get("MOE_BENCHMARK_TEMPLATE_PREFINETUNE", "").strip(),
     "prefinetune_ai_debate": os.environ.get("MOE_BENCHMARK_TEMPLATE_PREFINETUNE_DEBATE", "").strip(),
     "prefinetune_ablation_no_graphrag": os.environ.get("MOE_BENCHMARK_TEMPLATE_PREFINETUNE_ABLATION_NO_GRAPHRAG", "").strip(),
+    # Squad-mode arms (order "squad"): 8 parallel qwen3.5:9b workers, review-only judge. The three arms differ
+    # only in the model that plans and reviews. Empty = condition disabled.
+    "squad_lead_n04rtx": os.environ.get("MOE_BENCHMARK_TEMPLATE_SQUAD_N04RTX", "Squad 9b - Leitung 35b N04-RTX").strip(),
+    "squad_lead_n02m60": os.environ.get("MOE_BENCHMARK_TEMPLATE_SQUAD_N02M60", "").strip(),
+    "squad_lead_n11m10": os.environ.get("MOE_BENCHMARK_TEMPLATE_SQUAD_N11M10", "").strip(),
 }
+SQUAD_CONDITIONS = ("squad_lead_n04rtx", "squad_lead_n02m60", "squad_lead_n11m10")
 
 # (pre-finetune condition, fine-tuned counterpart, label used in the report)
 PREFINETUNE_PAIRS = [
@@ -121,6 +133,11 @@ def _build_conditions(order: str = "family") -> List[Any]:
     into the measured latency. Grouping by family leaves one swap per family and task.
     "paired": each fine-tuned condition followed by its pre-finetune counterpart, native last.
     """
+    if order == "squad":
+        # Small native reference, the squad arms, large native reference. The leads share their nodes with
+        # the native large model, so the arms are grouped to keep model swaps on those nodes to a minimum.
+        squad = [(name, TEMPLATES[name]) for name in SQUAD_CONDITIONS if TEMPLATES[name]]
+        return [("native_small_baseline", NATIVE_MODEL_SMALL)] + squad + [("native_baseline", NATIVE_MODEL)]
     if order == "paired":
         out: List[Any] = []
         for pre_name, fine_name, _ in PREFINETUNE_PAIRS:
@@ -480,7 +497,10 @@ async def query_native_ollama(
     what query_moe_orchestrator() already parses -- so this is a thin
     wrapper around it, not a second HTTP implementation.
     """
-    return await query_moe_orchestrator(client, f"{model}@{JUDGE_NODE}", messages, temperature=0.2)
+    # A model that already names its node (``model@node``) is used as given; appending the judge node
+    # to it produced "model@a@b" and a 404 for the squad study's small native arm.
+    target = model if "@" in model else f"{model}@{JUDGE_NODE}"
+    return await query_moe_orchestrator(client, target, messages, temperature=0.2)
 
 
 # ---------------------------------------------------------------------------
@@ -752,13 +772,32 @@ def deterministic_score(response: str, scoring_cfg: Dict[str, Any], expected_ans
         return numeric_tolerance_score(
             response, expected_answer, float(scoring_cfg.get("tolerance_pct") or 0.5)
         )
+    interpreter_name = scoring_cfg.get("interpreter")
+    if interpreter_name:
+        # Executable check: run the program of the answer in a reference interpreter. Used for invented
+        # languages that exist only in the knowledge base (benchmarks/squad_probes/quillon.py).
+        try:
+            import importlib.util as _ilu
+            _spec = _ilu.spec_from_file_location(
+                f"squad_{interpreter_name}", BASE_DIR / "squad_probes" / f"{interpreter_name}.py"
+            )
+            _module = _ilu.module_from_spec(_spec)
+            _spec.loader.exec_module(_module)
+            outcome = _module.check(response, [str(x) for x in scoring_cfg.get("expected_output", [])])
+        except (OSError, ImportError, AttributeError) as exc:
+            logger.error("interpreter %s unavailable: %s", interpreter_name, exc)
+            return 0.0
+        return 10.0 if outcome["ok"] else 0.0
     res_lower = response.lower()
     req_kws = scoring_cfg.get("required_keywords") or scoring_cfg.get("turn3_required_keywords") or []
-    if not req_kws:
+    req_patterns = scoring_cfg.get("required_patterns") or []
+    total = len(req_kws) + len(req_patterns)
+    if not total:
         return 10.0
 
     found = sum(1 for kw in req_kws if kw.lower() in res_lower)
-    return round((found / len(req_kws)) * 10.0, 2)
+    found += sum(1 for pat in req_patterns if re.search(pat, response, re.IGNORECASE | re.DOTALL))
+    return round((found / total) * 10.0, 2)
 
 
 # ---------------------------------------------------------------------------
@@ -823,8 +862,8 @@ async def run_single_test_condition(
         prompt = test_case["prompt"]
         messages = [{"role": "user", "content": prompt}]
 
-        if condition_name == "native_baseline":
-            res = await query_native_ollama(client, NATIVE_MODEL, messages)
+        if condition_name in NATIVE_CONDITIONS:
+            res = await query_native_ollama(client, target_config, messages)
         else:
             res = await query_moe_orchestrator(client, target_config, messages)
         _record_request(1, res)
@@ -853,9 +892,9 @@ async def run_single_test_condition(
             t_prompt = turn_def["prompt"]
             conversation_history.append({"role": "user", "content": t_prompt})
 
-            if condition_name == "native_baseline":
+            if condition_name in NATIVE_CONDITIONS:
                 # Standard native LLM receives accumulated conversation history in prompt
-                res = await query_native_ollama(client, NATIVE_MODEL, conversation_history)
+                res = await query_native_ollama(client, target_config, conversation_history)
             else:
                 # MoE Sovereign receives session_id for persistent GraphRAG & memory context
                 res = await query_moe_orchestrator(client, target_config, conversation_history, session_id=session_id)
@@ -938,6 +977,7 @@ async def run_single_test_condition(
         "self_critique_round": _diag_meta.get("self_critique_round", 0),
         "trust_score": _diag_meta.get("trust_score"),
         "trust_verdict": _diag_meta.get("trust_verdict"),
+        "squad": _diag_meta.get("squad"),
         "total_time_s": round(total_time, 2),
         "prompt_tokens": total_prompt_tok,
         "completion_tokens": total_comp_tok,
@@ -1133,7 +1173,7 @@ async def main():
             print("\n🔎 Pre-flight: verifying orchestrator templates resolve...", flush=True)
             preflight_failed = []
             for cond_name, target_cfg in conditions:
-                if cond_name == "native_baseline":
+                if cond_name in NATIVE_CONDITIONS:
                     continue
                 # A bare "ping" gives the planner no real signal to plan around --
                 # observed live to make it hallucinate an unrelated task (e.g.
@@ -1266,6 +1306,35 @@ async def main():
             "total_evaluations": n_eval,
         }
 
+    def _squad_block(results: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Judge-versus-worker work of the squad-mode responses of one condition (None without any)."""
+        rows = [r for r in results if isinstance(r.get("squad"), dict)]
+        if not rows:
+            return None
+        ratios = [
+            r["squad"]["judge_completion_tokens"] / r["squad"]["worker_completion_tokens"]
+            for r in rows if r["squad"].get("worker_completion_tokens")
+        ]
+        shares = [
+            r["squad"]["judge_seconds"] / r["total_time_s"]
+            for r in rows if r.get("total_time_s")
+        ]
+        verdicts: Dict[str, int] = {}
+        for r in rows:
+            for name, count in (r["squad"].get("verdicts") or {}).items():
+                verdicts[name] = verdicts.get(name, 0) + int(count)
+        n = len(rows)
+        return {
+            "responses_with_squad": n,
+            "responses_total": len(results),
+            "mean_judge_to_worker_token_ratio": round(sum(ratios) / len(ratios), 3) if ratios else None,
+            "mean_judge_time_share": round(sum(shares) / len(shares), 3) if shares else None,
+            "mean_retention_ratio": round(sum(r["squad"]["retention_ratio"] for r in rows) / n, 3),
+            "verdicts": verdicts,
+            "reworked": sum(int(r["squad"].get("reworked", 0)) for r in rows),
+            "unverified": sum(int(r["squad"].get("unverified", 0)) for r in rows),
+        }
+
     summary_by_condition = {}
     summary_by_condition_valid_only = {}
     for c_name, _ in conditions:
@@ -1275,6 +1344,7 @@ async def main():
 
         summary_by_condition[c_name] = _stats_block(c_results)
         summary_by_condition[c_name]["fallback_count"] = fallback_count
+        summary_by_condition[c_name]["squad"] = _squad_block(c_results)
         summary_by_condition[c_name]["fallback_rate"] = (
             round(fallback_count / len(c_results), 3) if c_results else 0.0
         )
