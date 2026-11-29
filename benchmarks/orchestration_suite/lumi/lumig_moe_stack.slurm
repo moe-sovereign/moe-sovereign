@@ -5,7 +5,7 @@
 #
 # Layout under $R (= $SCRATCH/moe-stack):
 #   sif/      container images (orchestrator, mcp, embed, postgres, valkey, chroma, kafka)
-#   app/      orchestrator source (git snapshot, bind-mounted over /app)
+#   app/      orchestrator source (git snapshot, bind-mounted over /app); APP_SUBDIR=app_kb selects another tree
 #   config/   moe_userdb_schema.sql, moe_userdb_config_data.sql, lumi.env (no secrets)
 #   data/     routing/advice runtime data (bind-mounted to /app/data)
 #   runs/<jobid>/  logs, results, runtime secrets (0700)
@@ -21,16 +21,31 @@
 #SBATCH --mem=480G
 #SBATCH --output=/scratch/project_465003058/hornphil/moe-stack/logs/stack_%j.out
 #SBATCH --error=/scratch/project_465003058/hornphil/moe-stack/logs/stack_%j.err
+#SBATCH --requeue
+#SBATCH --open-mode=append
 set -euo pipefail
 SCRATCH=/scratch/project_465003058/hornphil
 R=$SCRATCH/moe-stack
 RUN=$R/runs/$SLURM_JOB_ID
+APP=${APP_SUBDIR:-app}   # source tree under $R; a second tree (app_kb) lets code variants run side by side without touching queued jobs
 SHM=/dev/shm/moe_$SLURM_JOB_ID
 CK=$SCRATCH/checkpoints
 mkdir -p "$RUN/logs" "$SHM" && chmod 700 "$RUN" "$SHM"
 PIDS=()
-cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done; sleep 5; rm -rf "$SHM"; }
+GUARD_PID=""
+# the guard is stopped first: after a normal end the cleanup removes $SHM itself and must not look like a wipe
+cleanup() { [ -n "$GUARD_PID" ] && kill "$GUARD_PID" 2>/dev/null || true; for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done; sleep 5; rm -rf "$SHM"; }
 trap cleanup EXIT
+# /dev/shm of a node can be wiped a few minutes after the job started (observed 2026-11-21/22 on 11 of 20 stack jobs on small-g and standard-g: Kafka loses its
+# log dir, PostgreSQL shuts down, containers cannot mount $SHM, vLLM loses its shared-memory segments). Cause not established (the node epilog is a suspect).
+# The guard notices it within seconds and requeues the job (new node, same job id, output appended) up to three times, instead of burning the allocation.
+( while sleep 10; do
+    [ -d "$SHM" ] && continue
+    echo "[$(date +%H:%M:%S)] GUARD: $SHM vanished (restart count ${SLURM_RESTART_COUNT:-0})"
+    if [ "${SLURM_RESTART_COUNT:-0}" -lt 3 ]; then scontrol requeue "$SLURM_JOB_ID"; else kill -TERM $$; fi
+    sleep 60
+  done ) &
+GUARD_PID=$!
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 wait_http() {  # url name [tries] [pid: fail fast once that process is gone]
     for _ in $(seq "${3:-180}"); do
@@ -161,7 +176,25 @@ serve "$JUDGE" 6,7 8111 "$JUDGE_CKPT" 65536 0.90 2 olmo3 32B
 # a watchdog restarts the server if it ever exits.
 PLANNER_XTRA="${PLANNER_VLLM_XTRA---disable-hybrid-kv-cache-manager --max-num-seqs 16}"
 VLLM_XTRA="$PLANNER_XTRA" serve "$E/moe-sovereign-planner-olmo3-7b:Q4_K_M"   2   8102 "$PLANNER_CKPT" 65536 0.90 1 olmo3 7B
-wait_http http://127.0.0.1:8102/v1/models planner 600 "${VPID[8102]}"
+# a judge replica can die while starting (ROCm-SMI mutex race between the many vLLM servers: jobs 23874159-64, 23857471); restart it twice
+judge_up() {  # gcds port name
+    local n=0
+    until wait_http "http://127.0.0.1:$2/v1/models" "$3" 900 "${VPID[$2]}"; do
+        n=$((n + 1)); [ "$n" -gt 2 ] && return 1
+        log "RETRY: $3 start $n"; kill "${VPID[$2]}" 2>/dev/null || true; cp "$RUN/logs/vllm_$2.log" "$RUN/logs/vllm_$2.start$n.log" 2>/dev/null || true; sleep 5   # `|| true`: set -e is active in this loop body and kill fails on a process that is already dead (job 23924032 died here)
+        SERVE_RESTART=1 serve "$JUDGE" "$1" "$2" "$JUDGE_CKPT" 65536 0.90 2 olmo3 32B
+    done
+}
+# the planner can die at start from the same ROCm-SMI race as the judges (job 23900912): restart it twice before the watchdog takes over
+planner_up() {
+    local n=0
+    until wait_http http://127.0.0.1:8102/v1/models planner 600 "${VPID[8102]}"; do
+        n=$((n + 1)); [ "$n" -gt 2 ] && return 1
+        log "RETRY: planner start $n"; kill "${VPID[8102]}" 2>/dev/null || true; cp "$RUN/logs/vllm_8102.log" "$RUN/logs/vllm_8102.start$n.log" 2>/dev/null || true; sleep 5
+        SERVE_RESTART=1 VLLM_XTRA="$PLANNER_XTRA" serve "$E/moe-sovereign-planner-olmo3-7b:Q4_K_M" 2 8102 "$PLANNER_CKPT" 65536 0.90 1 olmo3 7B
+    done
+}
+planner_up
 (
     n=0
     while sleep 30; do
@@ -176,9 +209,9 @@ wait_http http://127.0.0.1:8102/v1/models planner 600 "${VPID[8102]}"
     done
 ) &
 if [ "${DIRECT_ONLY:-0}" = "1" ]; then   # control run: both judge replicas answer the tasks alone (same weights as the workflow's judge)
-    wait_http http://127.0.0.1:8101/v1/models judge 900 "${VPID[8101]}"
-    wait_http http://127.0.0.1:8111/v1/models judge-2 900 "${VPID[8111]}"
-    SX --bind "$R/app:/app" --pwd /app "$R/sif/moe-sovereign-orchestrator_local.sif" python3 benchmarks/orchestration_suite/direct_baseline.py \
+    judge_up 0,1 8101 judge
+    judge_up 6,7 8111 judge-2
+    SX --bind "$R/$APP:/app" --pwd /app "$R/sif/moe-sovereign-orchestrator_local.sif" python3 benchmarks/orchestration_suite/direct_baseline.py \
         --tasks "$R/$TASKS" --urls http://127.0.0.1:8101,http://127.0.0.1:8111 --model "$JUDGE" --label "${LABEL:-judge32b}" \
         --offset "${OFFSET:-0}" --n "${N:-0}" --repeats "${REPEATS:-1}" --concurrency "${CONC:-32}" --out "$RUN/rollouts.jsonl" | tee "$RUN/driver_summary.json"
     exit 0
@@ -186,10 +219,40 @@ fi
 port=8103; i=0
 for role in omni research security governance datainfra coder precision graphrag; do
     gcd=$((3 + i / 3))
-    serve "$E/smollm3-expert-$role-3b:Q4_K_M" "$gcd" "$port" "$CK/merged_smollm3_expert_$role" 48128 0.29 1 smollm3 3B
+    # EXPERT_CKPT: one local snapshot directory for all eight experts (e.g. the SmolLM3-3B base) under the same served names
+    serve "$E/smollm3-expert-$role-3b:Q4_K_M" "$gcd" "$port" "${EXPERT_CKPT:-$CK/merged_smollm3_expert_$role}" 48128 0.29 1 smollm3 3B
     wait_http "http://127.0.0.1:$port/v1/models" "expert $role" 600 "${VPID[$port]}"   # sequential start: later servers on a GCD size against free memory
     port=$((port + 1)); i=$((i + 1))
 done
+log "expert weights: ${EXPERT_CKPT:-fine-tuned per role}"
+# EXPERTS_DIRECT=1 (strand O1): every expert answers the tasks alone, with and without its fine-tuning system prompt; no planner, no judge, no gate.
+if [ "${EXPERTS_DIRECT:-0}" = "1" ]; then
+    OSX="$R/sif/moe-sovereign-orchestrator_local.sif"; XP=benchmarks/orchestration_suite/experts/expert_system_prompts.json
+    p=8103; XPIDS=()   # wait only for these: a bare `wait` would also wait for the servers started in the background
+    for role in omni research security governance datainfra coder precision graphrag; do
+        for variant in sys plain; do
+            extra=""; [ "$variant" = sys ] && extra="--system-file $XP --system-role $role"
+            SX --bind "$R/$APP:/app" --pwd /app "$OSX" python3 benchmarks/orchestration_suite/direct_baseline.py \
+                --tasks "$R/$TASKS" --urls "http://127.0.0.1:$p" --model "$E/smollm3-expert-$role-3b:Q4_K_M" --label "expert-$role-$variant" $extra \
+                --offset "${OFFSET:-0}" --n "${N:-0}" --repeats "${REPEATS:-1}" --concurrency "${CONC:-24}" --out "$RUN/expert_${role}_${variant}.jsonl" \
+                > "$RUN/logs/expert_${role}_${variant}.log" 2>&1 &
+            XPIDS+=($!)
+        done
+        p=$((p + 1))
+    done
+    wait "${XPIDS[@]}" || true
+    for f in "$RUN"/logs/expert_*.log; do echo "$(basename "$f" .log): $(tail -n 1 "$f")"; done | tee "$RUN/expert_summary.txt"
+    exit 0
+fi
+# Answer verifier (optional): scalar-head 7B on GCD 5 (two experts use 0.29 of it each, ~27 GB stay free; the model needs ~15 GB).
+# The orchestrator reads VERIFIER_URL; VERIFIER_MODE (off|shadow|gate) comes from EXTRA_STACK_ENV.
+if [ -n "${VERIFIER_CKPT:-}" ]; then
+    bg verifier env -u HIP_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES=5 singularity exec --bind "$SCRATCH:$SCRATCH" --env "$VENV" "$VS" \
+        python3 "$R/$APP/scripts/verifier_server.py" --model-dir "$VERIFIER_CKPT" --host 127.0.0.1 --port "${VERIFIER_PORT:-8120}"
+    VPID[${VERIFIER_PORT:-8120}]=$LASTPID
+    wait_http "http://127.0.0.1:${VERIFIER_PORT:-8120}/health" verifier 600 "${VPID[${VERIFIER_PORT:-8120}]}" || { log "verifier did not start"; exit 1; }
+    echo "VERIFIER_URL=http://127.0.0.1:${VERIFIER_PORT:-8120}" >> "$RUN/stack.env"
+fi
 python3 - "$SHIM_ROWS" > "$SHIM_CFG" <<'PY'
 import json, sys
 models = {}
@@ -199,10 +262,10 @@ for line in open(sys.argv[1]):
     m["urls"].append(f"http://127.0.0.1:{port}")
 print(json.dumps({"models": models, "embed_url": "http://127.0.0.1:21434"}, indent=1))
 PY
-wait_http http://127.0.0.1:8101/v1/models judge 900 "${VPID[8101]}"
-wait_http http://127.0.0.1:8111/v1/models judge-2 900 "${VPID[8111]}"
+judge_up 0,1 8101 judge
+judge_up 6,7 8111 judge-2
 OS="$R/sif/moe-sovereign-orchestrator_local.sif"
-bg shim SX "$OS" python3 "$R/app/benchmarks/orchestration_suite/lumi/ollama_shim.py" --config "$SHIM_CFG" --port 18100
+bg shim SX "$OS" python3 "$R/$APP/benchmarks/orchestration_suite/lumi/ollama_shim.py" --config "$SHIM_CFG" --port 18100 --usage-log "$RUN/shim_usage.jsonl"
 wait_http http://127.0.0.1:18100/api/tags shim 60
 
 # ---- MCP precision + orchestrator --------------------------------------------------------------
@@ -210,7 +273,8 @@ mkdir -p "$RUN/mcp_generated"   # /app is read-only in the SIF (smoke 23515108: 
 bg mcp SX --env-file "$RUN/stack.env" --env "MOE_GENERATED_DIR=$RUN/mcp_generated" --pwd /app "$R/sif/moe-mcp-precision_lumi.sif" python server.py
 MCP_PID=$LASTPID
 mkdir -p "$RUN/applogs"
-APPB=(--bind "$R/app:/app" --bind "$R/data:/app/data" --bind "$RUN/applogs:/app/logs" --bind "$RUN/stack.env:/app/.env" --env-file "$RUN/stack.env" --pwd /app)
+mkdir -p "$R/$APP/logs" "$R/$APP/data"   # bind-mount points: a source tree uploaded from git has neither (jobs 23900909/10 died here after 12-23 min of startup)
+APPB=(--bind "$R/$APP:/app" --bind "$R/data:/app/data" --bind "$RUN/applogs:/app/logs" --bind "$RUN/stack.env:/app/.env" --env-file "$RUN/stack.env" --pwd /app)
 wait_http http://127.0.0.1:18001/api/v2/heartbeat chroma 120
 wait_http http://127.0.0.1:7474/ neo4j 120
 wait_http http://127.0.0.1:21434/api/tags embed 120
@@ -233,6 +297,17 @@ if [ -n "${TASKS:-}" ]; then
         --api http://127.0.0.1:8000 --key-file "$RUN/research.key" --tasks "$R/$TASKS" \
         --template "${TEMPLATE:-LUMI-G OLMo + SmolLM3 Sovereign Ensemble}" --out "$RUN/rollouts.jsonl" \
         --n "${N:-0}" --offset "${OFFSET:-0}" --forks "${FORKS:-4}" --concurrency "${CONC:-16}" ${DRIVER_ARGS:-} | tee "$RUN/driver_summary.json"
+    # POST_STATS=1: what did the run write into the knowledge graph (learning-loop check, pre-registration F2)? Waits for the async ingest first.
+    if [ "${POST_STATS:-0}" = "1" ]; then
+        sleep "${POST_STATS_WAIT_S:-120}"
+        JH=$(ls -d "$SCRATCH"/neo4jtest/jdk-21* | head -1)
+        JAVA_HOME="$JH" PATH="$JH/bin:$PATH" "$SHM/neo4j/bin/cypher-shell" -a bolt://127.0.0.1:7687 --format plain \
+            "MATCH (n) RETURN labels(n)[0] AS label, count(n) AS n ORDER BY n DESC LIMIT 25" > "$RUN/graph_stats_nodes.txt" 2>&1 || true
+        JAVA_HOME="$JH" PATH="$JH/bin:$PATH" "$SHM/neo4j/bin/cypher-shell" -a bolt://127.0.0.1:7687 --format plain \
+            "MATCH ()-[r]->() RETURN type(r) AS rel, count(r) AS n ORDER BY n DESC LIMIT 25" > "$RUN/graph_stats_rels.txt" 2>&1 || true
+        grep -ciE "ingest|correction" "$RUN"/applogs/*.jsonl "$RUN"/logs/*.log 2>/dev/null | grep -v ":0$" > "$RUN/ingest_log_hits.txt" || true
+        log "graph stats written (graph_stats_nodes.txt, graph_stats_rels.txt)"
+    fi
 else
     log "no TASKS given: keeping the stack alive for ${HOLD_MIN:-30} min"; sleep $(( ${HOLD_MIN:-30} * 60 ))
 fi

@@ -3134,7 +3134,7 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
             _ol_run_id, job_name="chat_completion",
             error=f"orchestration timeout after {ORCHESTRATION_TIMEOUT}s",
         )
-        _fb = await _direct_fallback_response("timeout", chat_id, mode, user_input, _tmpl_prompts, user_id)
+        _fb = await _direct_fallback_response("timeout", chat_id, mode, user_input, _tmpl_prompts, user_id, {"moe_thread_id": _thread_id} if RESEARCH_ROUTES_ENABLED else None)
         if _fb is not None:
             return _fb
         return JSONResponse(
@@ -3182,7 +3182,7 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                 cynefin_domain=_progress.get("cynefin_domain"),
             )
         await _ol_fail(_ol_run_id, job_name="chat_completion", error=str(exc))
-        _fb = await _direct_fallback_response("error", chat_id, mode, user_input, _tmpl_prompts, user_id)
+        _fb = await _direct_fallback_response("error", chat_id, mode, user_input, _tmpl_prompts, user_id, {"moe_thread_id": _thread_id} if RESEARCH_ROUTES_ENABLED else None)
         if _fb is not None:
             return _fb
         return JSONResponse(
