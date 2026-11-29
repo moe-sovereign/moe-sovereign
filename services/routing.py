@@ -19,6 +19,10 @@ from services.deliberation.contracts import (
     legacy_deliberation_policy,
     parse_deliberation_policy,
 )
+from services.debate_analysis.contracts import (
+    DebateAnalysisError,
+    parse_debate_analysis_policy,
+)
 from services.templates import _read_expert_templates
 
 logger = logging.getLogger("MOE-SOVEREIGN")
@@ -163,7 +167,8 @@ def _resolve_user_experts(
                     role = m.get("role")
                     if role is None:
                         role = "always" if m.get("required", True) else "primary"
-                    if role == "always":
+                    # Support explicit forced flag or role 'always' to trigger parallel ensemble dispatch
+                    if role == "always" or m.get("forced", False):
                         forced, model_tier = True, None
                     elif role == "fallback":
                         forced, model_tier = False, 2
@@ -182,9 +187,10 @@ def _resolve_user_experts(
                         "endpoint":       ep,
                         "url":            url,
                         "token":          token,
+                        "role":           role,
                         "forced":         forced,
                         "_tier":          model_tier,
-                        "_system_prompt": _sys_prompt,
+                        "_system_prompt": (m.get("system_prompt") or _sys_prompt).strip(),
                         "context_window": _cat_ctx,
                         "thinking_mode":  bool(
                             m.get(
@@ -279,6 +285,37 @@ def _get_template_expert_catalog(template_id: str) -> dict:
         return _flatten(_GLOBAL_EXPERTS)
 
 
+def template_state_extras(tp: Optional[dict]) -> dict:
+    """Initial-state keys that come from the resolved template, shared by every pipeline entry point.
+
+    The streaming path used to omit them, so a template that switched GraphRAG, the cache or web research off was ignored
+    there. `graphrag_template_allowed` is the template's permission for the graph; unlike `enable_graphrag` it is never
+    overwritten by the fuzzy router, so a later router pass cannot mistake its own "off" for the template's.
+    """
+    tp = tp or {}
+    return {
+        "enable_cache": tp.get("enable_cache", True),
+        "enable_graphrag": tp.get("enable_graphrag", True),
+        "graphrag_template_allowed": bool(tp.get("enable_graphrag", True)),
+        "enable_web_research": tp.get("enable_web_research", True),
+        "graphrag_max_chars": tp.get("graphrag_max_chars", 0),
+        "knowledge_broker_mode": tp.get("knowledge_broker", ""),
+        "knowledge_model_override": tp.get("knowledge_model_override", ""),
+        "knowledge_url_override": tp.get("knowledge_url_override", ""),
+        "knowledge_token_override": tp.get("knowledge_token_override", ""),
+        "knowledge_max_questions": tp.get("knowledge_max_questions", 0),
+        "knowledge_timeout_s": tp.get("knowledge_timeout_s", 0.0),
+        "knowledge_share_context": bool(tp.get("knowledge_share_context", False)),
+    }
+
+
+def request_tenant_ids(user_id: str, user_perms: Optional[dict]) -> list:
+    """Graph tenant namespaces of a request: the user's private one first, then the ones granted by permissions."""
+    perms = user_perms or {}
+    private = f"user:{user_id}"
+    return ([private] if user_id and user_id != "anon" else []) + [t for t in perms.get("graph_tenant", []) if t != private]
+
+
 def _resolve_template_prompts(
     permissions_json: str,
     override_tmpl_id: Optional[str] = None,
@@ -295,6 +332,8 @@ def _resolve_template_prompts(
         "tool_expert_model_override": "", "tool_expert_url_override": "", "tool_expert_token_override": "",
         "guardrail_prompt": "",
         "guardrail_model_override": "", "guardrail_url_override": "", "guardrail_token_override": "",
+        "knowledge_model_override": "", "knowledge_url_override": "", "knowledge_token_override": "",
+        "knowledge_max_questions": 0, "knowledge_timeout_s": 0.0, "knowledge_broker": "", "knowledge_share_context": False,
         "planner_num_ctx": 0, "judge_num_ctx": 0, "tool_expert_num_ctx": 0, "guardrail_num_ctx": 0,
         "enable_cache": True, "enable_graphrag": True, "enable_web_research": True,
         "enable_habe": False,
@@ -310,6 +349,7 @@ def _resolve_template_prompts(
         "complexity_level": "",
         "causal_intervention": None,
         "deliberation_policy": legacy_policy.model_dump(mode="json"),
+        "debate_analysis": parse_debate_analysis_policy(None).model_dump(mode="json"),
         # Augmented Tool Path (agentic clients) — mirrors the global AGENT_*_ENABLED
         # defaults (off), overridable per expert template. See config.py.
         "agent_cache": AGENT_CACHE_ENABLED,
@@ -337,6 +377,20 @@ def _resolve_template_prompts(
         else:
             deliberation_policy = legacy_policy
 
+        # Strict like deliberation_policy, but chat paths do not use this field
+        # and only handle DeliberationPolicyError. An invalid policy therefore
+        # leaves debate analysis disabled (fail closed for the analysis) instead
+        # of turning every chat request on this template into an error. The
+        # analysis route re-validates the raw template and rejects with 422.
+        try:
+            debate_analysis = parse_debate_analysis_policy(tmpl.get("debate_analysis"))
+        except DebateAnalysisError:
+            logger.error(
+                "invalid debate_analysis policy in template %r; debate analysis disabled",
+                tmpl.get("id"),
+            )
+            debate_analysis = parse_debate_analysis_policy(None)
+
         def _split_model_ep(val: str) -> tuple:
             if val and "@" in val:
                 at = val.rindex("@")
@@ -347,6 +401,7 @@ def _resolve_template_prompts(
         planner_m,     planner_ep     = _split_model_ep(tmpl.get("planner_model", ""))
         tool_expert_m, tool_expert_ep = _split_model_ep(tmpl.get("tool_expert_model", ""))
         guardrail_m,   guardrail_ep   = _split_model_ep(tmpl.get("guardrail_model", ""))
+        knowledge_m,   knowledge_ep   = _split_model_ep(tmpl.get("knowledge_model", ""))
 
         def _resolve_ep_url(ep: str) -> tuple:
             if ep in URL_MAP:
@@ -360,6 +415,7 @@ def _resolve_template_prompts(
         planner_url,     planner_tok     = _resolve_ep_url(planner_ep)     if planner_ep     else ("", "ollama")
         tool_expert_url, tool_expert_tok = _resolve_ep_url(tool_expert_ep) if tool_expert_ep else ("", "ollama")
         guardrail_url,   guardrail_tok   = _resolve_ep_url(guardrail_ep)   if guardrail_ep   else ("", "ollama")
+        knowledge_url,   knowledge_tok   = _resolve_ep_url(knowledge_ep)   if knowledge_ep   else ("", "ollama")
         return {
             "planner_prompt":              tmpl.get("planner_prompt", ""),
             "judge_prompt":                tmpl.get("judge_prompt", ""),
@@ -376,6 +432,14 @@ def _resolve_template_prompts(
             "guardrail_model_override":    guardrail_m,
             "guardrail_url_override":      guardrail_url,
             "guardrail_token_override":    guardrail_tok,
+            # external knowledge model (services/knowledge_llm.py): the swappable holder of what the infrastructure lacks
+            "knowledge_model_override":    knowledge_m,
+            "knowledge_url_override":      knowledge_url,
+            "knowledge_token_override":    knowledge_tok,
+            "knowledge_max_questions":     int(tmpl.get("knowledge_max_questions") or 0),
+            "knowledge_timeout_s":         float(tmpl.get("knowledge_timeout_s") or 0.0),
+            "knowledge_broker":            str(tmpl.get("knowledge_broker") or "").lower() if str(tmpl.get("knowledge_broker") or "").lower() in ("on", "off") else "",
+            "knowledge_share_context":     bool(tmpl.get("knowledge_share_context", False)),
             "planner_num_ctx":             int(tmpl.get("planner_num_ctx") or 0),
             "judge_num_ctx":               int(tmpl.get("judge_num_ctx") or 0),
             "tool_expert_num_ctx":         int(tmpl.get("tool_expert_num_ctx") or 0),
@@ -400,6 +464,7 @@ def _resolve_template_prompts(
             "complexity_level":        tmpl.get("complexity_level", ""),
             "causal_intervention":     tmpl.get("causal_intervention"),
             "deliberation_policy":     deliberation_policy.model_dump(mode="json"),
+            "debate_analysis":         debate_analysis.model_dump(mode="json"),
             "agent_cache":             bool(tmpl.get("agent_cache", AGENT_CACHE_ENABLED)),
             "agent_graphrag":          bool(tmpl.get("agent_graphrag", AGENT_GRAPHRAG_ENABLED)),
             "agent_ingest":            bool(tmpl.get("agent_ingest", AGENT_INGEST_ENABLED)),

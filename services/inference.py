@@ -15,7 +15,7 @@ from langchain_openai import ChatOpenAI
 import state
 from config import (
     URL_MAP, TOKEN_MAP, API_TYPE_MAP, INFERENCE_SERVERS_LIST,
-    EXPERT_MIN_DATAPOINTS,
+    EXPERT_MIN_DATAPOINTS, EXPERTS,
     JUDGE_TIMEOUT, PLANNER_TIMEOUT, EXPERT_TIMEOUT,
     JUDGE_MODEL, JUDGE_URL, JUDGE_TOKEN,
     _FALLBACK_NODE, _FALLBACK_MODEL, _FALLBACK_MODEL_SECOND,
@@ -802,6 +802,7 @@ async def _invoke_judge_with_retry(
                 # Augmented Tool Path (services/pipeline/anthropic.py,
                 # services/pipeline/chat.py's _retry_tool_agent_fallback) but was never
                 # applied to the judge/planner path that competes with it on the same node.
+                _judge_ctx_reused = False
                 try:
                     async with httpx.AsyncClient(timeout=2.0) as _ps_cl:
                         _ps_r = await _ps_cl.get(
@@ -818,9 +819,15 @@ async def _invoke_judge_with_retry(
                                     _loaded_ctx, _ctx, _jm,
                                 )
                                 _ctx = _loaded_ctx
+                                _judge_ctx_reused = True
                                 break
                 except Exception:
                     pass  # non-fatal — fall through to the configured num_ctx
+                if _ctx > 0 and not _judge_ctx_reused:
+                    # The request needs a larger context than the one loaded (or the model is not loaded): Ollama reloads
+                    # it, and while a second large model holds the VRAM that reload can hang for hours (observed:
+                    # 75 min on N04-RTX). Free exactly the VRAM that is missing first, like the planner path does.
+                    await _evict_competing_models(_ollama_base, _jm, ctx=_ctx)
                 _opts: dict = {}
                 if _ctx > 0:
                     _opts["num_ctx"] = _ctx
@@ -1268,6 +1275,8 @@ async def _invoke_planner_with_retry(
     if unavailable.
     """
     from types import SimpleNamespace as _NS
+    # imported here: the services.pipeline package imports chat, which imports this module
+    from services.pipeline.planner_schema import planner_schema_for_state
     from config import (
         PLANNER_MODEL, PLANNER_URL, PLANNER_TOKEN,
         PLANNER_MODE, PLANNER_LOCAL_GGUF_PATH
@@ -1405,17 +1414,7 @@ async def _invoke_planner_with_retry(
             _opts["num_ctx"] = _ctx
         if temperature is not None:
             _opts["temperature"] = temperature
-        _planner_schema = {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "task": {"type": "string"},
-                    "category": {"type": "string"},
-                },
-                "required": ["task", "category"],
-            },
-        }
+        _planner_schema = planner_schema_for_state(state, EXPERTS.keys(), wrap_object=False)
         _payload: dict = {
             "model":      _pm,
             "messages":   [{"role": "user", "content": prompt}],
@@ -1530,18 +1529,9 @@ async def _invoke_planner_with_retry(
         if _fb_ctx > 0:
             _planner_extra_body["options"] = {"num_ctx": _fb_ctx}
         llm = llm.bind(extra_body=_planner_extra_body)
-    _planner_schema = {
-        "type": "array",
-        "items": {
-            "type": "object",
-            "properties": {
-                "task": {"type": "string"},
-                "category": {"type": "string"},
-            },
-            "required": ["task", "category"],
-        },
-    }
-    _response_format = openai_response_format(_pm, _planner_schema)
+    # an object at the top level: OpenAI json_schema (also vLLM guided decoding) wants one; parse_plan accepts {"tasks": [...]}
+    _planner_schema = planner_schema_for_state(state, EXPERTS.keys(), wrap_object=True)
+    _response_format = openai_response_format(_pm, _planner_schema, strict=False)
     if _response_format:
         llm = llm.bind(response_format=_response_format)
     if temperature is not None:
@@ -1697,7 +1687,14 @@ async def _refine_expert_response(cat: str, gap_feedback: str, state: "AgentStat
     node = await _select_node(best_expert["model"], _refine_ep)
     url      = node.get("url") or URL_MAP.get(node["name"])
     token    = node.get("token", "ollama")
-    _timeout = float(node.get("timeout", EXPERT_TIMEOUT))
+    from services.deadline import remaining_timeout, bounded_output_tokens
+    _base_timeout = float(node.get("timeout", EXPERT_TIMEOUT))
+    _timeout = remaining_timeout(state, _base_timeout, stage=f"refine:{cat}")
+    _refine_max_tokens = bounded_output_tokens(
+        state,
+        int(os.getenv("MAX_EXPERT_TOKENS", "4096")),
+        minimum_internal=128,
+    )
     sys_prompt = _get_expert_prompt(cat, state.get("user_experts"))
     task_text  = state["input"]
     messages = [
@@ -1739,9 +1736,22 @@ async def _refine_expert_response(cat: str, gap_feedback: str, state: "AgentStat
                         break
         except Exception:
             pass  # non-fatal — fall through to the configured num_ctx
-        _refine_extra = {"extra_body": {"options": {"num_ctx": _refine_num_ctx}}}
-    llm = ChatOpenAI(model=best_expert["model"], base_url=url, api_key=token,
-                     timeout=_timeout, **_refine_extra)
+        _refine_extra = {
+            "extra_body": {
+                "options": {
+                    "num_ctx": _refine_num_ctx,
+                    "num_predict": _refine_max_tokens,
+                }
+            }
+        }
+    llm = ChatOpenAI(
+        model=best_expert["model"],
+        base_url=url,
+        api_key=token,
+        timeout=_timeout,
+        model_kwargs={"max_tokens": _refine_max_tokens},
+        **_refine_extra,
+    )
     try:
         res = await _audited_ainvoke(
             llm,

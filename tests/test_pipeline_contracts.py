@@ -6,9 +6,11 @@ from services.pipeline.contracts import (
     PlannerContractError,
     assign_stable_task_ids,
     detect_required_precision_intents,
+    disperse_category_hotspots,
     is_task_result_ref,
     normalize_task_dependencies,
     parse_plan,
+    prune_artificial_dependencies,
     recover_explicit_supported_plan,
     repair_precision_task_contracts,
     resolve_task_result_refs,
@@ -810,3 +812,114 @@ def test_chained_precision_task_rejects_reference_to_non_precision_task():
     )
 
     assert [issue.code for issue in issues] == ["invalid_task_result_reference"]
+
+
+CALC_SCHEMA = {"calculate": {"required": ["expression"], "args": {}}}
+
+
+def _calc(expression):
+    return validate_plan_tasks(
+        [{"task": "Compute", "category": "precision_tools", "mcp_tool": "calculate", "mcp_args": {"expression": expression}}],
+        CALC_SCHEMA,
+    )
+
+
+def test_calculate_rejects_planner_placeholders_and_unknown_names():
+    for bad in ("sum([depot_capacity_1, depot_capacity_2, ...]) * 1.07",   # smoke 23572488: unknown function, placeholders
+                "(Shorebfb910+Roof63a317+Field100824)*1.19",                # variables named after task entities
+                "((20+22+16+15)*1.19)}"):                                   # stray bracket
+        assert [i.code for i in _calc(bad)] == ["unevaluable_calculate_expression"], bad
+
+
+def test_calculate_accepts_what_the_tool_evaluates():
+    for good in ("47+53", "(739+583+257+321)*1.19", "15% of 239.99", "sqrt(2) * pi", "factorial(5)/e", "2^10", "100 * (1 + 19/100)"):
+        assert _calc(good) == [], good
+
+
+def test_calculate_check_can_be_switched_off_for_policy_sampling(monkeypatch):
+    monkeypatch.setenv("PLANNER_CALC_EXPRESSION_CHECK", "0")  # preference-pair collection wants the planner's own mistakes
+    assert _calc("sum([a_1, ...]) * 1.07") == []
+
+
+def test_disperse_category_hotspots_keyword_security():
+    tasks = [
+        {"id": "task-1", "task": "Implement ringbuffer in Rust", "category": "code_reviewer"},
+        {"id": "task-2", "task": "Audit atomic memory safety and race condition vulnerabilities", "category": "code_reviewer"},
+    ]
+    dispersed, repairs = disperse_category_hotspots(tasks)
+    assert dispersed[0]["category"] == "code_reviewer"
+    assert dispersed[1]["category"] == "security"
+    assert len(repairs) == 1
+    assert repairs[0]["to"] == "security"
+
+
+def test_disperse_category_hotspots_keyword_data_analyst():
+    tasks = [
+        {"id": "task-1", "task": "Implement algorithm", "category": "code_reviewer"},
+        {"id": "task-2", "task": "Design fuzz test cases and boundary benchmarks", "category": "code_reviewer"},
+    ]
+    dispersed, repairs = disperse_category_hotspots(tasks)
+    assert dispersed[0]["category"] == "code_reviewer"
+    assert dispersed[1]["category"] == "data_analyst"
+    assert len(repairs) == 1
+    assert repairs[0]["to"] == "data_analyst"
+
+
+def test_disperse_category_hotspots_fallback():
+    tasks = [
+        {"id": "task-1", "task": "First task", "category": "general"},
+        {"id": "task-2", "task": "Second task without distinct keywords", "category": "general"},
+    ]
+    dispersed, repairs = disperse_category_hotspots(tasks)
+    assert dispersed[0]["category"] == "general"
+    # Fallback picks an unused specialist from the fallback pool
+    assert dispersed[1]["category"] == "data_analyst"
+    assert len(repairs) == 1
+
+
+def test_disperse_category_hotspots_preserves_unique():
+    tasks = [
+        {"id": "task-1", "task": "Code logic", "category": "code_reviewer"},
+        {"id": "task-2", "task": "Threat audit", "category": "security"},
+        {"id": "task-3", "task": "Telemetry check", "category": "data_analyst"},
+    ]
+    dispersed, repairs = disperse_category_hotspots(tasks)
+    assert [t["category"] for t in dispersed] == ["code_reviewer", "security", "data_analyst"]
+    assert repairs == []
+
+
+def test_prune_artificial_dependencies_removes_unreferenced():
+    tasks = [
+        {"id": "task-1", "task": "First independent task", "category": "code_reviewer"},
+        {"id": "task-2", "task": "Second independent task", "category": "security", "depends_on": "task-1"},
+    ]
+    pruned, repairs = prune_artificial_dependencies(tasks)
+    assert pruned[1]["depends_on"] == ""
+    assert len(repairs) == 1
+    assert repairs[0]["task_id"] == "task-2"
+
+
+def test_prune_artificial_dependencies_preserves_result_of():
+    tasks = [
+        {"id": "task-1", "task": "Generate code snippet", "category": "code_reviewer"},
+        {"id": "task-2", "task": "Audit this implementation: {result_of:task-1}", "category": "security", "depends_on": "task-1"},
+    ]
+    pruned, repairs = prune_artificial_dependencies(tasks)
+    assert pruned[1]["depends_on"] == "task-1"
+    assert repairs == []
+
+
+def test_prune_artificial_dependencies_preserves_task_result_ref():
+    tasks = [
+        {"id": "task-1", "task": "Calculate base", "category": "precision_tools"},
+        {
+            "id": "task-2",
+            "task": "Calculate total",
+            "category": "precision_tools",
+            "mcp_args": {"operand": {"$task_result": "task-1"}},
+            "depends_on": "task-1",
+        },
+    ]
+    pruned, repairs = prune_artificial_dependencies(tasks)
+    assert pruned[1]["depends_on"] == "task-1"
+    assert repairs == []

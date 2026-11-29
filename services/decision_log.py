@@ -41,6 +41,7 @@ class DecisionType(str, Enum):
     MCP_TOOL_ACCESS         = "MCP_TOOL_ACCESS"
     VERIFIER_SCORE          = "VERIFIER_SCORE"
     FALLBACK_DIRECT         = "FALLBACK_DIRECT"
+    KNOWLEDGE_CONFLICT      = "KNOWLEDGE_CONFLICT"
 
 
 def log_decision(
