@@ -814,6 +814,8 @@ def test_chained_precision_task_rejects_reference_to_non_precision_task():
     assert [issue.code for issue in issues] == ["invalid_task_result_reference"]
 
 
+
+
 def test_disperse_category_hotspots_keyword_security():
     tasks = [
         {"id": "task-1", "task": "Implement ringbuffer in Rust", "category": "code_reviewer"},
