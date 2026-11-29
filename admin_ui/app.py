@@ -455,6 +455,8 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(_gpu_history_poll_loop())
     # Autobackup: Postgres + GraphRAG/ChromaDB/Valkey on a configurable interval
     asyncio.create_task(_system_backup_loop())
+    # Periodic health checks for user API connections (endpoint monitoring)
+    asyncio.create_task(_endpoint_health_poll_loop())
     yield
 
 async def _daily_conversation_log_cleanup_loop() -> None:
@@ -8472,6 +8474,286 @@ async def user_api_refresh_connection_models(
         await db.update_connection_models_cache(conn_id, user_id, result["models"])
         await db.sync_user_to_redis(user_id)
     return result
+
+
+# ─── Endpoint Monitoring (user API connections) ──────────────────────────────
+# Self-contained probes in endpoint_monitor.py (the admin image cannot import
+# services/). Health checks run periodically (GET /models, no token cost);
+# free-model prompt sweeps and rate-limit verification run on demand as
+# background jobs so the HTTP request never blocks on slow providers.
+
+import endpoint_monitor
+
+ENDPOINT_HEALTH_INTERVAL_S = int(os.getenv("ENDPOINT_HEALTH_INTERVAL_S", "300"))
+ENDPOINT_PROBE_TIMEOUT_S = float(os.getenv("ENDPOINT_PROBE_TIMEOUT_S", "30"))
+ENDPOINT_MONITOR_RETENTION_DAYS = int(os.getenv("ENDPOINT_MONITOR_RETENTION_DAYS", "14"))
+
+
+def _connection_safe_entry(c: dict) -> dict:
+    """Admin-view connection entry: never expose the encrypted key material."""
+    entry = {k: v for k, v in c.items() if k != "api_key_enc"}
+    entry["has_key"] = bool(c.get("api_key_enc"))
+    entry["models_cache"] = _safe_json(c.get("models_cache", "[]"), [])
+    entry["rate_limit_config"] = _safe_json(c.get("rate_limit_config") or "{}", {})
+    return entry
+
+
+async def _run_health_checks(conns: list) -> list:
+    """Probe all given connections concurrently (bounded) and persist results."""
+    sem = asyncio.Semaphore(8)
+
+    async def _one(c: dict) -> dict:
+        api_key = db.decrypt_api_key(c.get("api_key_enc", ""))
+        async with sem:
+            result = await endpoint_monitor.probe_health(
+                c, api_key, timeout_s=min(ENDPOINT_PROBE_TIMEOUT_S, 8.0)
+            )
+        try:
+            await db.record_endpoint_health(
+                c["id"], c["user_id"], c.get("name", ""), c.get("url", ""), result
+            )
+        except Exception as exc:
+            logger.warning("endpoint-monitor: failed to persist health check for %s: %s",
+                           c.get("name"), exc)
+        return {"conn_id": c["id"], "name": c.get("name", ""), **result}
+
+    return list(await asyncio.gather(*(_one(c) for c in conns)))
+
+
+async def _endpoint_health_poll_loop() -> None:
+    """Periodic health checks for all active user API connections + retention."""
+    if ENDPOINT_HEALTH_INTERVAL_S <= 0:
+        logger.info("endpoint-monitor: periodic health checks disabled (interval=0)")
+        return
+    last_cleanup = 0.0
+    while True:
+        try:
+            conns = [c for c in await db.admin_list_all_connections() if c.get("is_active")]
+            results = await _run_health_checks(conns)
+            down = [r["name"] for r in results if not r["ok"]]
+            if down:
+                logger.warning("endpoint-monitor: %d/%d endpoints unhealthy: %s",
+                               len(down), len(results), ", ".join(down))
+            now = _time_mod.time()
+            if now - last_cleanup >= 86400:
+                last_cleanup = now
+                deleted = await db.cleanup_endpoint_monitor_retention(ENDPOINT_MONITOR_RETENTION_DAYS)
+                logger.info("endpoint-monitor: retention cleanup %s", deleted)
+        except Exception as exc:
+            logger.warning("endpoint-monitor: health poll failed: %s", exc)
+        await asyncio.sleep(ENDPOINT_HEALTH_INTERVAL_S)
+
+
+async def _free_model_sweep_job(run_id: str, conn: dict, api_key: str,
+                                models: list, skipped: list) -> None:
+    """Background job: tiny-prompt probe of every free chat model of a connection."""
+    try:
+        summary = await endpoint_monitor.run_free_model_sweep(
+            conn, api_key, models, timeout_s=ENDPOINT_PROBE_TIMEOUT_S,
+            rate_limit_config=_safe_json(conn.get("rate_limit_config") or "{}", {}),
+            retry_429=endpoint_monitor.DEFAULT_SWEEP_RETRY_429,
+        )
+        summary["skipped_non_chat"] = skipped
+        await db.finish_probe_run(run_id, "done", summary)
+    except Exception as exc:
+        logger.warning("endpoint-monitor: free-model sweep %s failed: %s", run_id, exc)
+        try:
+            await db.finish_probe_run(run_id, "error", {
+                "error": endpoint_monitor._redact(str(exc), api_key),
+            })
+        except Exception:
+            pass
+
+
+async def _rate_limit_test_job(run_id: str, conn: dict, api_key: str,
+                               model_id: str, config: dict, burst_cap: int) -> None:
+    """Background job: verify the connection's rate-limit config against the provider."""
+    try:
+        summary = await endpoint_monitor.run_rate_limit_test(
+            conn, api_key, model_id, config,
+            timeout_s=ENDPOINT_PROBE_TIMEOUT_S, burst_cap=burst_cap,
+        )
+        await db.finish_probe_run(run_id, "done", summary)
+    except Exception as exc:
+        logger.warning("endpoint-monitor: rate-limit test %s failed: %s", run_id, exc)
+        try:
+            await db.finish_probe_run(run_id, "error", {
+                "error": endpoint_monitor._redact(str(exc), api_key),
+            })
+        except Exception:
+            pass
+
+
+@app.get("/endpoint-monitoring", response_class=HTMLResponse)
+async def endpoint_monitoring_page(request: Request, _=Depends(require_login)):
+    return TEMPLATES.TemplateResponse(request, "endpoint_monitoring.html", {
+        "csrf_token": get_csrf_token(request),
+        "health_interval_s": ENDPOINT_HEALTH_INTERVAL_S,
+    })
+
+
+@app.get("/api/endpoint-monitoring/overview")
+async def api_endpoint_monitoring_overview(_=Depends(require_login)):
+    """All connections with latest health, 24h uptime, free-model roster and
+    latest probe-run summaries. API keys are never returned."""
+    conns = await db.admin_list_all_connections()
+    latest = await db.latest_endpoint_health_per_connection()
+    cutoff_24h = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+    uptime = await db.endpoint_health_uptime(cutoff_24h)
+    latest_runs = await db.latest_probe_runs_per_connection()
+    running = [r for r in await db.list_probe_runs(limit=200) if r["status"] == "running"]
+    running_by_conn: dict = {}
+    for r in running:
+        running_by_conn.setdefault(r["conn_id"], []).append({"id": r["id"], "kind": r["kind"]})
+
+    def _run_summary(conn_id: str, kind: str) -> Optional[dict]:
+        row = latest_runs.get(f"{conn_id}:{kind}")
+        if not row:
+            return None
+        return {
+            "id": row["id"], "status": row["status"],
+            "started_at": row["started_at"], "finished_at": row["finished_at"],
+            "summary": _safe_json(row.get("summary_json") or "{}", {}),
+        }
+
+    entries = []
+    for c in conns:
+        entry = _connection_safe_entry(c)
+        free, skipped = endpoint_monitor.select_free_models(entry["models_cache"])
+        entry["model_count"] = len(entry["models_cache"])
+        entry["free_models"] = free
+        entry["skipped_non_chat"] = skipped
+        entry["latest_health"] = latest.get(c["id"])
+        entry["uptime_24h"] = uptime.get(c["id"], {"total": 0, "ok": 0})
+        entry["latest_free_run"] = _run_summary(c["id"], "free_models")
+        entry["latest_rate_run"] = _run_summary(c["id"], "rate_limit")
+        entry["running_runs"] = running_by_conn.get(c["id"], [])
+        entries.append(entry)
+    return {"connections": entries, "health_interval_s": ENDPOINT_HEALTH_INTERVAL_S}
+
+
+@app.post("/api/endpoint-monitoring/health-check")
+async def api_endpoint_monitoring_health_check(request: Request, _=Depends(require_login)):
+    """Run health checks now — one connection (body.conn_id) or all active ones."""
+    body = await request.json() if await request.body() else {}
+    conn_id = (body.get("conn_id") or "").strip()
+    conns = await db.admin_list_all_connections()
+    if conn_id:
+        conns = [c for c in conns if c["id"] == conn_id]
+        if not conns:
+            raise HTTPException(status_code=404, detail="Connection not found")
+    else:
+        conns = [c for c in conns if c.get("is_active")]
+    results = await _run_health_checks(conns)
+    return {"ok": True, "results": results}
+
+
+@app.post("/api/endpoint-monitoring/test-free-models")
+async def api_endpoint_monitoring_test_free_models(request: Request, _=Depends(require_login)):
+    """Start tiny-prompt probes of free models — one connection or all.
+
+    Returns immediately with run ids; the UI polls /runs/{id}. Each connection
+    gets its own run so results stay attributable and quota-safe.
+    """
+    body = await request.json() if await request.body() else {}
+    conn_id = (body.get("conn_id") or "").strip()
+    conns = await db.admin_list_all_connections()
+    if conn_id:
+        conns = [c for c in conns if c["id"] == conn_id]
+        if not conns:
+            raise HTTPException(status_code=404, detail="Connection not found")
+    else:
+        conns = [c for c in conns if c.get("is_active")]
+    runs = []
+    for c in conns:
+        models_cache = _safe_json(c.get("models_cache", "[]"), [])
+        free, skipped = endpoint_monitor.select_free_models(models_cache)
+        if not free:
+            continue
+        api_key = db.decrypt_api_key(c.get("api_key_enc", ""))
+        run_id = await db.create_probe_run(c["id"], c["user_id"], "free_models",
+                                           triggered_by="admin")
+        logger.info("endpoint-monitor: free-model sweep started conn=%s models=%d run=%s",
+                    c.get("name"), len(free), run_id)
+        asyncio.create_task(_free_model_sweep_job(run_id, c, api_key, free, skipped))
+        runs.append({"run_id": run_id, "conn_id": c["id"], "name": c.get("name", ""),
+                     "models": len(free)})
+    return {"ok": True, "runs": runs}
+
+
+@app.post("/api/endpoint-monitoring/test-rate-limit")
+async def api_endpoint_monitoring_test_rate_limit(request: Request, _=Depends(require_login)):
+    """Start a rate-limit verification for one connection (body.conn_id required).
+
+    Optional: model_id (defaults to the first free chat model), burst_cap
+    (default 12, max 60). Bursts never exceed configured daily quotas.
+    """
+    body = await request.json() if await request.body() else {}
+    conn_id = (body.get("conn_id") or "").strip()
+    if not conn_id:
+        raise HTTPException(status_code=400, detail="conn_id is required")
+    conn = await db.admin_get_user_connection(conn_id)
+    if not conn:
+        raise HTTPException(status_code=404, detail="Connection not found")
+    config = _safe_json(conn.get("rate_limit_config") or "{}", {})
+    models_cache = _safe_json(conn.get("models_cache", "[]"), [])
+    free, _skipped = endpoint_monitor.select_free_models(models_cache)
+    model_id = (body.get("model_id") or "").strip()
+    if not model_id:
+        model_id = free[0] if free else ""
+    if not model_id:
+        raise HTTPException(status_code=400,
+                            detail="No free chat model available — pass model_id explicitly")
+    if model_id not in [m.get("id") for m in models_cache if isinstance(m, dict)]:
+        raise HTTPException(status_code=400, detail="model_id not in this connection's model cache")
+    try:
+        burst_cap = int(body.get("burst_cap", endpoint_monitor.DEFAULT_BURST_CAP))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="burst_cap must be an integer")
+    burst_cap = max(1, min(burst_cap, endpoint_monitor.MAX_BURST_CAP))
+    api_key = db.decrypt_api_key(conn.get("api_key_enc", ""))
+    run_id = await db.create_probe_run(conn["id"], conn["user_id"], "rate_limit",
+                                       triggered_by="admin")
+    logger.info("endpoint-monitor: rate-limit test started conn=%s model=%s run=%s",
+                conn.get("name"), model_id, run_id)
+    asyncio.create_task(_rate_limit_test_job(run_id, conn, api_key, model_id, config, burst_cap))
+    return {"ok": True, "run_id": run_id, "conn_id": conn_id, "model_id": model_id}
+
+
+@app.get("/api/endpoint-monitoring/runs")
+async def api_endpoint_monitoring_runs(
+    conn_id: str = "", kind: str = "", limit: int = 50, _=Depends(require_login)
+):
+    rows = await db.list_probe_runs(conn_id=conn_id or None, kind=kind or None, limit=limit)
+    return [{
+        "id": r["id"], "conn_id": r["conn_id"], "kind": r["kind"], "status": r["status"],
+        "started_at": r["started_at"], "finished_at": r["finished_at"],
+        "summary": _safe_json(r.get("summary_json") or "{}", {}),
+    } for r in rows]
+
+
+@app.get("/api/endpoint-monitoring/runs/{run_id}")
+async def api_endpoint_monitoring_run_detail(run_id: str, _=Depends(require_login)):
+    row = await db.get_probe_run(run_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return {
+        "id": row["id"], "conn_id": row["conn_id"], "kind": row["kind"],
+        "status": row["status"], "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+        "summary": _safe_json(row.get("summary_json") or "{}", {}),
+    }
+
+
+@app.get("/api/endpoint-monitoring/health-history")
+async def api_endpoint_monitoring_health_history(
+    conn_id: str, limit: int = 100, _=Depends(require_login)
+):
+    if not conn_id:
+        raise HTTPException(status_code=400, detail="conn_id is required")
+    rows = await db.list_endpoint_health(conn_id, limit=limit)
+    return [{k: r[k] for k in ("checked_at", "ok", "status_code", "latency_ms",
+                               "model_count", "error_class")} for r in rows]
 
 
 # ─── Live Monitoring ──────────────────────────────────────────────────────────

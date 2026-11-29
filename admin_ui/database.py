@@ -437,6 +437,41 @@ CREATE TABLE IF NOT EXISTS admin_unclassified_tool_endings (
 );
 CREATE INDEX IF NOT EXISTS idx_unclassified_tool_endings_created
     ON admin_unclassified_tool_endings(created_at DESC);
+
+-- ── Endpoint monitoring (admin_ui/endpoint_monitor.py) ───────────────────────
+-- Health-check time series for user API connections (GET /models probes).
+CREATE TABLE IF NOT EXISTS endpoint_health_log (
+    id            TEXT PRIMARY KEY,
+    conn_id       TEXT NOT NULL,
+    user_id       TEXT NOT NULL DEFAULT '',
+    endpoint_name TEXT NOT NULL DEFAULT '',
+    url           TEXT NOT NULL DEFAULT '',
+    checked_at    TEXT NOT NULL,
+    ok            BOOLEAN NOT NULL DEFAULT FALSE,
+    status_code   INTEGER,
+    latency_ms    INTEGER,
+    model_count   INTEGER,
+    error_class   TEXT NOT NULL DEFAULT '',
+    error         TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_endpoint_health_conn_time
+    ON endpoint_health_log(conn_id, checked_at DESC);
+
+-- On-demand probe runs (free-model sweeps and rate-limit verification).
+-- Per-model/per-request results live in summary_json (bounded by probe caps).
+CREATE TABLE IF NOT EXISTS endpoint_probe_runs (
+    id           TEXT PRIMARY KEY,
+    conn_id      TEXT NOT NULL,
+    user_id      TEXT NOT NULL DEFAULT '',
+    kind         TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'running',
+    triggered_by TEXT NOT NULL DEFAULT '',
+    started_at   TEXT NOT NULL,
+    finished_at  TEXT,
+    summary_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_probe_runs_conn_kind
+    ON endpoint_probe_runs(conn_id, kind, started_at DESC);
 """
 
 
@@ -2846,3 +2881,167 @@ async def update_dynamic_template_feedback_rating(template_id: str, rating: int)
                 (rating, template_id),
             )
             return cur.rowcount > 0
+
+
+# ─── Endpoint Monitoring (admin_ui/endpoint_monitor.py) ───────────────────────
+
+
+async def admin_list_all_connections() -> list:
+    """Admin: all users' API connections with owner labels. Keys stay encrypted."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT c.*, u.username AS owner_username, u.display_name AS owner_display_name "
+                "FROM user_api_connections c LEFT JOIN users u ON u.id = c.user_id "
+                "ORDER BY u.username, c.name"
+            )
+            return await cur.fetchall()
+
+
+async def record_endpoint_health(
+    conn_id: str,
+    user_id: str,
+    endpoint_name: str,
+    url: str,
+    result: dict,
+) -> str:
+    """Persist one health-check result. Returns the row id."""
+    row_id = "ehc-" + uuid.uuid4().hex[:12]
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO endpoint_health_log "
+                "(id, conn_id, user_id, endpoint_name, url, checked_at, ok, status_code, "
+                "latency_ms, model_count, error_class, error) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (row_id, conn_id, user_id, endpoint_name, url, now_iso(),
+                 bool(result.get("ok")), result.get("status_code"),
+                 result.get("latency_ms"), result.get("model_count"),
+                 result.get("error_class", ""), result.get("error", "")),
+            )
+    return row_id
+
+
+async def latest_endpoint_health_per_connection() -> dict:
+    """Most recent health-check row per connection, keyed by conn_id."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT DISTINCT ON (conn_id) * FROM endpoint_health_log "
+                "ORDER BY conn_id, checked_at DESC"
+            )
+            rows = await cur.fetchall()
+            return {r["conn_id"]: r for r in rows}
+
+
+async def endpoint_health_uptime(since_iso: str) -> dict:
+    """Per-connection ok/total counts since the given ISO timestamp."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT conn_id, COUNT(*) AS total, "
+                "SUM(CASE WHEN ok THEN 1 ELSE 0 END) AS ok_count "
+                "FROM endpoint_health_log WHERE checked_at >= %s GROUP BY conn_id",
+                (since_iso,),
+            )
+            rows = await cur.fetchall()
+            return {r["conn_id"]: {"total": r["total"], "ok": r["ok_count"]} for r in rows}
+
+
+async def list_endpoint_health(conn_id: str, limit: int = 100) -> list:
+    """Recent health checks for one connection, newest first."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT * FROM endpoint_health_log WHERE conn_id=%s "
+                "ORDER BY checked_at DESC LIMIT %s",
+                (conn_id, max(1, min(int(limit), 1000))),
+            )
+            return await cur.fetchall()
+
+
+async def create_probe_run(
+    conn_id: str, user_id: str, kind: str, triggered_by: str = ""
+) -> str:
+    """Create a running probe-run record. Returns the run id."""
+    run_id = "epr-" + uuid.uuid4().hex[:12]
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO endpoint_probe_runs "
+                "(id, conn_id, user_id, kind, status, triggered_by, started_at) "
+                "VALUES (%s,%s,%s,%s,'running',%s,%s)",
+                (run_id, conn_id, user_id, kind, triggered_by, now_iso()),
+            )
+    return run_id
+
+
+async def finish_probe_run(run_id: str, status: str, summary: dict) -> None:
+    """Mark a probe run finished and persist its summary JSON."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "UPDATE endpoint_probe_runs SET status=%s, finished_at=%s, summary_json=%s "
+                "WHERE id=%s",
+                (status, now_iso(), json.dumps(summary, ensure_ascii=False), run_id),
+            )
+
+
+async def get_probe_run(run_id: str) -> Optional[dict]:
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT * FROM endpoint_probe_runs WHERE id=%s", (run_id,))
+            return await cur.fetchone()
+
+
+async def list_probe_runs(
+    conn_id: Optional[str] = None,
+    kind: Optional[str] = None,
+    limit: int = 50,
+) -> list:
+    """Recent probe runs, newest first. Optional connection/kind filters."""
+    clauses, params = [], []
+    if conn_id:
+        clauses.append("conn_id=%s")
+        params.append(conn_id)
+    if kind:
+        clauses.append("kind=%s")
+        params.append(kind)
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                f"SELECT * FROM endpoint_probe_runs {where} "
+                "ORDER BY started_at DESC LIMIT %s",
+                (*params, max(1, min(int(limit), 500))),
+            )
+            return await cur.fetchall()
+
+
+async def latest_probe_runs_per_connection() -> dict:
+    """Most recent finished run per (conn_id, kind), keyed 'conn_id:kind'."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT DISTINCT ON (conn_id, kind) * FROM endpoint_probe_runs "
+                "WHERE status <> 'running' ORDER BY conn_id, kind, started_at DESC"
+            )
+            rows = await cur.fetchall()
+            return {f"{r['conn_id']}:{r['kind']}": r for r in rows}
+
+
+async def cleanup_endpoint_monitor_retention(retention_days: int) -> dict:
+    """Delete health checks and finished probe runs older than the retention window."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, retention_days))).isoformat()
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "DELETE FROM endpoint_health_log WHERE checked_at < %s", (cutoff,)
+            )
+            health_deleted = cur.rowcount
+            await cur.execute(
+                "DELETE FROM endpoint_probe_runs WHERE started_at < %s AND status <> 'running'",
+                (cutoff,),
+            )
+            runs_deleted = cur.rowcount
+    return {"health_deleted": health_deleted, "runs_deleted": runs_deleted}

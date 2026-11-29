@@ -16,6 +16,7 @@ RUN pip install --no-cache-dir -r requirements.lock.txt \
 COPY mcp_server/server.py .
 COPY mcp_server/pm_connector.py .
 COPY graph_rag/ ./graph_rag/
+COPY config.py .
 
 EXPOSE 8003
 

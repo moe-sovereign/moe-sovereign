@@ -14,6 +14,7 @@ COPY statistics.py .
 COPY deliberation_policy.py .
 COPY debate_analysis_policy.py .
 COPY backup_retention.py .
+COPY endpoint_monitor.py .
 COPY templates/ templates/
 COPY static/ static/
 COPY lang/ lang/

@@ -111,7 +111,7 @@
     {# ── Desktop Nav: visible ≥992px — grouped dropdowns ── #}
     {# Active-state helpers for dropdown highlight #}
     {% set _p = request.url.path %}
-    {% set _monitoring_active   = _p in ['/monitoring', '/live-monitoring', '/statistics', '/benchmarks', '/starfleet', '/pipeline-log', '/gates', '/decision-log', '/ai-io-audit', '/model-capabilities'] %}
+    {% set _monitoring_active   = _p in ['/monitoring', '/live-monitoring', '/endpoint-monitoring', '/statistics', '/benchmarks', '/starfleet', '/pipeline-log', '/gates', '/decision-log', '/ai-io-audit', '/model-capabilities'] %}
     {% set _infra_active        = _p in ['/servers', '/knowledge', '/federation', '/quarantine', '/maintenance'] %}
     {% set _tools_active        = _p in ['/profiles', '/skills', '/mcp-tools', '/tool-eval', '/dynamic-templates', '/advice'] or _p.startswith('/templates') or _p.startswith('/advice') or _p.startswith('/patterns') or _p.startswith('/tool-endings') %}
     {% set _users_active        = _p.startswith('/users') or _p.startswith('/teams') or _p.startswith('/user-content') %}
@@ -135,6 +135,9 @@
           </a></li>
           <li><a class="dropdown-item {% if _p == '/live-monitoring' %}active{% endif %}" href="/live-monitoring">
             <i class="bi bi-activity me-2 text-info"></i>{{ t(request, 'nav.live') }}
+          </a></li>
+          <li><a class="dropdown-item {% if _p == '/endpoint-monitoring' %}active{% endif %}" href="/endpoint-monitoring">
+            <i class="bi bi-hdd-network me-2 text-info"></i>{{ t(request, 'nav.endpoint_monitor') }}
           </a></li>
           <li><hr class="dropdown-divider border-secondary"></li>
           <li><a class="dropdown-item {% if _p.startswith('/statistics') %}active{% endif %}" href="/statistics">
@@ -441,6 +444,11 @@
           <li class="nav-item">
             <a href="/live-monitoring" class="nav-link text-white {% if request.url.path == '/live-monitoring' %}fw-bold{% endif %} rounded px-2 py-2">
               <i class="bi bi-activity me-2 text-info"></i>{{ t(request, 'nav.live') }}
+            </a>
+          </li>
+          <li class="nav-item">
+            <a href="/endpoint-monitoring" class="nav-link text-white {% if request.url.path == '/endpoint-monitoring' %}fw-bold{% endif %} rounded px-2 py-2">
+              <i class="bi bi-hdd-network me-2 text-info"></i>{{ t(request, 'nav.endpoint_monitor') }}
             </a>
           </li>
           <li class="nav-item">

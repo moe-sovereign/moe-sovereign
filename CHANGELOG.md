@@ -9,6 +9,18 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- **`mcp-precision` knowledge-graph tools were dead in the deployed image**
+  (`mcp_server/Dockerfile`): `graph_rag/manager.py` imports eight constants from the
+  root `config.py`, which the image never copied — `ModuleNotFoundError` made
+  `_get_graph_manager()` return `None`, so `graph_query`, `graph_provenance` and
+  `graph_ingest` always answered "Knowledge graph unavailable (Neo4j not configured)".
+  Confirmed live 2026-11-29 via REST, MCP SSE and an OpenCode agent session. Fix:
+  `COPY config.py .` (module is stdlib-only).
+- **`graph_ingest` reported "Ingest started" while being a guaranteed no-op**
+  (`mcp_server/server.py`): the external-ingest path passed a stub LLM returning `"[]"`,
+  so `extract_and_ingest` always aborted silently. It now runs real extraction through
+  `GRAPH_INGEST_MODEL`/`GRAPH_INGEST_URL` when configured and returns an explicit
+  "not configured; nothing was ingested" error otherwise (fail-honest).
 - **Critic misclassified decoratively-wrapped CONFIRMED verdicts.** A genuine confirmation wrapped in
   markdown bold/quotes/backticks (`**CONFIRMED**`, `"CONFIRMED"`) fell into the non-compliant branch and
   was logged as wasted judge work. `_critic_leading_confirmed` (`graph/synthesis.py`) tolerates decorative
@@ -24,6 +36,17 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Endpoint Monitoring for user API connections** (`/endpoint-monitoring`,
+  `admin_ui/endpoint_monitor.py`): admin-side health checks (GET model list, no token cost)
+  for every connection across all users on a configurable interval (`ENDPOINT_HEALTH_INTERVAL_S`,
+  default 300 s), with 24 h uptime and latency persisted to `endpoint_health_log`. On-demand
+  free-model prompt probes (tiny streaming prompt: latency, TTFT, completion tokens/s; non-chat
+  models skipped) and rate-limit verification (paced + quota-safe burst phases against
+  `rate_limit_config`, verdicts `confirmed`/`too_loose`/`too_strict_or_unenforced`/`timeouts`/…)
+  run as background jobs (`endpoint_probe_runs`) so HTTP never blocks on slow providers. Bursts
+  never exceed configured daily quotas. Keys are header-only, redacted from errors, never
+  persisted. Self-contained mirror of `config.rate_limit_to_rps` semantics with contract-parity
+  tests. UI in DE/EN/FR/ZH; docs: `docs/admin/monitoring.md`. Tests: `tests/test_endpoint_monitor.py`.
 - **Squad deterministic pre-checks for language and word target** (`services/squad/prechecks.py`): two
   judge-flagged rework reasons moved into cheap code. Answer-language mismatch (reuses `looks_german`,
   fires only on ≥8 words with unambiguous disagreement) and missed word target (first numeric
@@ -39,6 +62,20 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `1800`): fallback read timeout for servers and user connections without an explicit `timeout`.
 - Documentation of the `INFERENCE_SERVERS` fields `timeout`, `vram_gb` and `gpu_count` and of the
   `model@node` routing rules in `docs/system/toolstack/ollama_cluster.md`.
+- **Knowledge Base MCP Service (`mcp-knowledge`)** (`mcp_knowledge/`, compose service,
+  docs: `docs/reference/mcp-knowledge.md`): tenant-scoped, API-key-authenticated (fail-closed,
+  Valkey → Postgres fallback mirroring `services/auth.py`) Streamable-HTTP MCP on
+  `127.0.0.1:8004/mcp` (stateless). Six read-only tools expose the persistent knowledge
+  infrastructure to external harnesses: `knowledge_query` (GraphRAG context),
+  `knowledge_search`, `knowledge_provenance`, `knowledge_corrections` (Correction Memory),
+  `knowledge_episode_hint` (user-private episodic routing memory), `knowledge_stats`.
+  Every read filters `(tenant_id IN $tenant_ids OR tenant_id IS NULL)`; foreign-tenant
+  isolation verified live with a probe entity. Tests: `tests/test_mcp_knowledge_tenancy.py`.
+- **Streamable HTTP transport for `mcp-precision`** (`/mcp-http/mcp`, stateless; legacy
+  SSE stays mounted at `/mcp`): OpenCode and other `type: "remote"` MCP clients connect
+  natively without an `mcp-remote` stdio bridge. The StreamableHTTP session manager runs
+  via the FastAPI lifespan (`_precision_lifespan`), since Starlette does not propagate
+  lifespan events into mounted sub-apps.
 
 ---
 
