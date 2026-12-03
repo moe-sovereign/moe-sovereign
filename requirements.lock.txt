@@ -147,6 +147,6 @@ webencodings==0.5.1
 websocket-client==1.9.0
 websockets==15.0.1
 xxhash==3.8.1
-yarl==1.24.5
+yarl==1.25.1
 zopfli==0.4.3
 zstandard==0.25.0
