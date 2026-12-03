@@ -1,0 +1,42 @@
+name: lockfile-check
+
+# Installs every pinned lockfile exactly as the container builds do and runs
+# `pip check`. Catches inconsistent bumps (e.g. a Dependabot group update that
+# raises langgraph-checkpoint-postgres without its langgraph-checkpoint floor)
+# before they break `install.sh` / `compose build` on fresh hosts.
+
+on:
+  pull_request:
+    paths:
+      - "requirements.lock.txt"
+      - "requirements.txt"
+      - "mcp_server/requirements.lock.txt"
+      - "mcp_server/requirements.txt"
+      - ".github/workflows/lockfile-check.yml"
+  push:
+    branches: [main]
+    paths:
+      - "requirements.lock.txt"
+      - "mcp_server/requirements.lock.txt"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    # Same base image as Dockerfile / mcp_server/Dockerfile builder stages.
+    container: python:3.11-slim
+    strategy:
+      fail-fast: false
+      matrix:
+        lockfile: [requirements.lock.txt, mcp_server/requirements.lock.txt]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned lockfile
+        env:
+          PIP_DISABLE_PIP_VERSION_CHECK: "1"
+          PIP_NO_CACHE_DIR: "1"
+        run: pip install --root-user-action=ignore --prefix=/install -r "${{ matrix.lockfile }}"
+      - name: pip check
+        run: PYTHONPATH=/install/lib/python3.11/site-packages python -m pip check
