@@ -273,6 +273,135 @@ fi
 # during volume detection (line ~128) as well as the full update block.
 _renv() { grep -E "^${1}=" "${MOE_ENV_FILE}" 2>/dev/null | head -1 | cut -d= -f2-; }
 
+# ── Host port conflict detection ─────────────────────────────────────────────
+# Every host-published port of the stack as KEY:default:group. Compose takes
+# these from .env; a port already bound by a foreign process (an existing
+# Prometheus, Grafana, node_exporter, cAdvisor, Dozzle, …) makes `compose up`
+# abort with "address already in use". The group is the compose profile that
+# starts the service ("core" = always). Keep in sync with the `ports:` entries
+# of docker-compose.yml and docker-compose.codex.yml.
+_MOE_HOST_PORTS=(
+  "KAFKA_HOST_PORT:9092:core"
+  "MCP_HOST_PORT:8003:core"
+  "KNOWLEDGE_MCP_HOST_PORT:8004:core"
+  "LANGGRAPH_HOST_PORT:8002:core"
+  "ADMIN_UI_HOST_PORT:8088:core"
+  "DOCS_HOST_PORT:8098:core"
+  "GARAGE_S3_HOST_PORT:3900:core"
+  "GARAGE_ADMIN_HOST_PORT:3903:core"
+  "NEO4J_HTTP_PORT:7474:neo4j"
+  "NEO4J_BOLT_PORT:7687:neo4j"
+  "OLLAMA_HOST_PORT:11434:ollama"
+  "PROMETHEUS_HOST_PORT:9090:monitoring"
+  "GRAFANA_HOST_PORT:3001:monitoring"
+  "NODE_EXPORTER_HOST_PORT:9100:monitoring"
+  "CADVISOR_HOST_PORT:9338:monitoring"
+  "DOZZLE_HOST_PORT:9999:monitoring"
+  "AKHQ_HOST_PORT:8085:monitoring"
+  "AUTHENTIK_HTTP_PORT:9000:authentik"
+  "AUTHENTIK_HTTPS_PORT:9443:authentik"
+  "JUPYTERLAB_HOST_PORT:8899:codex"
+  "NIFI_HOST_PORT:8181:codex"
+  "MARQUEZ_HOST_PORT:5000:codex"
+  "MARQUEZ_ADMIN_PORT:5001:codex"
+  "MARQUEZ_WEB_PORT:3030:codex"
+  "LAKEFS_HOST_PORT:8010:codex"
+)
+
+# True when something on this host already listens on TCP port $1.
+_port_listening() {
+  local p="$1" h
+  if command -v ss &>/dev/null; then
+    ss -ltn 2>/dev/null | awk -v p="$p" 'NR > 1 { n = split($4, a, ":"); if (a[n] == p) f = 1 } END { exit !f }' \
+      && return 0
+  elif [[ -r /proc/net/tcp ]]; then
+    h="$(printf '%04X' "$p")"
+    awk -v h="$h" 'FNR > 1 && $4 == "0A" { split($2, a, ":"); if (a[2] == h) f = 1 } END { exit !f }' \
+      /proc/net/tcp /proc/net/tcp6 2>/dev/null && return 0
+  fi
+  # WSL2 (mirrored networking) and Docker Desktop: listeners on the Windows
+  # side are invisible to ss but still accept connections on loopback.
+  timeout 1 bash -c "exec 3<>/dev/tcp/127.0.0.1/${p}" &>/dev/null
+}
+
+# Host ports currently published by this stack's own containers — a re-run
+# must not treat its own running services as foreign port conflicts.
+_own_stack_ports() {
+  local names out="" rt
+  names=" $(grep -hE '^[[:space:]]*container_name:' \
+      "${INSTALL_DIR:-.}/docker-compose.yml" "${INSTALL_DIR:-.}/docker-compose.codex.yml" 2>/dev/null \
+    | awk '{ gsub(/["\047]/, "", $2); print $2 }' | tr '\n' ' ') "
+  [[ "$names" == "  " ]] && return 0
+  for rt in podman docker; do
+    command -v "$rt" &>/dev/null || continue
+    if [[ "$rt" == podman ]] && declare -F _podman_as_user &>/dev/null; then
+      out+="$(_podman_as_user ps --format '{{.Names}}|{{.Ports}}' 2>/dev/null || true)"$'\n'
+    else
+      out+="$("$rt" ps --format '{{.Names}}|{{.Ports}}' 2>/dev/null || true)"$'\n'
+    fi
+    if [[ "$rt" == docker && $EUID -ne 0 ]] && ! docker info &>/dev/null; then
+      out+="$(sudo -n docker ps --format '{{.Names}}|{{.Ports}}' 2>/dev/null || true)"$'\n'
+    fi
+  done
+  printf '%s\n' "$out" | awk -F'|' -v names="$names" '
+    index(names, " " $1 " ") > 0 {
+      m = $2
+      while (match(m, /:[0-9]+->/)) { print substr(m, RSTART + 1, RLENGTH - 3); m = substr(m, RSTART + RLENGTH) }
+    }' | sort -u
+}
+
+# Resolve every host port: keep the configured value (shell var, else .env,
+# else default) and move it to the next free port when a foreign process
+# already holds it. Only services of the enabled groups ($*) are checked;
+# the others keep their value. Sets and exports each KEY; changed keys are
+# collected in _MOE_PORTS_CHANGED as KEY=value.
+_MOE_PORTS_CHANGED=()
+_resolve_host_ports() {
+  # Not " $* ": the script runs with IFS=$'\n\t', which would join with newlines.
+  local groups=" " g own entry key def grp cur new why assigned=" "
+  for g in "$@"; do groups+="${g} "; done
+  own=" $(_own_stack_ports | tr '\n' ' ') "
+  for entry in "${_MOE_HOST_PORTS[@]}"; do
+    IFS=: read -r key def grp <<< "$entry"
+    cur="${!key:-}"
+    # `|| true`: under pipefail a key missing from .env fails the pipeline
+    # and set -e would end the script without a message.
+    [[ -z "$cur" ]] && { cur="$(_renv "$key" | tr -d "\"' ")" || true; }
+    [[ "$cur" =~ ^[0-9]+$ ]] || cur="$def"
+    if [[ "$groups" == *" ${grp} "* ]]; then
+      new="$cur"
+      why="is already in use on this host"
+      [[ "$assigned" == *" ${cur} "* ]] && why="is already assigned to another MoE service"
+      while [[ "$assigned" == *" ${new} "* ]] \
+          || { [[ "$own" != *" ${new} "* ]] && _port_listening "$new"; }; do
+        new=$(( new + 1 ))
+        if (( new > cur + 200 || new > 65535 )); then
+          echo "  [!] ${key}: no free host port found near ${cur} — set it manually in ${MOE_ENV_FILE}"
+          new="$cur"
+          break
+        fi
+      done
+      if [[ "$new" != "$cur" ]]; then
+        echo "  [port] ${key}: ${cur} ${why} — using ${new}"
+        _MOE_PORTS_CHANGED+=("${key}=${new}")
+      fi
+      cur="$new"
+    fi
+    assigned+="${cur} "
+    printf -v "$key" '%s' "$cur"
+    export "${key?}"
+  done
+}
+
+# Replace (or append) KEY=value in the existing .env.
+_env_set() {
+  grep -vE "^${1}=" "${MOE_ENV_FILE}" > "${MOE_ENV_FILE}.tmp" || true
+  printf '%s=%s\n' "$1" "$2" >> "${MOE_ENV_FILE}.tmp"
+  # cat instead of mv keeps the .env's owner and restrictive permissions.
+  cat "${MOE_ENV_FILE}.tmp" > "${MOE_ENV_FILE}"
+  rm -f "${MOE_ENV_FILE}.tmp"
+}
+
 # Container UID/GID ownership helpers — defined early so the update path
 # (which runs as top-level code) can call them before the fresh-install block.
 #
@@ -723,6 +852,26 @@ if [[ -f "${MOE_ENV_FILE}" ]] && [[ ${#_upd_rt[@]} -gt 0 ]]; then
       fi
     done
 
+    # Host port conflicts: a foreign Prometheus/Grafana/node_exporter/cAdvisor
+    # (or anything else) may have claimed one of our host ports since the last
+    # run. Podman's containers are already down at this point; Docker's own
+    # running containers are recognised by name and never count as conflicts.
+    _upd_port_groups=(core)
+    for _p in "${_prof_arr[@]}"; do
+      [[ "$_p" == akhq ]] && _p=monitoring
+      [[ -n "$_p" ]] && _upd_port_groups+=("$_p")
+    done
+    [[ "$(_renv INSTALL_CODEX | tr -d "\"'" || true)" == "true" ]] && _upd_port_groups+=(codex)
+    _resolve_host_ports "${_upd_port_groups[@]}"
+    for _pc in "${_MOE_PORTS_CHANGED[@]+"${_MOE_PORTS_CHANGED[@]}"}"; do
+      _env_set "${_pc%%=*}" "${_pc#*=}"
+    done
+    if [[ ${#_MOE_PORTS_CHANGED[@]} -gt 0 ]]; then
+      echo "  Host ports adjusted in .env (${#_MOE_PORTS_CHANGED[@]}) ✓"
+    else
+      echo "  Host ports free ✓"
+    fi
+
     # Opt out of the bake backend on Docker >= v2.37 when COMPOSE_BAKE is not
     # already set — bake requires --allow=network.host if any build block had
     # "network: host", which we no longer ship but guard here defensively.
@@ -762,7 +911,7 @@ if [[ -f "${MOE_ENV_FILE}" ]] && [[ ${#_upd_rt[@]} -gt 0 ]]; then
     # ── Health check ──────────────────────────────────────────────────────────
     echo ""
     echo "  Waiting for MoE Sovereign API to become ready..."
-    _health_url="http://localhost:8002/metrics"
+    _health_url="http://localhost:${LANGGRAPH_HOST_PORT:-8002}/metrics"
     _max_wait=120; _interval=5; _elapsed=0
     while true; do
       if curl -sf "${_health_url}" &>/dev/null; then
@@ -1917,6 +2066,36 @@ if [[ "${_ram_total_mb}" -gt 0 ]]; then
 fi
 
 # =============================================================================
+#  SECTION 8e: Host port conflict check
+# =============================================================================
+# Ports are taken from an existing .env (so manual adjustments survive a
+# re-run) or the defaults, then moved to the next free port when another
+# process — e.g. an already installed Prometheus, Grafana, node_exporter or
+# cAdvisor — holds them. Only services that will actually be started count.
+echo ""
+echo "  Checking host ports for conflicts..."
+# Not published by compose (kept for tooling that reads it) — just preserved.
+CHROMA_HOST_PORT="$(_renv CHROMA_HOST_PORT | tr -d "\"' ")" || true
+[[ "$CHROMA_HOST_PORT" =~ ^[0-9]+$ ]] || CHROMA_HOST_PORT=8001
+_port_groups=(core)
+[[ "$INSTALL_NEO4J"                == "true" ]] && _port_groups+=(neo4j)
+[[ "$INSTALL_AUTHENTIK"            == "true" ]] && _port_groups+=(authentik)
+[[ "${INSTALL_OLLAMA:-false}"      == "true" ]] && _port_groups+=(ollama)
+[[ "${INSTALL_MONITORING:-true}"   == "true" ]] && _port_groups+=(monitoring)
+[[ "${INSTALL_CODEX:-false}"       == "true" ]] && _port_groups+=(codex)
+_resolve_host_ports "${_port_groups[@]}"
+if [[ ${#_MOE_PORTS_CHANGED[@]} -gt 0 ]]; then
+  echo "  ${#_MOE_PORTS_CHANGED[@]} host port(s) moved to avoid conflicts ✓"
+else
+  echo "  All host ports free ✓"
+fi
+# Localhost URLs chosen before the check must follow a moved Admin UI port.
+[[ "${DEFAULT_ADMIN_URL:-}" == "http://localhost:8088" ]] && DEFAULT_ADMIN_URL="http://localhost:${ADMIN_UI_HOST_PORT}"
+[[ "${DEFAULT_BASE_URL:-}"  == "http://localhost:8088" ]] && DEFAULT_BASE_URL="http://localhost:${ADMIN_UI_HOST_PORT}"
+[[ "${AUTHENTIK_URL_INPUT:-}" == "http://localhost:9000" ]] && AUTHENTIK_URL_INPUT="http://localhost:${AUTHENTIK_HTTP_PORT}"
+echo ""
+
+# =============================================================================
 #  SECTION 9: Caddyfile — only when Caddy was selected
 # =============================================================================
 # Skipped when INSTALL_CADDY=false (user runs Nginx, Traefik, or no proxy).
@@ -2179,19 +2358,13 @@ fi
   echo 'FEEDBACK_NEGATIVE_THRESHOLD=2'
   echo ""
   echo "# --- Host-facing ports (change to avoid conflicts on the host) ---"
-  echo 'KAFKA_HOST_PORT=9092'
-  echo 'MCP_HOST_PORT=8003'
-  echo 'LANGGRAPH_HOST_PORT=8002'
-  echo 'CHROMA_HOST_PORT=8001'
-  echo 'PROMETHEUS_HOST_PORT=9090'
-  echo 'ADMIN_UI_HOST_PORT=8088'
-  echo 'GRAFANA_HOST_PORT=3001'
-  echo 'NODE_EXPORTER_HOST_PORT=9100'
-  echo 'CADVISOR_HOST_PORT=9338'
-  echo 'DOCS_HOST_PORT=8098'
-  echo 'DOZZLE_HOST_PORT=9999'
-  echo 'NEO4J_HTTP_PORT=7474'
-  echo 'NEO4J_BOLT_PORT=7687'
+  echo "# (checked against ports already in use on this host by install.sh)"
+  printf 'CHROMA_HOST_PORT=%s\n' "${CHROMA_HOST_PORT}"
+  for _pe in "${_MOE_HOST_PORTS[@]}"; do
+    _pk="${_pe%%:*}"
+    case "$_pk" in OLLAMA_HOST_PORT|AUTHENTIK_*|JUPYTERLAB_*|NIFI_*|MARQUEZ_*|LAKEFS_*) continue ;; esac
+    printf '%s=%s\n' "$_pk" "${!_pk}"
+  done
   echo ""
   echo "# --- Localisation ---"
   echo 'TZ=Europe/Berlin'
@@ -2200,12 +2373,12 @@ fi
   echo 'GARAGE_S3_ENDPOINT=http://moe-storage-garage:3900'
   echo ""
   echo "# --- MoE Codex ports (only used when INSTALL_CODEX=true) ---"
-  echo 'JUPYTERLAB_HOST_PORT=8899'
-  echo 'NIFI_HOST_PORT=8181'
-  echo 'MARQUEZ_HOST_PORT=5000'
-  echo 'MARQUEZ_ADMIN_PORT=5001'
-  echo 'MARQUEZ_WEB_PORT=3030'
-  echo 'LAKEFS_HOST_PORT=8010'
+  printf 'JUPYTERLAB_HOST_PORT=%s\n' "${JUPYTERLAB_HOST_PORT}"
+  printf 'NIFI_HOST_PORT=%s\n'       "${NIFI_HOST_PORT}"
+  printf 'MARQUEZ_HOST_PORT=%s\n'    "${MARQUEZ_HOST_PORT}"
+  printf 'MARQUEZ_ADMIN_PORT=%s\n'   "${MARQUEZ_ADMIN_PORT}"
+  printf 'MARQUEZ_WEB_PORT=%s\n'     "${MARQUEZ_WEB_PORT}"
+  printf 'LAKEFS_HOST_PORT=%s\n'     "${LAKEFS_HOST_PORT}"
   printf 'NIFI_ADMIN_USER=%s\n'            "${ADMIN_USER}"
   printf 'NIFI_ADMIN_PASSWORD=%s\n'        "${GEN_NIFI_PASS}"
   printf 'MARQUEZ_POSTGRES_PASSWORD=%s\n'  "${GEN_MARQUEZ_PG_PASS}"
@@ -2275,8 +2448,8 @@ fi
   printf 'AUTHENTIK_POSTGRESQL__PASSWORD=%s\n' "${GEN_AUTHENTIK_PG_PASS}"
   printf 'AUTHENTIK_BOOTSTRAP_EMAIL=%s\n'      "${AUTHENTIK_BOOTSTRAP_EMAIL_INPUT:-}"
   printf 'AUTHENTIK_BOOTSTRAP_PASSWORD=%s\n'   "${AUTHENTIK_BOOTSTRAP_PASSWORD_INPUT:-}"
-  echo 'AUTHENTIK_HTTP_PORT=9000'
-  echo 'AUTHENTIK_HTTPS_PORT=9443'
+  printf 'AUTHENTIK_HTTP_PORT=%s\n'  "${AUTHENTIK_HTTP_PORT}"
+  printf 'AUTHENTIK_HTTPS_PORT=%s\n' "${AUTHENTIK_HTTPS_PORT}"
   echo 'AUTHENTIK_ERROR_REPORTING__ENABLED=false'
   echo ""
   echo "# --- Object Storage (Garage S3 — EOL MinIO replaced 2026-04-25) ---"
@@ -2352,7 +2525,7 @@ if [[ "$INSTALL_AUTHENTIK" == "true" ]]; then
   echo "  Authentik data directories created under ${MOE_DATA_ROOT}/authentik/ ✓"
 
   # Build OIDC redirect URIs: always include localhost fallback
-  _ak_redirect_uris="http://localhost:8088/auth/callback"
+  _ak_redirect_uris="http://localhost:${ADMIN_UI_HOST_PORT:-8088}/auth/callback"
   if [[ -n "${DOMAIN:-}" ]]; then
     _ak_redirect_uris="${_ak_redirect_uris}
 https://admin.${DOMAIN}/auth/callback
@@ -2406,7 +2579,7 @@ BLUEPRINT
     GEN_OIDC_JWKS_URL="${AUTHENTIK_URL_INPUT}/application/o/moe-sovereign/jwks/"
     GEN_OIDC_END_SESSION_URL="${AUTHENTIK_URL_INPUT}/application/o/moe-sovereign/end-session/"
   else
-    GEN_OIDC_REDIRECT_URI="http://localhost:8088/auth/callback"
+    GEN_OIDC_REDIRECT_URI="http://localhost:${ADMIN_UI_HOST_PORT:-8088}/auth/callback"
     GEN_OIDC_ISSUER="${AUTHENTIK_URL_INPUT}/application/o/moe-sovereign/"
     GEN_OIDC_JWKS_URL="${AUTHENTIK_URL_INPUT}/application/o/moe-sovereign/jwks/"
     GEN_OIDC_END_SESSION_URL="${AUTHENTIK_URL_INPUT}/application/o/moe-sovereign/end-session/"
@@ -2464,7 +2637,7 @@ echo "[9/9] Waiting for MoE Sovereign API to become ready..."
 
 # The /v1/models endpoint requires auth, so we check the metrics endpoint
 # which is unauthenticated and confirms the FastAPI app is running.
-HEALTH_URL="http://localhost:8002/metrics"
+HEALTH_URL="http://localhost:${LANGGRAPH_HOST_PORT:-8002}/metrics"
 MAX_WAIT=120
 INTERVAL=5
 ELAPSED=0
@@ -2543,20 +2716,20 @@ echo ""
 
 if [[ -n "${DOMAIN:-}" ]]; then
   echo "  Admin UI:    https://admin.${DOMAIN}"
-  echo "  API:         https://api.${DOMAIN}  (or http://localhost:8088)"
+  echo "  API:         https://api.${DOMAIN}  (or http://localhost:${ADMIN_UI_HOST_PORT:-8088})"
   echo "  Docs:        https://docs.${DOMAIN}"
   if [[ "$INSTALL_CADDY" == "true" ]]; then
     echo "  Log Viewer:  https://logs.${DOMAIN}"
   else
-    echo "  Log Viewer:  http://localhost:8082 (direct, no proxy)"
+    echo "  Log Viewer:  http://localhost:${DOZZLE_HOST_PORT:-9999} (direct, no proxy)"
   fi
 else
-  echo "  Admin UI:    http://localhost:8088"
-  echo "  API:         http://localhost:8002"
+  echo "  Admin UI:    http://localhost:${ADMIN_UI_HOST_PORT:-8088}"
+  echo "  API:         http://localhost:${LANGGRAPH_HOST_PORT:-8002}"
   if [[ "$INSTALL_CADDY" == "true" ]]; then
     echo "  Log Viewer:  http://localhost (via Caddy)"
   else
-    echo "  Log Viewer:  http://localhost:8082 (direct)"
+    echo "  Log Viewer:  http://localhost:${DOZZLE_HOST_PORT:-9999} (direct)"
   fi
 fi
 
@@ -2565,7 +2738,7 @@ if [[ "$INSTALL_AUTHENTIK" == "true" ]]; then
   if [[ -n "${DOMAIN:-}" ]]; then
     echo "  Authentik:   https://sso.${DOMAIN}"
   else
-    echo "  Authentik:   http://localhost:9000"
+    echo "  Authentik:   http://localhost:${AUTHENTIK_HTTP_PORT:-9000}"
   fi
   echo "  Admin login: ${AUTHENTIK_BOOTSTRAP_EMAIL_INPUT}"
   echo ""

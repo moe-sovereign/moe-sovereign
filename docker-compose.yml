@@ -875,8 +875,8 @@ services:
       - ${MOE_DATA_ROOT}/garage/data:/var/lib/garage/data
       - ${MOE_DATA_ROOT}/garage/etc/garage.toml:/etc/garage.toml:ro
     ports:
-      - "3900:3900"   # S3 API
-      - "3903:3903"   # admin API
+      - "${GARAGE_S3_HOST_PORT:-3900}:3900"      # S3 API
+      - "${GARAGE_ADMIN_HOST_PORT:-3903}:3903"   # admin API
     healthcheck:
       # Garage image is distroless (no shell/wget). Binary lives at /garage (not in PATH).
       # `garage status` exits 0 when the node is operational.
