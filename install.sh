@@ -162,6 +162,7 @@ _write_services_manifest() {
   local _neo4j=false;      echo "$_profiles" | grep -q "neo4j"      && _neo4j=true
   local _caddy=false;      echo "$_profiles" | grep -q "caddy"      && _caddy=true
   local _auth=false;       echo "$_profiles" | grep -q "authentik"  && _auth=true
+  # "monitoring" or "monitoring-core" (existing Prometheus/Grafana in use).
   local _monitoring=false; echo "$_profiles" | grep -q "monitoring" && _monitoring=true
   if [[ -z "$_profiles" ]] && [[ "$(_renv_local INSTALL_MONITORING)" != "false" ]]; then
     _monitoring=true
@@ -272,6 +273,142 @@ fi
 # Helper: read a key from existing .env — defined early so it's available
 # during volume detection (line ~128) as well as the full update block.
 _renv() { grep -E "^${1}=" "${MOE_ENV_FILE}" 2>/dev/null | head -1 | cut -d= -f2-; }
+
+# ── Host port conflict detection ─────────────────────────────────────────────
+# Every host-published port of the stack as KEY:default:group. Compose takes
+# these from .env; a port already bound by a foreign process (an existing
+# Prometheus, Grafana, node_exporter, cAdvisor, Dozzle, …) makes `compose up`
+# abort with "address already in use". The group is the compose profile that
+# starts the service ("core" = always). Keep in sync with the `ports:` entries
+# of docker-compose.yml and docker-compose.codex.yml.
+_MOE_HOST_PORTS=(
+  "KAFKA_HOST_PORT:9092:core"
+  "MCP_HOST_PORT:8003:core"
+  "KNOWLEDGE_MCP_HOST_PORT:8004:core"
+  "LANGGRAPH_HOST_PORT:8002:core"
+  "ADMIN_UI_HOST_PORT:8088:core"
+  "DOCS_HOST_PORT:8098:core"
+  "GARAGE_S3_HOST_PORT:3900:core"
+  "GARAGE_ADMIN_HOST_PORT:3903:core"
+  "NEO4J_HTTP_PORT:7474:neo4j"
+  "NEO4J_BOLT_PORT:7687:neo4j"
+  "OLLAMA_HOST_PORT:11434:ollama"
+  "PROMETHEUS_HOST_PORT:9090:prometheus"
+  "GRAFANA_HOST_PORT:3001:grafana"
+  "NODE_EXPORTER_HOST_PORT:9100:monitoring-core"
+  "CADVISOR_HOST_PORT:9338:monitoring-core"
+  "DOZZLE_HOST_PORT:9999:monitoring-core"
+  "AKHQ_HOST_PORT:8085:monitoring-core"
+  "AUTHENTIK_HTTP_PORT:9000:authentik"
+  "AUTHENTIK_HTTPS_PORT:9443:authentik"
+  "JUPYTERLAB_HOST_PORT:8899:codex"
+  "NIFI_HOST_PORT:8181:codex"
+  "MARQUEZ_HOST_PORT:5000:codex"
+  "MARQUEZ_ADMIN_PORT:5001:codex"
+  "MARQUEZ_WEB_PORT:3030:codex"
+  "LAKEFS_HOST_PORT:8010:codex"
+)
+
+# True when something on this host already listens on TCP port $1.
+_port_listening() {
+  local p="$1" h
+  if command -v ss &>/dev/null; then
+    ss -ltn 2>/dev/null | awk -v p="$p" 'NR > 1 { n = split($4, a, ":"); if (a[n] == p) f = 1 } END { exit !f }' \
+      && return 0
+  elif [[ -r /proc/net/tcp ]]; then
+    h="$(printf '%04X' "$p")"
+    awk -v h="$h" 'FNR > 1 && $4 == "0A" { split($2, a, ":"); if (a[2] == h) f = 1 } END { exit !f }' \
+      /proc/net/tcp /proc/net/tcp6 2>/dev/null && return 0
+  fi
+  # WSL2 (mirrored networking) and Docker Desktop: listeners on the Windows
+  # side are invisible to ss but still accept connections on loopback.
+  timeout 1 bash -c "exec 3<>/dev/tcp/127.0.0.1/${p}" &>/dev/null
+}
+
+# Host ports currently published by this stack's own containers — a re-run
+# must not treat its own running services as foreign port conflicts.
+_own_stack_ports() {
+  local names out="" rt
+  names=" $(grep -hE '^[[:space:]]*container_name:' \
+      "${INSTALL_DIR:-.}/docker-compose.yml" "${INSTALL_DIR:-.}/docker-compose.codex.yml" 2>/dev/null \
+    | awk '{ gsub(/["\047]/, "", $2); print $2 }' | tr '\n' ' ') "
+  [[ "$names" == "  " ]] && return 0
+  for rt in podman docker; do
+    command -v "$rt" &>/dev/null || continue
+    if [[ "$rt" == podman ]] && declare -F _podman_as_user &>/dev/null; then
+      out+="$(_podman_as_user ps --format '{{.Names}}|{{.Ports}}' 2>/dev/null || true)"$'\n'
+    else
+      out+="$("$rt" ps --format '{{.Names}}|{{.Ports}}' 2>/dev/null || true)"$'\n'
+    fi
+    if [[ "$rt" == docker && $EUID -ne 0 ]] && ! docker info &>/dev/null; then
+      out+="$(sudo -n docker ps --format '{{.Names}}|{{.Ports}}' 2>/dev/null || true)"$'\n'
+    fi
+  done
+  printf '%s\n' "$out" | awk -F'|' -v names="$names" '
+    index(names, " " $1 " ") > 0 {
+      m = $2
+      while (match(m, /:[0-9]+->/)) { print substr(m, RSTART + 1, RLENGTH - 3); m = substr(m, RSTART + RLENGTH) }
+    }' | sort -u
+}
+
+# Resolve every host port: keep the configured value (shell var, else .env,
+# else default) and move it to the next free port when a foreign process
+# already holds it. Only services of the enabled groups ($*) are checked
+# (compose profile "monitoring" = monitoring-core + prometheus + grafana);
+# the others keep their value. Sets and exports each KEY; changed keys are
+# collected in _MOE_PORTS_CHANGED as KEY=value.
+_MOE_PORTS_CHANGED=()
+_resolve_host_ports() {
+  # Not " $* ": the script runs with IFS=$'\n\t', which would join with newlines.
+  local groups=" " g own entry key def grp cur new why assigned=" "
+  for g in "$@"; do
+    case "$g" in
+      monitoring) groups+="monitoring-core prometheus grafana " ;;
+      akhq)       groups+="monitoring-core " ;;
+      *)          groups+="${g} " ;;
+    esac
+  done
+  own=" $(_own_stack_ports | tr '\n' ' ') "
+  for entry in "${_MOE_HOST_PORTS[@]}"; do
+    IFS=: read -r key def grp <<< "$entry"
+    cur="${!key:-}"
+    # `|| true`: under pipefail a key missing from .env fails the pipeline
+    # and set -e would end the script without a message.
+    [[ -z "$cur" ]] && { cur="$(_renv "$key" | tr -d "\"' ")" || true; }
+    [[ "$cur" =~ ^[0-9]+$ ]] || cur="$def"
+    if [[ "$groups" == *" ${grp} "* ]]; then
+      new="$cur"
+      why="is already in use on this host"
+      [[ "$assigned" == *" ${cur} "* ]] && why="is already assigned to another MoE service"
+      while [[ "$assigned" == *" ${new} "* ]] \
+          || { [[ "$own" != *" ${new} "* ]] && _port_listening "$new"; }; do
+        new=$(( new + 1 ))
+        if (( new > cur + 200 || new > 65535 )); then
+          echo "  [!] ${key}: no free host port found near ${cur} — set it manually in ${MOE_ENV_FILE}"
+          new="$cur"
+          break
+        fi
+      done
+      if [[ "$new" != "$cur" ]]; then
+        echo "  [port] ${key}: ${cur} ${why} — using ${new}"
+        _MOE_PORTS_CHANGED+=("${key}=${new}")
+      fi
+      cur="$new"
+    fi
+    assigned+="${cur} "
+    printf -v "$key" '%s' "$cur"
+    export "${key?}"
+  done
+}
+
+# Replace (or append) KEY=value in the existing .env.
+_env_set() {
+  grep -vE "^${1}=" "${MOE_ENV_FILE}" > "${MOE_ENV_FILE}.tmp" || true
+  printf '%s=%s\n' "$1" "$2" >> "${MOE_ENV_FILE}.tmp"
+  # cat instead of mv keeps the .env's owner and restrictive permissions.
+  cat "${MOE_ENV_FILE}.tmp" > "${MOE_ENV_FILE}"
+  rm -f "${MOE_ENV_FILE}.tmp"
+}
 
 # Container UID/GID ownership helpers — defined early so the update path
 # (which runs as top-level code) can call them before the fresh-install block.
@@ -723,6 +860,25 @@ if [[ -f "${MOE_ENV_FILE}" ]] && [[ ${#_upd_rt[@]} -gt 0 ]]; then
       fi
     done
 
+    # Host port conflicts: a foreign Prometheus/Grafana/node_exporter/cAdvisor
+    # (or anything else) may have claimed one of our host ports since the last
+    # run. Podman's containers are already down at this point; Docker's own
+    # running containers are recognised by name and never count as conflicts.
+    _upd_port_groups=(core)
+    for _p in "${_prof_arr[@]}"; do
+      [[ -n "$_p" ]] && _upd_port_groups+=("$_p")
+    done
+    [[ "$(_renv INSTALL_CODEX | tr -d "\"'" || true)" == "true" ]] && _upd_port_groups+=(codex)
+    _resolve_host_ports "${_upd_port_groups[@]}"
+    for _pc in "${_MOE_PORTS_CHANGED[@]+"${_MOE_PORTS_CHANGED[@]}"}"; do
+      _env_set "${_pc%%=*}" "${_pc#*=}"
+    done
+    if [[ ${#_MOE_PORTS_CHANGED[@]} -gt 0 ]]; then
+      echo "  Host ports adjusted in .env (${#_MOE_PORTS_CHANGED[@]}) ✓"
+    else
+      echo "  Host ports free ✓"
+    fi
+
     # Opt out of the bake backend on Docker >= v2.37 when COMPOSE_BAKE is not
     # already set — bake requires --allow=network.host if any build block had
     # "network: host", which we no longer ship but guard here defensively.
@@ -762,7 +918,7 @@ if [[ -f "${MOE_ENV_FILE}" ]] && [[ ${#_upd_rt[@]} -gt 0 ]]; then
     # ── Health check ──────────────────────────────────────────────────────────
     echo ""
     echo "  Waiting for MoE Sovereign API to become ready..."
-    _health_url="http://localhost:8002/metrics"
+    _health_url="http://localhost:${LANGGRAPH_HOST_PORT:-8002}/metrics"
     _max_wait=120; _interval=5; _elapsed=0
     while true; do
       if curl -sf "${_health_url}" &>/dev/null; then
@@ -1917,6 +2073,184 @@ if [[ "${_ram_total_mb}" -gt 0 ]]; then
 fi
 
 # =============================================================================
+#  SECTION 8e: Host port conflict check
+# =============================================================================
+# Ports are taken from an existing .env (so manual adjustments survive a
+# re-run) or the defaults, then moved to the next free port when another
+# process — e.g. an already installed Prometheus, Grafana, node_exporter or
+# cAdvisor — holds them. Only services that will actually be started count.
+echo ""
+echo "  Checking host ports for conflicts..."
+# Not published by compose (kept for tooling that reads it) — just preserved.
+CHROMA_HOST_PORT="$(_renv CHROMA_HOST_PORT | tr -d "\"' ")" || true
+[[ "$CHROMA_HOST_PORT" =~ ^[0-9]+$ ]] || CHROMA_HOST_PORT=8001
+_port_groups=(core)
+[[ "$INSTALL_NEO4J"                == "true" ]] && _port_groups+=(neo4j)
+[[ "$INSTALL_AUTHENTIK"            == "true" ]] && _port_groups+=(authentik)
+[[ "${INSTALL_OLLAMA:-false}"      == "true" ]] && _port_groups+=(ollama)
+[[ "${INSTALL_MONITORING:-true}"   == "true" ]] && _port_groups+=(monitoring)
+[[ "${INSTALL_CODEX:-false}"       == "true" ]] && _port_groups+=(codex)
+_resolve_host_ports "${_port_groups[@]}"
+if [[ ${#_MOE_PORTS_CHANGED[@]} -gt 0 ]]; then
+  echo "  ${#_MOE_PORTS_CHANGED[@]} host port(s) moved to avoid conflicts ✓"
+else
+  echo "  All host ports free ✓"
+fi
+# Localhost URLs chosen before the check must follow a moved Admin UI port.
+[[ "${DEFAULT_ADMIN_URL:-}" == "http://localhost:8088" ]] && DEFAULT_ADMIN_URL="http://localhost:${ADMIN_UI_HOST_PORT}"
+[[ "${DEFAULT_BASE_URL:-}"  == "http://localhost:8088" ]] && DEFAULT_BASE_URL="http://localhost:${ADMIN_UI_HOST_PORT}"
+[[ "${AUTHENTIK_URL_INPUT:-}" == "http://localhost:9000" ]] && AUTHENTIK_URL_INPUT="http://localhost:${AUTHENTIK_HTTP_PORT}"
+echo ""
+
+# =============================================================================
+#  SECTION 8f: Existing Prometheus / Grafana instances
+# =============================================================================
+# If this host already runs Prometheus and/or Grafana, ask per instance
+# whether MoE Sovereign is integrated into it (scrape jobs / dashboards) or
+# gets its own instance on a suggested — overridable — port. Non-interactive
+# runs default to a separate instance; preset MOE_PROMETHEUS_MODE /
+# MOE_GRAFANA_MODE (existing|new) plus the variables below to automate.
+PROMETHEUS_MODE="local"; GRAFANA_MODE="local"
+MOE_PROMETHEUS_URL="http://moe-prometheus:9090"
+MONITORING_BIND_ADDR="$(_renv MONITORING_BIND_ADDR | tr -d "\"' " || true)"
+MONITORING_BIND_ADDR="${MONITORING_BIND_ADDR:-127.0.0.1}"
+_MON_HELPER="${INSTALL_DIR}/scripts/monitoring_integration.py"
+
+# Ask for a host port: suggestion pre-filled, any free port accepted.
+_prompt_host_port() {   # $1 = KEY, $2 = label
+  local key="$1" label="$2" val own
+  own=" $(_own_stack_ports | tr '\n' ' ') "
+  while true; do
+    prompt_input "_port_in" "Host port for the new ${label} instance" "${!key}" "false"
+    val="${_port_in}"
+    if ! [[ "$val" =~ ^[0-9]+$ ]] || (( val < 1 || val > 65535 )); then
+      echo "  [!] '${val}' is not a valid port."
+    elif [[ "$val" != "${!key}" && "$own" != *" ${val} "* ]] && _port_listening "$val"; then
+      echo "  [!] Port ${val} is already in use on this host."
+    else
+      printf -v "$key" '%s' "$val"; export "${key?}"
+      return 0
+    fi
+    [[ "$HAS_TTY" != "1" ]] && return 0
+  done
+}
+
+# Ask "existing or new" for one instance kind. Sets _mon_choice=existing|new.
+_ask_monitoring_mode() {   # $1 = label, $2 = url, $3 = version, $4 = preset
+  local label="$1" url="$2" version="$3" preset="$4" c
+  echo ""
+  echo "  An existing ${label} ${version} is running at ${url}."
+  echo "    [1] Integrate MoE Sovereign into this existing ${label}"
+  echo "    [2] Install a separate MoE ${label} instance"
+  if [[ -n "$preset" ]]; then
+    _mon_choice="$preset"; echo "  Choice: ${preset} (preset)"; return 0
+  fi
+  _mon_choice="new"
+  [[ "$HAS_TTY" != "1" ]] && { echo "  Choice: separate instance (non-interactive default)"; return 0; }
+  while true; do
+    read -rp "  Choice [2]: " c < /dev/tty
+    case "${c:-2}" in
+      1) _mon_choice="existing"; return 0 ;;
+      2) _mon_choice="new";      return 0 ;;
+      *) echo "  Please enter 1 or 2." ;;
+    esac
+  done
+}
+
+if [[ "${INSTALL_MONITORING:-true}" == "true" && -f "${_MON_HELPER}" ]] && command -v python3 &>/dev/null; then
+  echo ""
+  echo "  Looking for existing Prometheus / Grafana instances on this host..."
+  _mon_found="$(python3 "${_MON_HELPER}" detect \
+      --exclude-ports "$(_own_stack_ports | tr '\n' ',')" 2>/dev/null || true)"
+  _prom_line="$(printf '%s\n' "${_mon_found}" | grep -m1 '^prometheus|' || true)"
+  _graf_line="$(printf '%s\n' "${_mon_found}" | grep -m1 '^grafana|' || true)"
+  _host_ip="$(python3 "${_MON_HELPER}" host-ip 2>/dev/null || echo 127.0.0.1)"
+  [[ -z "${_prom_line}${_graf_line}" ]] && echo "  None found — MoE Sovereign brings its own ✓"
+
+  # ── Prometheus ──
+  if [[ -n "${_prom_line}" ]]; then
+    IFS='|' read -r _ _ext_prom_url _ext_prom_ver _ext_prom_cfg _ext_prom_ctr \
+      _ext_prom_lifecycle _ext_prom_filemount _ext_prom_cfg_inst _ext_prom_isolated <<< "${_prom_line}"
+    _ask_monitoring_mode "Prometheus" "${_ext_prom_url}" "${_ext_prom_ver}" "${MOE_PROMETHEUS_MODE:-}"
+    if [[ "${_mon_choice}" == "existing" ]]; then
+      PROMETHEUS_MODE="external"
+      prompt_input PROMETHEUS_EXTERNAL_URL "URL of the existing Prometheus (from this host)" \
+        "${_ext_prom_url}" "false"
+      prompt_input PROMETHEUS_EXTERNAL_CONFIG "Its prometheus.yml on this host (empty = only generate the scrape file)" \
+        "${_ext_prom_cfg}" "false" "false"
+      # A Prometheus container with its own network namespace cannot reach
+      # exporters bound to the host's 127.0.0.1 (network_mode: host can).
+      _scrape_host_default="127.0.0.1"
+      [[ "${_ext_prom_isolated:-0}" == "1" ]] && _scrape_host_default="${_host_ip}"
+      prompt_input PROMETHEUS_SCRAPE_HOST "Address under which that Prometheus reaches this host" \
+        "${_scrape_host_default}" "false"
+      # Containers (Admin UI, bundled Grafana) cannot use the host's loopback.
+      _prom_ctr_url="${PROMETHEUS_EXTERNAL_URL/127.0.0.1/${_host_ip}}"
+      _prom_ctr_url="${_prom_ctr_url/localhost/${_host_ip}}"
+      prompt_input MOE_PROMETHEUS_URL "URL under which MoE containers reach that Prometheus" \
+        "${_prom_ctr_url}" "false"
+      if [[ ! "${PROMETHEUS_SCRAPE_HOST}" =~ ^(127\.|localhost$) ]]; then
+        MONITORING_BIND_ADDR="0.0.0.0"
+        echo "  [!] node-exporter and cAdvisor will listen on all interfaces so that Prometheus"
+        echo "      can scrape them via ${PROMETHEUS_SCRAPE_HOST} — restrict access with a firewall."
+      fi
+    else
+      _prompt_host_port PROMETHEUS_HOST_PORT "Prometheus"
+    fi
+  fi
+
+  # ── Grafana ──
+  if [[ -n "${_graf_line}" ]]; then
+    IFS='|' read -r _ _ext_graf_url _ext_graf_ver _ _ext_graf_ctr _ _ _ _ext_graf_isolated <<< "${_graf_line}"
+    _ask_monitoring_mode "Grafana" "${_ext_graf_url}" "${_ext_graf_ver}" "${MOE_GRAFANA_MODE:-}"
+    if [[ "${_mon_choice}" == "existing" ]]; then
+      prompt_input GRAFANA_EXTERNAL_URL "URL of the existing Grafana" "${_ext_graf_url}" "false"
+      echo "  Dashboards are imported via the Grafana API. Use a service account token"
+      echo "  (Editor/Admin role) or an admin login; neither is stored in .env."
+      for _try in 1 2 3; do
+        prompt_input MOE_GRAFANA_TOKEN "Service account token (empty = use user/password)" \
+          "${MOE_GRAFANA_TOKEN:-}" "true" "false"
+        if [[ -z "${MOE_GRAFANA_TOKEN}" ]]; then
+          prompt_input MOE_GRAFANA_USER "Grafana admin user" "${MOE_GRAFANA_USER:-admin}" "false"
+          prompt_input MOE_GRAFANA_PASSWORD "Grafana admin password" "${MOE_GRAFANA_PASSWORD:-}" "true"
+        fi
+        export MOE_GRAFANA_TOKEN MOE_GRAFANA_USER MOE_GRAFANA_PASSWORD
+        if _gchk="$(python3 "${_MON_HELPER}" grafana-check --url "${GRAFANA_EXTERNAL_URL}" 2>&1)"; then
+          GRAFANA_MODE="external"; echo "  Grafana login ok ✓"; break
+        fi
+        echo "  [!] Grafana: ${_gchk}"
+        [[ "$HAS_TTY" != "1" ]] && break
+        MOE_GRAFANA_TOKEN=""; MOE_GRAFANA_PASSWORD=""
+      done
+      if [[ "${GRAFANA_MODE}" != "external" ]]; then
+        echo "  [!] Could not log in to the existing Grafana — installing a separate instance instead."
+      else
+        # Datasource URL as seen by *that* Grafana.
+        # A Grafana container with its own network cannot use the host loopback.
+        _ds_host="127.0.0.1"; [[ "${_ext_graf_isolated:-0}" == "1" ]] && _ds_host="${_host_ip}"
+        if [[ "${PROMETHEUS_MODE}" == "external" ]]; then
+          _ds_default="${PROMETHEUS_EXTERNAL_URL/127.0.0.1/${_ds_host}}"
+          _ds_default="${_ds_default/localhost/${_ds_host}}"
+        else
+          _ds_default="http://${_ds_host}:${PROMETHEUS_HOST_PORT}"
+        fi
+        prompt_input GRAFANA_DATASOURCE_URL "Prometheus URL as reached from that Grafana" \
+          "${_ds_default}" "false"
+        if [[ "${PROMETHEUS_MODE}" == "local" && ! "${GRAFANA_DATASOURCE_URL}" =~ //(127\.|localhost[:/]) ]]; then
+          MONITORING_BIND_ADDR="0.0.0.0"
+          echo "  [!] The MoE Prometheus will listen on all interfaces so that Grafana can reach"
+          echo "      it — restrict access with a firewall."
+        fi
+      fi
+    fi
+    [[ "${GRAFANA_MODE}" == "local" ]] && _prompt_host_port GRAFANA_HOST_PORT "Grafana"
+  fi
+  # Ports may have been overridden — keep them distinct from the other MoE ports.
+  _MOE_PORTS_CHANGED=()
+  _resolve_host_ports "${_port_groups[@]}"
+fi
+
+# =============================================================================
 #  SECTION 9: Caddyfile — only when Caddy was selected
 # =============================================================================
 # Skipped when INSTALL_CADDY=false (user runs Nginx, Traefik, or no proxy).
@@ -1944,10 +2278,12 @@ if [[ "$INSTALL_CADDY" == "true" ]]; then
         echo "    reverse_proxy langgraph-orchestrator:8000"
         echo "}"
         echo ""
-        echo "grafana.${DOMAIN} {"
-        echo "    reverse_proxy moe-grafana:3000"
-        echo "}"
-        echo ""
+        if [[ "${GRAFANA_MODE:-local}" == "local" ]]; then
+          echo "grafana.${DOMAIN} {"
+          echo "    reverse_proxy moe-grafana:3000"
+          echo "}"
+          echo ""
+        fi
         echo "logs.${DOMAIN} {"
         echo "    reverse_proxy moe-dozzle:8080"
         echo "}"
@@ -2056,7 +2392,15 @@ fi
   [[ "$INSTALL_CADDY"     == "true" ]] && _env_profiles+=(caddy)
   [[ "$INSTALL_AUTHENTIK" == "true" ]] && _env_profiles+=(authentik)
   [[ "${INSTALL_OLLAMA:-false}" == "true" ]] && _env_profiles+=(ollama)
-  [[ "${INSTALL_MONITORING:-true}" == "true" ]] && _env_profiles+=(monitoring)
+  if [[ "${INSTALL_MONITORING:-true}" == "true" ]]; then
+    if [[ "${PROMETHEUS_MODE:-local}" == "local" && "${GRAFANA_MODE:-local}" == "local" ]]; then
+      _env_profiles+=(monitoring)
+    else
+      _env_profiles+=(monitoring-core)
+      [[ "${PROMETHEUS_MODE:-local}" == "local" ]] && _env_profiles+=(prometheus)
+      [[ "${GRAFANA_MODE:-local}"    == "local" ]] && _env_profiles+=(grafana)
+    fi
+  fi
   printf 'COMPOSE_PROFILES=%s\n' "$(IFS=,; echo "${_env_profiles[*]}")"
   printf 'INSTALL_CODEX=%s\n' "${INSTALL_CODEX:-false}"
   printf 'INSTALL_OLLAMA=%s\n' "${INSTALL_OLLAMA:-false}"
@@ -2151,6 +2495,14 @@ fi
   echo ""
   echo "# --- Prometheus ---"
   echo 'PROMETHEUS_RETENTION_DAYS=30'
+  echo "# local = bundled moe-prometheus/moe-grafana; external = existing instance"
+  echo "# chosen in install.sh (scrape jobs / dashboards were integrated there)."
+  printf 'PROMETHEUS_MODE=%s\n'          "${PROMETHEUS_MODE:-local}"
+  printf 'PROMETHEUS_EXTERNAL_URL=%s\n'  "${PROMETHEUS_EXTERNAL_URL:-}"
+  printf 'MOE_PROMETHEUS_URL=%s\n'       "${MOE_PROMETHEUS_URL:-http://moe-prometheus:9090}"
+  printf 'GRAFANA_MODE=%s\n'             "${GRAFANA_MODE:-local}"
+  printf 'GRAFANA_EXTERNAL_URL=%s\n'     "${GRAFANA_EXTERNAL_URL:-}"
+  printf 'MONITORING_BIND_ADDR=%s\n'     "${MONITORING_BIND_ADDR:-127.0.0.1}"
   echo ""
   echo "# --- Token Pricing ---"
   echo 'TOKEN_PRICE_EUR=0.0000002'
@@ -2179,19 +2531,13 @@ fi
   echo 'FEEDBACK_NEGATIVE_THRESHOLD=2'
   echo ""
   echo "# --- Host-facing ports (change to avoid conflicts on the host) ---"
-  echo 'KAFKA_HOST_PORT=9092'
-  echo 'MCP_HOST_PORT=8003'
-  echo 'LANGGRAPH_HOST_PORT=8002'
-  echo 'CHROMA_HOST_PORT=8001'
-  echo 'PROMETHEUS_HOST_PORT=9090'
-  echo 'ADMIN_UI_HOST_PORT=8088'
-  echo 'GRAFANA_HOST_PORT=3001'
-  echo 'NODE_EXPORTER_HOST_PORT=9100'
-  echo 'CADVISOR_HOST_PORT=9338'
-  echo 'DOCS_HOST_PORT=8098'
-  echo 'DOZZLE_HOST_PORT=9999'
-  echo 'NEO4J_HTTP_PORT=7474'
-  echo 'NEO4J_BOLT_PORT=7687'
+  echo "# (checked against ports already in use on this host by install.sh)"
+  printf 'CHROMA_HOST_PORT=%s\n' "${CHROMA_HOST_PORT}"
+  for _pe in "${_MOE_HOST_PORTS[@]}"; do
+    _pk="${_pe%%:*}"
+    case "$_pk" in OLLAMA_HOST_PORT|AUTHENTIK_*|JUPYTERLAB_*|NIFI_*|MARQUEZ_*|LAKEFS_*) continue ;; esac
+    printf '%s=%s\n' "$_pk" "${!_pk}"
+  done
   echo ""
   echo "# --- Localisation ---"
   echo 'TZ=Europe/Berlin'
@@ -2200,12 +2546,12 @@ fi
   echo 'GARAGE_S3_ENDPOINT=http://moe-storage-garage:3900'
   echo ""
   echo "# --- MoE Codex ports (only used when INSTALL_CODEX=true) ---"
-  echo 'JUPYTERLAB_HOST_PORT=8899'
-  echo 'NIFI_HOST_PORT=8181'
-  echo 'MARQUEZ_HOST_PORT=5000'
-  echo 'MARQUEZ_ADMIN_PORT=5001'
-  echo 'MARQUEZ_WEB_PORT=3030'
-  echo 'LAKEFS_HOST_PORT=8010'
+  printf 'JUPYTERLAB_HOST_PORT=%s\n' "${JUPYTERLAB_HOST_PORT}"
+  printf 'NIFI_HOST_PORT=%s\n'       "${NIFI_HOST_PORT}"
+  printf 'MARQUEZ_HOST_PORT=%s\n'    "${MARQUEZ_HOST_PORT}"
+  printf 'MARQUEZ_ADMIN_PORT=%s\n'   "${MARQUEZ_ADMIN_PORT}"
+  printf 'MARQUEZ_WEB_PORT=%s\n'     "${MARQUEZ_WEB_PORT}"
+  printf 'LAKEFS_HOST_PORT=%s\n'     "${LAKEFS_HOST_PORT}"
   printf 'NIFI_ADMIN_USER=%s\n'            "${ADMIN_USER}"
   printf 'NIFI_ADMIN_PASSWORD=%s\n'        "${GEN_NIFI_PASS}"
   printf 'MARQUEZ_POSTGRES_PASSWORD=%s\n'  "${GEN_MARQUEZ_PG_PASS}"
@@ -2275,8 +2621,8 @@ fi
   printf 'AUTHENTIK_POSTGRESQL__PASSWORD=%s\n' "${GEN_AUTHENTIK_PG_PASS}"
   printf 'AUTHENTIK_BOOTSTRAP_EMAIL=%s\n'      "${AUTHENTIK_BOOTSTRAP_EMAIL_INPUT:-}"
   printf 'AUTHENTIK_BOOTSTRAP_PASSWORD=%s\n'   "${AUTHENTIK_BOOTSTRAP_PASSWORD_INPUT:-}"
-  echo 'AUTHENTIK_HTTP_PORT=9000'
-  echo 'AUTHENTIK_HTTPS_PORT=9443'
+  printf 'AUTHENTIK_HTTP_PORT=%s\n'  "${AUTHENTIK_HTTP_PORT}"
+  printf 'AUTHENTIK_HTTPS_PORT=%s\n' "${AUTHENTIK_HTTPS_PORT}"
   echo 'AUTHENTIK_ERROR_REPORTING__ENABLED=false'
   echo ""
   echo "# --- Object Storage (Garage S3 — EOL MinIO replaced 2026-04-25) ---"
@@ -2352,7 +2698,7 @@ if [[ "$INSTALL_AUTHENTIK" == "true" ]]; then
   echo "  Authentik data directories created under ${MOE_DATA_ROOT}/authentik/ ✓"
 
   # Build OIDC redirect URIs: always include localhost fallback
-  _ak_redirect_uris="http://localhost:8088/auth/callback"
+  _ak_redirect_uris="http://localhost:${ADMIN_UI_HOST_PORT:-8088}/auth/callback"
   if [[ -n "${DOMAIN:-}" ]]; then
     _ak_redirect_uris="${_ak_redirect_uris}
 https://admin.${DOMAIN}/auth/callback
@@ -2406,7 +2752,7 @@ BLUEPRINT
     GEN_OIDC_JWKS_URL="${AUTHENTIK_URL_INPUT}/application/o/moe-sovereign/jwks/"
     GEN_OIDC_END_SESSION_URL="${AUTHENTIK_URL_INPUT}/application/o/moe-sovereign/end-session/"
   else
-    GEN_OIDC_REDIRECT_URI="http://localhost:8088/auth/callback"
+    GEN_OIDC_REDIRECT_URI="http://localhost:${ADMIN_UI_HOST_PORT:-8088}/auth/callback"
     GEN_OIDC_ISSUER="${AUTHENTIK_URL_INPUT}/application/o/moe-sovereign/"
     GEN_OIDC_JWKS_URL="${AUTHENTIK_URL_INPUT}/application/o/moe-sovereign/jwks/"
     GEN_OIDC_END_SESSION_URL="${AUTHENTIK_URL_INPUT}/application/o/moe-sovereign/end-session/"
@@ -2464,7 +2810,7 @@ echo "[9/9] Waiting for MoE Sovereign API to become ready..."
 
 # The /v1/models endpoint requires auth, so we check the metrics endpoint
 # which is unauthenticated and confirms the FastAPI app is running.
-HEALTH_URL="http://localhost:8002/metrics"
+HEALTH_URL="http://localhost:${LANGGRAPH_HOST_PORT:-8002}/metrics"
 MAX_WAIT=120
 INTERVAL=5
 ELAPSED=0
@@ -2533,6 +2879,63 @@ if [[ "${INSTALL_OLLAMA:-false}" == "true" ]]; then
 fi
 
 # =============================================================================
+#  SECTION 12d: Integrate into existing Prometheus / Grafana
+# =============================================================================
+# Runs after the stack is up, so a failed install never touches the
+# existing monitoring. Any change to an existing Prometheus is validated and
+# rolled back on error (see scripts/monitoring_integration.py).
+_MON_SNIPPET="${INSTALL_DIR}/prometheus/external/moe-sovereign-scrape.yml"
+if [[ "${PROMETHEUS_MODE:-local}" == "external" ]]; then
+  echo ""
+  echo "[12d/13] Adding MoE scrape jobs to the existing Prometheus..."
+  _prom_args=(--target-host "${PROMETHEUS_SCRAPE_HOST}"
+    --orchestrator-port "${LANGGRAPH_HOST_PORT}"
+    --node-exporter-port "${NODE_EXPORTER_HOST_PORT}"
+    --cadvisor-port "${CADVISOR_HOST_PORT}"
+    --node-targets "${INSTALL_DIR}/prometheus/node_targets.yml"
+    --bundled-config "${INSTALL_DIR}/prometheus/prometheus.yml")
+  python3 "${_MON_HELPER}" prometheus-scrape "${_prom_args[@]}" --out "${_MON_SNIPPET}" >/dev/null
+  _prom_status="manual|no prometheus.yml given"
+  if [[ -n "${PROMETHEUS_EXTERNAL_CONFIG:-}" ]]; then
+    _prom_int=(python3 "${_MON_HELPER}" prometheus-integrate "${_prom_args[@]}"
+      --url "${PROMETHEUS_EXTERNAL_URL}" --config "${PROMETHEUS_EXTERNAL_CONFIG}"
+      --config-in-instance "${_ext_prom_cfg_inst:-${PROMETHEUS_EXTERNAL_CONFIG}}"
+      --container "${_ext_prom_ctr:-}")
+    [[ "${_ext_prom_lifecycle:-0}" == "1" ]] && _prom_int+=(--lifecycle)
+    [[ "${_ext_prom_filemount:-0}" == "1" ]] && _prom_int+=(--file-mount)
+    if [[ -w "${PROMETHEUS_EXTERNAL_CONFIG}" && -w "$(dirname "${PROMETHEUS_EXTERNAL_CONFIG}")" ]]; then
+      _prom_status="$("${_prom_int[@]}" | tail -1 || true)"
+    else
+      _prom_status="$(_sudo "${_prom_int[@]}" | tail -1 || true)"
+    fi
+  fi
+  case "${_prom_status%%|*}" in
+    ok) echo "  ${_prom_status#*|} ✓" ;;
+    *)
+      echo "  [!] Not integrated automatically: ${_prom_status#*|}"
+      echo "      Scrape jobs were written to ${_MON_SNIPPET}."
+      echo "      Copy it next to the existing prometheus.yml, add"
+      echo "        scrape_config_files:"
+      echo "          - moe-sovereign-scrape.yml"
+      echo "      and reload Prometheus (needs Prometheus >= 2.43)."
+      ;;
+  esac
+fi
+if [[ "${GRAFANA_MODE:-local}" == "external" ]]; then
+  echo ""
+  echo "[12d/13] Importing MoE dashboards into the existing Grafana..."
+  if python3 "${_MON_HELPER}" grafana-import --url "${GRAFANA_EXTERNAL_URL}" \
+      --prometheus-url "${GRAFANA_DATASOURCE_URL}" --dashboards "${INSTALL_DIR}/grafana/dashboards"; then
+    echo "  Dashboards available in folder 'MoE Sovereign' ✓"
+  else
+    echo "  [!] Re-run later: MOE_GRAFANA_TOKEN=... python3 ${_MON_HELPER} grafana-import \\"
+    echo "        --url ${GRAFANA_EXTERNAL_URL} --prometheus-url ${GRAFANA_DATASOURCE_URL} \\"
+    echo "        --dashboards ${INSTALL_DIR}/grafana/dashboards"
+  fi
+fi
+unset MOE_GRAFANA_TOKEN MOE_GRAFANA_PASSWORD
+
+# =============================================================================
 #  SECTION 13: Success banner
 # =============================================================================
 echo ""
@@ -2543,20 +2946,32 @@ echo ""
 
 if [[ -n "${DOMAIN:-}" ]]; then
   echo "  Admin UI:    https://admin.${DOMAIN}"
-  echo "  API:         https://api.${DOMAIN}  (or http://localhost:8088)"
+  echo "  API:         https://api.${DOMAIN}  (or http://localhost:${ADMIN_UI_HOST_PORT:-8088})"
   echo "  Docs:        https://docs.${DOMAIN}"
   if [[ "$INSTALL_CADDY" == "true" ]]; then
     echo "  Log Viewer:  https://logs.${DOMAIN}"
   else
-    echo "  Log Viewer:  http://localhost:8082 (direct, no proxy)"
+    echo "  Log Viewer:  http://localhost:${DOZZLE_HOST_PORT:-9999} (direct, no proxy)"
   fi
 else
-  echo "  Admin UI:    http://localhost:8088"
-  echo "  API:         http://localhost:8002"
+  echo "  Admin UI:    http://localhost:${ADMIN_UI_HOST_PORT:-8088}"
+  echo "  API:         http://localhost:${LANGGRAPH_HOST_PORT:-8002}"
+  if [[ "${INSTALL_MONITORING:-true}" == "true" ]]; then
+    if [[ "${GRAFANA_MODE:-local}" == "external" ]]; then
+      echo "  Grafana:     ${GRAFANA_EXTERNAL_URL} (existing instance, folder 'MoE Sovereign')"
+    else
+      echo "  Grafana:     http://localhost:${GRAFANA_HOST_PORT:-3001}"
+    fi
+    if [[ "${PROMETHEUS_MODE:-local}" == "external" ]]; then
+      echo "  Prometheus:  ${PROMETHEUS_EXTERNAL_URL} (existing instance)"
+    else
+      echo "  Prometheus:  http://localhost:${PROMETHEUS_HOST_PORT:-9090}"
+    fi
+  fi
   if [[ "$INSTALL_CADDY" == "true" ]]; then
     echo "  Log Viewer:  http://localhost (via Caddy)"
   else
-    echo "  Log Viewer:  http://localhost:8082 (direct)"
+    echo "  Log Viewer:  http://localhost:${DOZZLE_HOST_PORT:-9999} (direct)"
   fi
 fi
 
@@ -2565,7 +2980,7 @@ if [[ "$INSTALL_AUTHENTIK" == "true" ]]; then
   if [[ -n "${DOMAIN:-}" ]]; then
     echo "  Authentik:   https://sso.${DOMAIN}"
   else
-    echo "  Authentik:   http://localhost:9000"
+    echo "  Authentik:   http://localhost:${AUTHENTIK_HTTP_PORT:-9000}"
   fi
   echo "  Admin login: ${AUTHENTIK_BOOTSTRAP_EMAIL_INPUT}"
   echo ""

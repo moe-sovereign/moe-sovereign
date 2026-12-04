@@ -5,7 +5,8 @@ datasources:
     uid: moe-prometheus
     type: prometheus
     access: proxy
-    url: http://moe-prometheus:9090
+    # Set by docker-compose (defaults to the bundled moe-prometheus).
+    url: ${MOE_PROMETHEUS_URL}
     isDefault: true
     editable: false
     jsonData:

@@ -10,6 +10,7 @@ site/
 # Local Prometheus scrape targets (contain private IPs — use *.example as template)
 prometheus/gpu_targets.yml
 prometheus/node_targets.yml
+prometheus/external/
 
 # Backup env files with secrets
 .env.env.bak.*
