@@ -81,7 +81,9 @@ def test_mcp_lock_is_exact_and_covers_direct_requirements():
     }
     assert len(locked_requirements) >= 80
     assert len(locked) == len(locked_requirements)
-    assert locked["mcp"] == Version("1.28.1")
+    # Stay on the proven FastMCP 1.x API (>= 1.28.1); MCP 2.0 is a breaking
+    # API change. An exact pin here broke on every Dependabot patch bump.
+    assert Version("1.28.1") <= locked["mcp"] < Version("2.0.0")
     for item in locked_requirements:
         specs = list(item.specifier)
         assert len(specs) == 1, item
