@@ -19,6 +19,7 @@ from config import (
     MOE_USERDB_URL, URL_MAP, API_TYPE_MAP, TOKEN_MAP, INFERENCE_SERVERS_LIST,
     EXPERT_TIER_BOUNDARY_B, PLANNER_NUM_CTX, JUDGE_NUM_CTX,
     PLANNER_MODEL as _PLANNER_MODEL_ENV, JUDGE_MODEL as _JUDGE_MODEL_ENV,
+    PLANNER_ENDPOINT as _PLANNER_ENDPOINT_ENV, JUDGE_ENDPOINT_NAME as _JUDGE_ENDPOINT_ENV,
     EXPERT_MIN_DATAPOINTS, ROUTING_PATTERN_PRIOR_ENABLED,
     ROUTING_PATTERN_PRIOR_K, ROUTING_PATTERN_PRIOR_CAP,
 )
@@ -921,6 +922,83 @@ async def _generate_prompt_specific_prompts(prompt: str, active_experts: list) -
     return _generate_fallback_structured_prompts(prompt, active_experts)
 
 
+def _model_name_variants(wanted: str) -> set[str]:
+    """Ollama treats an untagged model name as ``:latest``."""
+    return {wanted} if ":" in wanted else {wanted, f"{wanted}:latest"}
+
+
+def _select_pinned_model(
+    choices: list[dict], wanted: str, preferred_endpoint: str, role: str
+) -> Optional[dict]:
+    """Pick the discovered model entry for an operator-pinned planner/judge.
+
+    Matches the exact model name including its tag (a base-name match let
+    ``qwen3.6:35b`` resolve to any ``qwen3.6:*`` variant) and honours the
+    configured endpoint (PLANNER_ENDPOINT / JUDGE_ENDPOINT). Previously the
+    endpoint was ignored and the first discovered node serving the model won,
+    so with the preferred node down, planner and judge silently landed on a
+    much slower node. If the preferred node does not serve the model right
+    now, the fallback is logged and prefers a node that already has it loaded
+    (no cold load), then the operator's INFERENCE_SERVERS order.
+
+    ``choices`` must already be scope-filtered by the caller (local_only,
+    user/global connection scope); this function never widens it.
+    """
+    if not wanted:
+        return None
+    names = _model_name_variants(wanted)
+    hits = [m for m in choices if m.get("model_name") in names]
+    if not hits:
+        return None
+    if preferred_endpoint:
+        for m in hits:
+            if m.get("endpoint") == preferred_endpoint:
+                return m
+    order = {s.get("name"): i for i, s in enumerate(INFERENCE_SERVERS_LIST)}
+    hits = sorted(
+        hits,
+        key=lambda m: (not m.get("is_warmed"), order.get(m.get("endpoint"), len(order))),
+    )
+    if preferred_endpoint:
+        logger.warning(
+            "Dynamic routing: %s model %s is not available on preferred endpoint %s; "
+            "falling back to %s",
+            role, wanted, preferred_endpoint, hits[0].get("endpoint"),
+        )
+    return hits[0]
+
+
+async def _repin_cached_roles(config: dict, local_only: bool) -> None:
+    """Re-resolve env-pinned planner/judge nodes of a cached dynamic template.
+
+    A cached template stores ``model@node``. Without re-resolution, a template
+    compiled while the preferred node was down kept its fallback node forever
+    (and one compiled while it was up kept pointing at it after an outage).
+    Only roles whose model is the operator-pinned env model are touched.
+    """
+    try:
+        models = await _get_cluster_state()
+    except Exception as e:  # discovery failure must not break a cache hit
+        logger.debug("Dynamic routing: cluster state unavailable for cached template: %s", e)
+        return
+    if local_only:
+        models = [m for m in models if m.get("is_local")]
+    for key, wanted, endpoint, role in (
+        ("planner_model", _PLANNER_MODEL_ENV, _PLANNER_ENDPOINT_ENV, "planner"),
+        ("judge_model", _JUDGE_MODEL_ENV, _JUDGE_ENDPOINT_ENV, "judge"),
+    ):
+        current = str(config.get(key) or "")
+        if not wanted or current.rsplit("@", 1)[0] not in _model_name_variants(wanted):
+            continue
+        pick = _select_pinned_model(models, wanted, endpoint, role)
+        if pick and pick["model_id"] != current:
+            logger.info(
+                "Dynamic routing: cached template %s %s re-pinned %s -> %s",
+                config.get("id", "?"), role, current, pick["model_id"],
+            )
+            config[key] = pick["model_id"]
+
+
 async def get_dynamic_template(
     prompt: str,
     local_only: bool = False,
@@ -976,6 +1054,8 @@ async def get_dynamic_template(
                             )
                             cached_config["id"] = tmpl_id
                             cached_config["name"] = tmpl_name
+                            if not user_conns_only:
+                                await _repin_cached_roles(cached_config, local_only)
                             return cached_config
             except Exception as e:
                 logger.error(f"Failed to fetch cached template: {e}")
@@ -1099,10 +1179,9 @@ async def get_dynamic_template(
         #    the largest VRAM-safe model with strong reasoning capabilities.
         planner_meta_choices.sort(key=lambda x: x[1], reverse=True)  # Sort by param_size descending
         if _PLANNER_MODEL_ENV:
-            _env_base = _PLANNER_MODEL_ENV.split(":")[0]
-            _pinned = next(
-                (m for m, _s, _f in planner_meta_choices if m["model_id"].split(":")[0] == _env_base),
-                None,
+            _pinned = _select_pinned_model(
+                [m for m, _s, _f in planner_meta_choices],
+                _PLANNER_MODEL_ENV, _PLANNER_ENDPOINT_ENV, "planner",
             )
             planner_model = _pinned["model_id"] if _pinned else _PLANNER_MODEL_ENV
         else:
@@ -1117,10 +1196,9 @@ async def get_dynamic_template(
         judge_meta_choices = list(planner_meta_choices)
         judge_meta_choices.sort(key=lambda x: x[1], reverse=True)  # Sort by param_size descending
         if _JUDGE_MODEL_ENV:
-            _env_base = _JUDGE_MODEL_ENV.split(":")[0]
-            _pinned = next(
-                (m for m, _s, _f in judge_meta_choices if m["model_id"].split(":")[0] == _env_base),
-                None,
+            _pinned = _select_pinned_model(
+                [m for m, _s, _f in judge_meta_choices],
+                _JUDGE_MODEL_ENV, _JUDGE_ENDPOINT_ENV, "judge",
             )
             judge_model = _pinned["model_id"] if _pinned else _JUDGE_MODEL_ENV
         else:

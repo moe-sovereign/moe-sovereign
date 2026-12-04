@@ -1635,6 +1635,48 @@ def _build_diagnostic_metadata(result: dict) -> dict:
     return meta
 
 
+async def _native_upstream_failure_response(
+    exc: BaseException,
+    *,
+    endpoint: dict,
+    chat_id: str,
+    user_id: str,
+    api_key_id: Optional[str],
+    session_id: Optional[str],
+    model: str,
+    started: float,
+) -> Optional[JSONResponse]:
+    """Turn a known upstream failure of a native model@node call into a
+    structured OpenAI error response; return None for unknown exceptions so
+    the caller re-raises them (genuine bugs must not look like node faults).
+    """
+    from services.pipeline.upstream_errors import map_native_upstream_error
+
+    mapped = map_native_upstream_error(
+        exc, node=str(endpoint.get("node", "")), model=str(endpoint.get("model", "")),
+    )
+    if mapped is None:
+        return None
+    latency_ms = round((time.monotonic() - started) * 1000)
+    logger.warning(
+        "Native upstream failure request=%s node=%s model=%s code=%s upstream_status=%s exc=%s",
+        chat_id, endpoint.get("node"), endpoint.get("model"), mapped.code,
+        mapped.upstream_status, type(exc).__name__,
+    )
+    await _deregister_active_request(
+        chat_id,
+        {"status": "failed", "error_code": mapped.code, "latency_ms": latency_ms},
+    )
+    if user_id != "anon":
+        await _log_usage_to_db(
+            user_id=user_id, api_key_id=api_key_id, request_id=chat_id,
+            model=model, moe_mode="native",
+            prompt_tokens=0, completion_tokens=0,
+            status="error", session_id=session_id, latency_ms=latency_ms,
+        )
+    return JSONResponse(status_code=mapped.status_code, content=mapped.body(chat_id))
+
+
 async def chat_completions(raw_request: Request, request: ChatCompletionRequest):
     # The non-streaming orchestration timeout is an end-to-end request budget,
     # including auth, template resolution and dynamic routing before LangGraph.
@@ -2510,8 +2552,20 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                     None,
                     "error",
                 )
-                asyncio.create_task(_deregister_active_request(chat_id))
-                raise
+                _native_err_resp = await _native_upstream_failure_response(
+                    _native_exc,
+                    endpoint=_native_endpoint,
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    api_key_id=api_key_id,
+                    session_id=session_id,
+                    model=request.model,
+                    started=_native_started,
+                )
+                if _native_err_resp is None:
+                    asyncio.create_task(_deregister_active_request(chat_id))
+                    raise
+                return _native_err_resp
             # Convert native Ollama response to OpenAI format
             _rmsg = _rdata.get("message", {})
             _tool_calls_native = _rmsg.get("tool_calls") or []
@@ -2625,8 +2679,20 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                     None,
                     "error",
                 )
-                asyncio.create_task(_deregister_active_request(chat_id))
-                raise
+                _native_err_resp = await _native_upstream_failure_response(
+                    _native_exc,
+                    endpoint=_native_endpoint,
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    api_key_id=api_key_id,
+                    session_id=session_id,
+                    model=request.model,
+                    started=_native_started,
+                )
+                if _native_err_resp is None:
+                    asyncio.create_task(_deregister_active_request(chat_id))
+                    raise
+                return _native_err_resp
         _nu = _nj.get("usage", {})
         _native_latency_ms = round(
             (time.monotonic() - _native_started) * 1000
