@@ -21,7 +21,7 @@ COMPOSE_FILES = [ROOT / "docker-compose.yml", ROOT / "docker-compose.codex.yml"]
 def _installer_port_keys() -> set[str]:
     text = INSTALL.read_text(encoding="utf-8")
     block = re.search(r"_MOE_HOST_PORTS=\((.*?)\n\)", text, re.S).group(1)
-    return set(re.findall(r'"([A-Z0-9_]+):\d+:[a-z0-9]+"', block))
+    return set(re.findall(r'"([A-Z0-9_]+):\d+:[a-z0-9-]+"', block))
 
 
 def _compose_port_entries() -> list[str]:
@@ -47,11 +47,13 @@ def test_every_published_host_port_is_checked_by_the_installer():
         # "127.0.0.1:${KEY:-1}:9090" / "${KEY}:3000" — host part precedes the
         # container port.
         host = entry.rsplit(":", 1)[0]
-        match = re.search(r"\$\{([A-Z0-9_]+)", host)
-        if match is None:
+        # Last variable of the host part is the port; an optional first one
+        # (MONITORING_BIND_ADDR) is the bind address.
+        found = re.findall(r"\$\{([A-Z0-9_]+)", host)
+        if not found:
             hardcoded.append(entry)
-        elif match.group(1) not in keys:
-            missing.append(match.group(1))
+        elif found[-1] not in keys:
+            missing.append(found[-1])
     assert not hardcoded, f"host ports without a .env variable: {hardcoded}"
     assert not missing, f"ports not checked by install.sh: {missing}"
 
