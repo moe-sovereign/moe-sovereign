@@ -9,6 +9,7 @@ import smtplib
 import email.mime.text
 import email.mime.multipart
 from contextlib import asynccontextmanager
+from urllib.parse import quote as _url_quote
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Optional
@@ -439,6 +440,13 @@ async def lifespan(app: FastAPI):
     await db.init_db()
     await db.seed_initial_admin()
     logger.info(f"User DB initialized: {db.DB_PATH}")
+    # Host-centric inventory: migrate the legacy flat INFERENCE_SERVERS list once.
+    try:
+        from services import host_inventory as _hi
+        await _hi.ensure_migrated(db, _get_inference_servers())
+    except Exception as exc:
+        logger.error("Host inventory migration failed: %s", exc)
+    asyncio.create_task(_host_controller_supervisor())
     # Migrate expert templates from .env to database (one-time) and populate cache
     await refresh_expert_templates_cache()
     asyncio.create_task(_budget_alert_loop())
@@ -945,94 +953,59 @@ def _format_env_line(key: str, value: str) -> str:
     return f"{key}={value}\n"
 
 
-def rebuild_inference_servers(form) -> list:
-    """Reconstruct INFERENCE_SERVERS list from sequential form fields."""
-    # Load existing servers to preserve tokens when field is left blank
-    try:
-        existing = _safe_json(read_env().get("INFERENCE_SERVERS", ""), [])
-        existing_tokens = {s.get("name"): s.get("token", "ollama") for s in existing}
-    except (json.JSONDecodeError, Exception):
-        existing_tokens = {}
+async def apply_hosts_form(form) -> tuple:
+    """Apply the inventory submitted by the servers form (``hosts_json``).
 
-    servers = []
-    i = 0
+    Returns ``(servers, error)``: ``servers`` is the new projected list or None
+    when the form carried no inventory (nothing changes), ``error`` a message
+    when validation failed (nothing persisted).
+    """
+    raw = form.get("hosts_json")
+    if not raw:
+        return None, None
+    from services import host_inventory as _hi
+    try:
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError("hosts_json must be an object")
+        diff = await _hi.apply_inventory(db, payload, write_env)
+    except _hi.InventoryError as exc:
+        return None, "; ".join(exc.errors)
+    except (ValueError, json.JSONDecodeError) as exc:
+        return None, f"invalid inventory: {exc}"
+    try:
+        await _hi.mirror_to_valkey(await _get_provision_redis(), diff["hosts"], diff["instances"])
+    except Exception as exc:
+        logger.warning("Host mirror to Valkey failed: %s", type(exc).__name__)
+    return diff["servers"], None
+
+
+_host_controller = None
+
+
+async def _host_controller_supervisor() -> None:
+    """Start the idle/wake controller once Valkey is reachable; restart it on failure."""
+    global _host_controller
+    from services import host_controller as _hc, host_inventory as _hi
     while True:
-        name = form.get(f"srv_name_{i}")
-        if name is None:
-            break
-        url       = form.get(f"srv_url_{i}", "").strip()
-        gpu_count = form.get(f"srv_gpu_count_{i}", "1")
-        token_raw = form.get(f"srv_token_{i}", "").strip()
-        # Empty = keep existing token; fallback to "ollama" for new servers
-        token = token_raw if token_raw else existing_tokens.get(name.strip(), "ollama")
-        api_type  = form.get(f"srv_api_type_{i}", "ollama").strip() or "ollama"
-        timeout_raw = form.get(f"srv_timeout_{i}", "").strip()
-        if name.strip() and url:
-            try:
-                gpu_int = max(1, min(256, int(gpu_count)))
-            except (ValueError, TypeError):
-                gpu_int = 1
-            try:
-                timeout_val = int(timeout_raw) if timeout_raw else None
-            except (ValueError, TypeError):
-                timeout_val = None
-            cost_factor_raw = form.get(f"srv_cost_factor_{i}", "1.0").strip()
-            try:
-                cost_factor_val = float(cost_factor_raw) if cost_factor_raw else 1.0
-            except (ValueError, TypeError):
-                cost_factor_val = 1.0
-            vram_gb_raw = form.get(f"srv_vram_gb_{i}", "").strip()
-            try:
-                vram_gb_val = int(vram_gb_raw) if vram_gb_raw else None
-            except (ValueError, TypeError):
-                vram_gb_val = None
-            rate_limit_requests_raw = form.get(f"srv_rate_limit_requests_{i}", "").strip()
-            try:
-                rate_limit_requests_val = float(rate_limit_requests_raw) if rate_limit_requests_raw else None
-            except (ValueError, TypeError):
-                rate_limit_requests_val = None
-            rate_limit_period_amount_raw = form.get(f"srv_rate_limit_period_amount_{i}", "").strip()
-            try:
-                rate_limit_period_amount_val = float(rate_limit_period_amount_raw) if rate_limit_period_amount_raw else 1.0
-            except (ValueError, TypeError):
-                rate_limit_period_amount_val = 1.0
-            rate_limit_period_unit_val = form.get(f"srv_rate_limit_period_unit_{i}", "second").strip() or "second"
-            if rate_limit_period_unit_val not in RATE_LIMIT_UNIT_SECONDS:
-                rate_limit_period_unit_val = "second"
-            enabled = form.get(f"srv_enabled_{i}") == "1"
-            ontology_enabled = form.get(f"srv_ontology_enabled_{i}") == "1"
-            curator_model_val = (form.get(f"srv_curator_model_{i}", "") or "").strip()
-            entry = {
-                "name":        name.strip(),
-                "url":         url,
-                "gpu_count":   gpu_int,
-                "token":       token,
-                "api_type":    api_type,
-                "cost_factor": cost_factor_val,
-                "enabled":     enabled,
-            }
-            if timeout_val is not None:
-                entry["timeout"] = timeout_val
-            if vram_gb_val is not None:
-                entry["vram_gb"] = vram_gb_val
-            if rate_limit_requests_val is not None and rate_limit_requests_val > 0:
-                entry["rate_limit_requests"] = rate_limit_requests_val
-                entry["rate_limit_period_amount"] = rate_limit_period_amount_val
-                entry["rate_limit_period_unit"] = rate_limit_period_unit_val
-            if ontology_enabled:
-                entry["ontology_enabled"] = True
-            if curator_model_val:
-                entry["curator_model"] = curator_model_val
-            load_delay_raw = form.get(f"srv_load_delay_{i}", "").strip()
-            try:
-                load_delay_val = int(load_delay_raw) if load_delay_raw else None
-            except (ValueError, TypeError):
-                load_delay_val = None
-            if load_delay_val is not None:
-                entry["model_load_delay"] = load_delay_val
-            servers.append(entry)
-        i += 1
-    return servers
+        try:
+            redis_cli = await _get_provision_redis()
+            if redis_cli is None:
+                await asyncio.sleep(30)
+                continue
+            hosts, instances = await _hi.load_inventory(db)
+            await _hi.mirror_to_valkey(redis_cli, hosts, instances)
+            _host_controller = _hc.HostController(
+                db, redis_cli,
+                key_path=os.environ.get("HOST_POWER_SSH_KEY", "/app/data/host_power/id_ed25519"),
+                known_hosts=os.environ.get("HOST_POWER_KNOWN_HOSTS", "/app/data/host_power/known_hosts"),
+            )
+            await _host_controller.run()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Host controller stopped (%s) — restarting in 30s", type(exc).__name__)
+            await asyncio.sleep(30)
 
 
 # ─── Claude Code Profile Helpers ─────────────────────────────────────────────
@@ -1920,7 +1893,7 @@ async def dashboard(request: Request, _=Depends(require_login)):
     inference_servers = _safe_json(cfg.get("INFERENCE_SERVERS", ""), [])
     if not inference_servers:
         return RedirectResponse("/setup", status_code=302)
-    return TEMPLATES.TemplateResponse(request, "dashboard.html", build_template_ctx(request))
+    return TEMPLATES.TemplateResponse(request, "dashboard.html", await _dashboard_ctx(request))
 
 
 @app.get("/setup", response_class=HTMLResponse)
@@ -1935,6 +1908,7 @@ async def setup_wizard(request: Request, _=Depends(require_login)):
         "config": cfg,
         "csrf_token": get_csrf_token(request),
         "lang": get_lang(request),
+        "error": request.query_params.get("error", "")[:300],
     })
 
 
@@ -1949,7 +1923,11 @@ async def setup_wizard_save(request: Request, _=Depends(require_login)):
     server_diff: dict = {}
     if step == "2":
         old_servers = _get_inference_servers()
-        servers = rebuild_inference_servers(form)
+        servers, hosts_error = await apply_hosts_form(form)
+        if hosts_error:
+            return RedirectResponse(f"/setup?step=2&error={_url_quote(hosts_error[:200])}", status_code=303)
+        if servers is None:
+            servers = old_servers
         updates["INFERENCE_SERVERS"] = json.dumps(servers, ensure_ascii=False, separators=(",", ":"))
         old_names = {s.get("name") for s in old_servers if s.get("name")}
         new_names = {s.get("name") for s in servers if s.get("name")}
@@ -2048,7 +2026,14 @@ async def save_config(request: Request, _=Depends(require_login)):
     custom_prompts = rebuild_custom_prompts(form, list(EXPERT_CATEGORIES))
     custom_prompts_json = json.dumps(custom_prompts, ensure_ascii=False, separators=(",", ":"))
     old_servers    = _get_inference_servers()
-    servers        = rebuild_inference_servers(form)
+    servers, hosts_error = await apply_hosts_form(form)
+    if hosts_error:
+        ctx = await _dashboard_ctx(request)
+        ctx["flash"] = make_t(get_lang(request))("msg.invalid_servers", error=hosts_error)
+        ctx["flash_type"] = "danger"
+        return TEMPLATES.TemplateResponse(request, "dashboard.html", ctx, status_code=400)
+    if servers is None:
+        servers = old_servers
     servers_json   = json.dumps(servers, ensure_ascii=False, separators=(",", ":"))
     old_names      = {s.get("name") for s in old_servers if s.get("name")}
     new_names      = {s.get("name") for s in servers    if s.get("name")}
@@ -2140,7 +2125,7 @@ async def save_config(request: Request, _=Depends(require_login)):
     try:
         json.loads(servers_json)
     except json.JSONDecodeError as e:
-        ctx = build_template_ctx(request)
+        ctx = await _dashboard_ctx(request)
         ctx["flash"] = make_t(get_lang(request))("msg.invalid_servers", error=e)
         ctx["flash_type"] = "danger"
         return TEMPLATES.TemplateResponse(request, "dashboard.html", ctx, status_code=400)
@@ -2163,7 +2148,7 @@ async def save_config(request: Request, _=Depends(require_login)):
     asyncio.create_task(_sync_authentik_redirect_uris(read_env()))
     restart_orchestrator()
 
-    ctx = build_template_ctx(request)
+    ctx = await _dashboard_ctx(request)
     ctx["flash"] = make_t(get_lang(request))("msg.config_saved")
     ctx["flash_type"] = "success"
     return TEMPLATES.TemplateResponse(request, "dashboard.html", ctx)
@@ -3374,6 +3359,112 @@ async def servers_page(request: Request, _=Depends(require_login)):
     })
 
 
+# ─── Host inventory API (hosts, instances, power) ────────────────────────────
+
+async def _host_states(host_ids: list) -> dict:
+    redis_cli = await _get_provision_redis()
+    states: dict = {}
+    for hid in host_ids:
+        states[hid] = {"state": "unknown", "since": None}
+        if redis_cli is None:
+            continue
+        try:
+            raw = await redis_cli.get(f"moe:host_state:{hid}")
+            if raw:
+                data = json.loads(raw)
+                states[hid] = {"state": data.get("state", "unknown"), "since": data.get("since")}
+        except Exception:
+            pass
+    return states
+
+
+async def _inventory_payload() -> dict:
+    """Admin view of the inventory: hosts, instances, power states, cached model counts."""
+    from services import host_inventory as _hi
+    hosts, instances = await _hi.load_inventory(db)
+    payload = _hi.admin_payload(hosts, instances)
+    payload["states"] = await _host_states([h["id"] for h in hosts])
+    cached: dict = {}
+    for row in await db.get_instance_models():
+        cached[row["instance_name"]] = cached.get(row["instance_name"], 0) + 1
+    payload["cached_models"] = cached
+    return payload
+
+
+async def _dashboard_ctx(request: Request, **extra) -> dict:
+    """Template context of the config dashboard incl. the inventory rendered synchronously."""
+    ctx = build_template_ctx(request)
+    ctx.update(extra)
+    try:
+        ctx["host_inventory"] = await _inventory_payload()
+    except Exception as exc:
+        logger.warning("inventory unavailable for dashboard: %s", type(exc).__name__)
+        ctx["host_inventory"] = None
+    return ctx
+
+
+@app.get("/api/hosts", dependencies=[Depends(require_login)])
+async def api_hosts_list():
+    """Inventory for the admin UI. Never contains BMC passwords or instance tokens."""
+    return await _inventory_payload()
+
+
+def _require_controller():
+    if _host_controller is None:
+        raise HTTPException(status_code=503, detail="host controller not running (Valkey unavailable?)")
+    return _host_controller
+
+
+@app.post("/api/hosts/{host_id}/wake", dependencies=[Depends(require_login)])
+async def api_host_wake(host_id: str):
+    ctl = _require_controller()
+    try:
+        rc, detail = await ctl.manual_wake(host_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"host {host_id} not found")
+    return {"ok": rc == 0, "detail": detail}
+
+
+@app.post("/api/hosts/{host_id}/shutdown", dependencies=[Depends(require_login)])
+async def api_host_shutdown(host_id: str, request: Request):
+    """Manual shutdown. Requires an explicit confirmation flag; protected hosts need a second one."""
+    body = await request.json()
+    ctl = _require_controller()
+    try:
+        host = await ctl._host(host_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"host {host_id} not found")
+    if not body.get("confirm"):
+        raise HTTPException(status_code=400, detail="confirmation required")
+    if host.get("power_protected") and not body.get("confirm_protected"):
+        raise HTTPException(status_code=409, detail="host is power-protected: second confirmation required")
+    rc, detail = await ctl.manual_shutdown(host_id)
+    return {"ok": rc == 0, "detail": detail}
+
+
+@app.post("/api/hosts/{host_id}/test", dependencies=[Depends(require_login)])
+async def api_host_test(host_id: str):
+    """Non-destructive connectivity checks (ports, SSH+sudo, BMC)."""
+    from services import host_power as _hp, host_controller as _hc
+    ctl = _require_controller()
+    try:
+        host = await ctl._host(host_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"host {host_id} not found")
+    instances = [i for i in await db.list_inference_instances() if i["host_id"] == host_id]
+    checks = await _hp.run_connection_checks(
+        host, [i["port"] for i in instances if i.get("port")],
+        db.decrypt_api_key(host.get("bmc_password_enc", "")),
+        key_path=ctl.key_path, known_hosts=ctl.known_hosts, tcp_probe=_hc._tcp_probe,
+        relay=await ctl.relay_for(host))
+    return {"checks": checks}
+
+
+@app.get("/api/hosts/{host_id}/events", dependencies=[Depends(require_login)])
+async def api_host_events(host_id: str, limit: int = 50):
+    return await db.list_host_power_events(host_id, max(1, min(limit, 200)))
+
+
 @app.get("/api/servers/list", dependencies=[Depends(require_login)])
 async def api_servers_list():
     """Return raw inference server config list (name, url, ontology_enabled, …)."""
@@ -3541,7 +3632,7 @@ async def api_servers_models(request: Request, server: str, _=Depends(require_lo
                     return_exceptions=True,
                 )
 
-                return [
+                result = [
                     {
                         "name":           m.get("name", ""),
                         "size_gb":        round(m.get("size", 0) / 1e9, 1),
@@ -3552,8 +3643,36 @@ async def api_servers_models(request: Request, server: str, _=Depends(require_lo
                     }
                     for m, ctx in zip(models, ctx_results)
                 ]
+                # Remember the live list so it stays visible while the host sleeps.
+                try:
+                    await db.upsert_instance_models(server, [
+                        {"name": r["name"], "size_bytes": int(r["size_gb"] * 1e9),
+                         "parameter_size": r["parameter_size"], "quantization": r["quantization"],
+                         "context_window": r["context_window"]} for r in result])
+                except Exception as cache_exc:
+                    logger.warning("model cache update failed for %s: %s", server, type(cache_exc).__name__)
+                return result
     except Exception as exc:
+        cached = await _cached_models_for_admin(server)
+        if cached:
+            return cached
         raise HTTPException(status_code=502, detail=str(exc))
+
+
+async def _cached_models_for_admin(server: str) -> list:
+    """Last known models of an unreachable instance, flagged ``cached``."""
+    try:
+        rows = await db.get_instance_models(server)
+    except Exception:
+        return []
+    return [
+        {
+            "name": r["model_name"], "size_gb": round((r["size_bytes"] or 0) / 1e9, 1),
+            "modified": "", "parameter_size": r["parameter_size"], "quantization": r["quantization"],
+            "context_window": r["context_window"], "cached": True, "last_seen_at": r["last_seen_at"],
+        }
+        for r in rows
+    ]
 
 
 async def _fetch_server_models(srv: dict) -> list:
@@ -3603,23 +3722,10 @@ async def _get_provision_redis():
         return None
 
 
-def _update_server_flags(server_name: str, updates: dict) -> Optional[dict]:
-    """Patch one server entry in INFERENCE_SERVERS env. Returns the updated entry."""
-    servers = _get_inference_servers()
-    target = None
-    for s in servers:
-        if s.get("name") == server_name:
-            target = s
-            break
-    if target is None:
-        return None
-    for k, v in updates.items():
-        if v is None or v == "":
-            target.pop(k, None)
-        else:
-            target[k] = v
-    write_env({"INFERENCE_SERVERS": json.dumps(servers, ensure_ascii=False)})
-    return target
+async def _update_server_flags(server_name: str, updates: dict) -> Optional[dict]:
+    """Patch one instance's settings in the inventory DB and refresh the INFERENCE_SERVERS projection."""
+    from services import host_inventory as _hi
+    return await _hi.patch_instance_settings(db, server_name, updates, write_env)
 
 
 @app.post("/api/servers/{server_name}/ontology-toggle", dependencies=[Depends(require_login)])
@@ -3632,7 +3738,7 @@ async def api_ontology_toggle(server_name: str, request: Request):
     updates = {"ontology_enabled": True if enabled else None}
     if curator_model:
         updates["curator_model"] = curator_model
-    target = _update_server_flags(server_name, updates)
+    target = await _update_server_flags(server_name, updates)
     if target is None:
         raise HTTPException(status_code=404, detail=f"server {server_name} not found")
 
@@ -3705,7 +3811,7 @@ async def api_server_active_toggle(server_name: str, request: Request):
     """
     body = await request.json()
     active = bool(body.get("active", True))
-    target = _update_server_flags(server_name, {"enabled": active})
+    target = await _update_server_flags(server_name, {"enabled": active})
     if target is None:
         raise HTTPException(status_code=404, detail=f"server {server_name} not found")
     if active:

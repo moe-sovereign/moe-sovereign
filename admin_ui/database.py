@@ -472,6 +472,77 @@ CREATE TABLE IF NOT EXISTS endpoint_probe_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_probe_runs_conn_kind
     ON endpoint_probe_runs(conn_id, kind, started_at DESC);
+-- ── Host-centric inference inventory ────────────────────────────────────────
+-- A host is one machine (one OS IP) with optional power management; instances
+-- (port + API settings) hang off a host. INFERENCE_SERVERS in .env is a
+-- projection of these tables, written by services/host_registry.py.
+CREATE TABLE IF NOT EXISTS inference_hosts (
+    id                  TEXT PRIMARY KEY,
+    name                TEXT NOT NULL DEFAULT '',
+    os_ip               TEXT NOT NULL DEFAULT '',
+    notes               TEXT NOT NULL DEFAULT '',
+    bmc_type            TEXT NOT NULL DEFAULT 'redfish',
+    bmc_ip              TEXT NOT NULL DEFAULT '',
+    bmc_mac             TEXT NOT NULL DEFAULT '',
+    bmc_user            TEXT NOT NULL DEFAULT '',
+    bmc_password_enc    TEXT NOT NULL DEFAULT '',
+    bmc_tls_verify      BOOLEAN NOT NULL DEFAULT FALSE,
+    wol_mac             TEXT NOT NULL DEFAULT '',
+    wol_broadcast       TEXT NOT NULL DEFAULT '',
+    wol_port            INTEGER NOT NULL DEFAULT 9,
+    wol_relay           TEXT NOT NULL DEFAULT '',
+    ssh_user            TEXT NOT NULL DEFAULT '',
+    ssh_host_alias      TEXT NOT NULL DEFAULT '',
+    ssh_key_path        TEXT NOT NULL DEFAULT '',
+    ssh_port            INTEGER NOT NULL DEFAULT 22,
+    ssh_shutdown_cmd    TEXT NOT NULL DEFAULT 'sudo -n systemctl poweroff',
+    shutdown_method     TEXT NOT NULL DEFAULT 'none',
+    wake_method         TEXT NOT NULL DEFAULT 'none',
+    power_mgmt_enabled  BOOLEAN NOT NULL DEFAULT FALSE,
+    power_protected     BOOLEAN NOT NULL DEFAULT FALSE,
+    idle_keepalive_s    INTEGER,
+    boot_timeout_s      INTEGER NOT NULL DEFAULT 900,
+    min_uptime_s        INTEGER NOT NULL DEFAULT 600,
+    sort_order          INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS inference_instances (
+    name                TEXT PRIMARY KEY,
+    host_id             TEXT NOT NULL REFERENCES inference_hosts(id) ON UPDATE CASCADE,
+    port                INTEGER,
+    scheme              TEXT NOT NULL DEFAULT 'http',
+    path_suffix         TEXT NOT NULL DEFAULT '',
+    url_override        TEXT NOT NULL DEFAULT '',
+    token_enc           TEXT NOT NULL DEFAULT '',
+    idle_keepalive_s    INTEGER,
+    sort_order          INTEGER NOT NULL DEFAULT 0,
+    settings            JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+ALTER TABLE inference_hosts ADD COLUMN IF NOT EXISTS ssh_host_alias TEXT NOT NULL DEFAULT '';
+ALTER TABLE inference_hosts ADD COLUMN IF NOT EXISTS ssh_key_path  TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_inference_instances_host ON inference_instances(host_id);
+-- Last known model list per instance, so models of a sleeping host stay visible.
+CREATE TABLE IF NOT EXISTS instance_model_cache (
+    instance_name       TEXT NOT NULL,
+    model_name          TEXT NOT NULL,
+    size_bytes          BIGINT NOT NULL DEFAULT 0,
+    parameter_size      TEXT NOT NULL DEFAULT '',
+    quantization        TEXT NOT NULL DEFAULT '',
+    context_window      INTEGER,
+    last_seen_at        TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (instance_name, model_name)
+);
+CREATE TABLE IF NOT EXISTS host_power_events (
+    id                  BIGSERIAL PRIMARY KEY,
+    created_at          TEXT NOT NULL,
+    host_id             TEXT NOT NULL,
+    action              TEXT NOT NULL,
+    method              TEXT NOT NULL DEFAULT '',
+    trigger             TEXT NOT NULL DEFAULT '',
+    result              TEXT NOT NULL DEFAULT '',
+    detail              TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_host_power_events_host
+    ON host_power_events(host_id, created_at DESC);
 """
 
 
@@ -3045,3 +3116,141 @@ async def cleanup_endpoint_monitor_retention(retention_days: int) -> dict:
             )
             runs_deleted = cur.rowcount
     return {"health_deleted": health_deleted, "runs_deleted": runs_deleted}
+# ─── Host-centric inference inventory ────────────────────────────────────────
+
+HOST_COLUMNS = (
+    "id", "name", "os_ip", "notes", "bmc_type", "bmc_ip", "bmc_mac", "bmc_user",
+    "bmc_password_enc", "bmc_tls_verify", "wol_mac", "wol_broadcast", "wol_port",
+    "wol_relay", "ssh_user", "ssh_host_alias", "ssh_key_path", "ssh_port", "ssh_shutdown_cmd", "shutdown_method", "wake_method",
+    "power_mgmt_enabled", "power_protected", "idle_keepalive_s", "boot_timeout_s",
+    "min_uptime_s",
+)
+
+
+async def list_inference_hosts() -> list:
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                f"SELECT {', '.join(HOST_COLUMNS)} FROM inference_hosts ORDER BY sort_order, id"
+            )
+            return list(await cur.fetchall())
+
+
+async def list_inference_instances() -> list:
+    """All instances; ``token`` is decrypted plaintext (never expose it to the UI)."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT name, host_id, port, scheme, path_suffix, url_override, token_enc, "
+                "idle_keepalive_s, sort_order, settings FROM inference_instances "
+                "ORDER BY sort_order, name"
+            )
+            rows = await cur.fetchall()
+    out = []
+    for r in rows:
+        r = dict(r)
+        r["token"] = decrypt_api_key(r.pop("token_enc", "")) or "ollama"
+        if isinstance(r.get("settings"), str):
+            r["settings"] = json.loads(r["settings"])
+        out.append(r)
+    return out
+
+
+async def save_inference_inventory(hosts: list, instances: list) -> None:
+    """Replace the whole inventory atomically.
+
+    ``hosts[*].bmc_password_enc`` must already be resolved (encrypted or kept).
+    Instance ``token`` is plaintext and gets encrypted here.  Model-cache rows
+    of removed instances are pruned; cache rows of kept instances survive.
+    """
+    host_ids = [h["id"] for h in hosts]
+    names = [i["name"] for i in instances]
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("DELETE FROM inference_instances WHERE name <> ALL(%s)", (names,))
+            await cur.execute("DELETE FROM instance_model_cache WHERE instance_name <> ALL(%s)", (names,))
+            cols = ", ".join(HOST_COLUMNS) + ", sort_order"
+            marks = ", ".join(["%s"] * (len(HOST_COLUMNS) + 1))
+            updates = ", ".join(f"{c}=EXCLUDED.{c}" for c in HOST_COLUMNS if c != "id") + ", sort_order=EXCLUDED.sort_order"
+            for idx, h in enumerate(hosts):
+                await cur.execute(
+                    f"INSERT INTO inference_hosts ({cols}) VALUES ({marks}) "
+                    f"ON CONFLICT (id) DO UPDATE SET {updates}",
+                    [h.get(c) for c in HOST_COLUMNS] + [idx],
+                )
+            for inst in instances:
+                await cur.execute(
+                    "INSERT INTO inference_instances (name, host_id, port, scheme, path_suffix, "
+                    "url_override, token_enc, idle_keepalive_s, sort_order, settings) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                    "ON CONFLICT (name) DO UPDATE SET host_id=EXCLUDED.host_id, port=EXCLUDED.port, "
+                    "scheme=EXCLUDED.scheme, path_suffix=EXCLUDED.path_suffix, "
+                    "url_override=EXCLUDED.url_override, token_enc=EXCLUDED.token_enc, "
+                    "idle_keepalive_s=EXCLUDED.idle_keepalive_s, sort_order=EXCLUDED.sort_order, "
+                    "settings=EXCLUDED.settings",
+                    (inst["name"], inst["host_id"], inst.get("port"), inst.get("scheme") or "http",
+                     inst.get("path_suffix") or "", inst.get("url_override") or "",
+                     encrypt_api_key(inst.get("token") or ""), inst.get("idle_keepalive_s"),
+                     inst.get("sort_order", 0), json.dumps(inst.get("settings") or {})),
+                )
+            await cur.execute("DELETE FROM inference_hosts WHERE id <> ALL(%s)", (host_ids,))
+
+
+async def upsert_instance_models(instance_name: str, models: list) -> None:
+    """Persist the live model list of a *reachable* instance (replaces its cache)."""
+    now = now_iso()
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("DELETE FROM instance_model_cache WHERE instance_name=%s", (instance_name,))
+            for m in models:
+                if not m.get("name"):
+                    continue
+                await cur.execute(
+                    "INSERT INTO instance_model_cache (instance_name, model_name, size_bytes, "
+                    "parameter_size, quantization, context_window, last_seen_at) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (instance_name, model_name) DO UPDATE SET "
+                    "size_bytes=EXCLUDED.size_bytes, parameter_size=EXCLUDED.parameter_size, "
+                    "quantization=EXCLUDED.quantization, context_window=EXCLUDED.context_window, "
+                    "last_seen_at=EXCLUDED.last_seen_at",
+                    (instance_name, m["name"], int(m.get("size_bytes") or 0),
+                     m.get("parameter_size") or "", m.get("quantization") or "",
+                     m.get("context_window"), now),
+                )
+
+
+async def get_instance_models(instance_name: Optional[str] = None) -> list:
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            if instance_name:
+                await cur.execute(
+                    "SELECT * FROM instance_model_cache WHERE instance_name=%s ORDER BY model_name",
+                    (instance_name,),
+                )
+            else:
+                await cur.execute("SELECT * FROM instance_model_cache ORDER BY instance_name, model_name")
+            return list(await cur.fetchall())
+
+
+async def log_host_power_event(host_id: str, action: str, *, method: str = "",
+                               trigger: str = "", result: str = "", detail: str = "") -> None:
+    """Audit entry for a power action. ``detail`` must never contain secrets."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO host_power_events (created_at, host_id, action, method, trigger, result, detail) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (now_iso(), host_id, action, method, trigger, result, detail[:400]),
+            )
+
+
+async def list_host_power_events(host_id: Optional[str] = None, limit: int = 50) -> list:
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            if host_id:
+                await cur.execute(
+                    "SELECT * FROM host_power_events WHERE host_id=%s ORDER BY id DESC LIMIT %s",
+                    (host_id, limit),
+                )
+            else:
+                await cur.execute("SELECT * FROM host_power_events ORDER BY id DESC LIMIT %s", (limit,))
+            return list(await cur.fetchall())
