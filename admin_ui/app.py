@@ -4165,18 +4165,9 @@ def _run_checkpoint_archive() -> None:
     # Dump
     dump_bytes = 0
     try:
-        result = subprocess.run(
-            ["pg_dump", "--format=custom", "-Z9", pg_url],
-            capture_output=True,
-            timeout=300,
-        )
-        if result.returncode == 0 and result.stdout:
-            archive.write_bytes(result.stdout)
-            dump_bytes = archive.stat().st_size
-        else:
-            logger.error("pg_dump failed: %s", result.stderr.decode()[:500])
+        dump_bytes = _pg_dump_to_file(pg_url, archive, timeout=300)
     except Exception as exc:
-        logger.error("pg_dump error: %s", exc)
+        logger.error("pg_dump failed: %s", "timed out" if "TimeoutExpired" in type(exc).__name__ else exc)
 
     # Prune via psycopg3
     rows_deleted = 0
@@ -4248,6 +4239,29 @@ def _run_rlsf_local_loop() -> None:
         logger.error("Failed to trigger rlsf_local_loop on orchestrator: %s", exc)
 
 
+def _pg_dump_to_file(url: str, archive: Path, timeout: int) -> int:
+    """Stream a compressed pg_dump straight into ``archive`` and return its size.
+
+    The dump must never pass through this process' memory: a database of about
+    1 GB exceeded the container limit and put moe-admin into an OOM restart loop.
+    A partial file is removed, so a failed dump is never mistaken for a backup.
+    """
+    import subprocess
+
+    partial = archive.with_name(f".{archive.name}.partial")
+    try:
+        result = subprocess.run(
+            ["pg_dump", "--format=custom", "-Z9", f"--file={partial}", url],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout,
+        )
+        if result.returncode != 0 or not partial.stat().st_size:
+            raise RuntimeError(result.stderr.decode(errors="replace")[:300] or "empty dump")
+        partial.replace(archive)
+        return archive.stat().st_size
+    finally:
+        partial.unlink(missing_ok=True)
+
+
 def _run_system_backup() -> None:
     """Combined Autobackup job: pg_dump (this container has psql/pg_dump) plus
     a delegated GraphRAG/ChromaDB/Valkey export on the orchestrator (which has
@@ -4283,16 +4297,11 @@ def _run_system_backup() -> None:
             return 0
         archive = _BACKUP_DIR / f"{label}-{ts_file}.dump"
         try:
-            result = subprocess.run(
-                ["pg_dump", "--format=custom", "-Z9", url],
-                capture_output=True, timeout=600,
-            )
-            if result.returncode == 0 and result.stdout:
-                archive.write_bytes(result.stdout)
-                return archive.stat().st_size
-            warnings.append(f"pg_dump ({label}) failed: {result.stderr.decode(errors='replace')[:300]}")
+            return _pg_dump_to_file(url, archive, timeout=600)
         except Exception as exc:
-            warnings.append(f"pg_dump ({label}) error: {exc}")
+            # Never include the command line: it carries the database password.
+            detail = "timed out" if "TimeoutExpired" in type(exc).__name__ else str(exc)[:300]
+            warnings.append(f"pg_dump ({label}) failed: {detail}")
         return 0
 
     pg_bytes         = _dump_postgres("MOE_USERDB_URL", "postgres")
