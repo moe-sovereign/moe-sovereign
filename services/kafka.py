@@ -16,12 +16,18 @@ import state
 logger = logging.getLogger("MOE-SOVEREIGN")
 
 
-async def _kafka_publish(topic: str, payload: dict) -> None:
-    """Send a JSON message to a Kafka topic. Silently no-ops when unavailable."""
+async def _kafka_publish(topic: str, payload: dict) -> bool:
+    """Send a JSON message to a Kafka topic.
+
+    Returns True when the broker accepted it. Callers that must not lose the
+    message check the result; the others can ignore it (fire and forget).
+    """
     if state.kafka_producer is None:
-        return
+        return False
     try:
         data = json.dumps(payload).encode()
         await state.kafka_producer.send_and_wait(topic, data)
+        return True
     except Exception as e:
         logger.warning("Kafka publish [%s] failed: %s", topic, e)
+        return False

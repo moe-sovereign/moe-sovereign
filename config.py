@@ -340,6 +340,9 @@ SOFT_CACHE_MAX_EXAMPLES   = int(os.getenv("SOFT_CACHE_MAX_EXAMPLES",    "2"))
 ROUTE_THRESHOLD           = float(os.getenv("ROUTE_THRESHOLD",          "0.18"))
 ROUTE_GAP                 = float(os.getenv("ROUTE_GAP",                "0.10"))
 CACHE_MIN_RESPONSE_LEN    = int(os.getenv("CACHE_MIN_RESPONSE_LEN",     "150"))
+# Agent answers shorter than the cache limit can still carry a fact worth keeping
+# in the graph ("The latest version is 0.14.1"). Only the cache keeps the stricter limit.
+GRAPH_INGEST_MIN_RESPONSE_LEN = int(os.getenv("GRAPH_INGEST_MIN_RESPONSE_LEN", "40"))
 
 # Knowledge-bypass: skip the LLM pipeline for a query that is *similar* (but not
 # an exact L1 hit) to a prior answer, IF that prior answer was high-confidence
@@ -449,6 +452,14 @@ AGENT_GRAPHRAG_ENABLED    = os.getenv("AGENT_GRAPHRAG_ENABLED", "false").lower()
 AGENT_GRAPHRAG_TIMEOUT_S  = float(os.getenv("AGENT_GRAPHRAG_TIMEOUT_S", "2.0"))
 AGENT_GRAPHRAG_MAX_CHARS  = int(os.getenv("AGENT_GRAPHRAG_MAX_CHARS", "4000"))
 AGENT_INGEST_ENABLED      = os.getenv("AGENT_INGEST_ENABLED", "false").lower() in ("1", "true", "yes")
+# API keys with native_context_mode=enriched also store finished answers, not only read.
+NATIVE_ENRICHED_WRITEBACK = os.getenv("NATIVE_ENRICHED_WRITEBACK", "true").lower() in ("1", "true", "yes")
+# Semantic entity lookup (graph_rag/entity_index.py). Distance is cosine distance, smaller is closer.
+ENTITY_INDEX_ENABLED      = os.getenv("ENTITY_INDEX_ENABLED", "true").lower() in ("1", "true", "yes")
+ENTITY_INDEX_EMBED_URL    = os.getenv("MOE_EMBED_URL", "http://moe-embed:11434").rstrip("/")
+ENTITY_INDEX_EMBED_MODEL  = os.getenv("ENTITY_INDEX_EMBED_MODEL", "bge-m3")
+ENTITY_INDEX_MAX_DISTANCE = float(os.getenv("ENTITY_INDEX_MAX_DISTANCE", "0.40"))
+ENTITY_INDEX_SYNC_SECONDS = int(os.getenv("ENTITY_INDEX_SYNC_SECONDS", "300"))
 AGENT_INGEST_JUDGE        = os.getenv("AGENT_INGEST_JUDGE", "true").lower() in ("1", "true", "yes")
 
 # =============================================================================
