@@ -7035,6 +7035,31 @@ async def user_update_key_local_only_routing(
     return {"ok": True}
 
 
+@app.patch("/user/api/keys/{key_id}/native-context")
+async def user_update_key_native_context(
+    key_id: str, request: Request, user_id: str = Depends(require_user_login),
+):
+    """Update the native context mode ('raw' or 'enriched') for the logged-in user's API key."""
+    return await _update_key_native_context(key_id, user_id, request)
+
+
+@app.patch("/api/users/{user_id}/keys/{key_id}/native-context", dependencies=[Depends(require_login)])
+async def admin_update_key_native_context(user_id: str, key_id: str, request: Request):
+    """Update the native context mode ('raw' or 'enriched') for a user's API key as admin."""
+    return await _update_key_native_context(key_id, user_id, request)
+
+
+async def _update_key_native_context(key_id: str, user_id: str, request: Request):
+    """Validate and persist a native context mode change for a user's API key."""
+    body = await request.json()
+    mode = body.get("mode") if isinstance(body, dict) else None
+    if mode not in ("raw", "enriched"):
+        raise HTTPException(status_code=422, detail="Expected raw or enriched")
+    if not await db.set_api_key_native_context_mode(key_id, user_id, mode):
+        raise HTTPException(status_code=404, detail="Key not found")
+    return {"ok": True, "mode": mode}
+
+
 @app.patch("/user/api/keys/{key_id}/native-num-ctx")
 async def user_update_key_native_num_ctx(
     key_id:  str,

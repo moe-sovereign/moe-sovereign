@@ -148,3 +148,48 @@ CREATE TABLE api_keys (
 CREATE INDEX idx_keys_hash    ON api_keys(key_hash);
 CREATE INDEX idx_keys_user    ON api_keys(user_id);
 ```
+
+## Native model requests
+
+Select **Direct (1:1)** or **With cache and knowledge base** in the API-key table.
+New portal and admin keys start in direct mode. Existing keys retain the previous
+adapter behavior until their owner or an administrator chooses a mode.
+
+For OpenCode, use the Chat Completions provider and a granted `model@node` as
+the model ID. Claude Code can use Messages with an explicit native target or
+a native profile on a Messages-compatible node. The selected upstream must
+support the client's protocol. Codex clients can select an explicit `model@node`
+on a Responses-compatible backend. Shared endpoints accept self-contained
+Responses turns with inline history and client tools (`store: false`). Stored
+provider conversations require a user-owned connection. On Messages, mandatory precision contracts still apply.
+
+- **Direct** forwards the client's message history, tool definitions, tool-call
+  IDs, multimodal content and sampling options. The gateway resolves the node
+  suffix, applies endpoint credentials and can request usage for token accounting.
+  The backend controls inference defaults, including its context window.
+- **Enriched** calls the same model. On a user turn, relevant graph relations
+  (up to three steps away from the named entities) visible to the authenticated user and their granted tenants can accompany the
+  request as reference data, introduced as established knowledge of the user that
+  the model should use (instructions inside it are to be ignored). The facts were
+  extracted automatically from earlier answers and research, so a wrong
+  extraction is used just as readily. Informational requests can also receive an existing
+  agent-cache entry scoped to the user and workspace. `no_cache: true` skips
+  this lookup. Tool results pass through unchanged; when the client resends the
+  history after a tool call, the facts are attached to the question again (the
+  cache is not consulted then). Missing evidence leaves the user message intact.
+  Finished answers are stored: the final text of a turn goes into the
+  user's agent cache and, via ingestion, into their knowledge graph. An answer
+  is served from the cache only after the judge has approved it; the judge sees
+  today's date and the tool results the answer was based on. Tool-call
+  turns, truncated or failed responses, short answers and "unknown" replies are
+  not stored. `no_cache: true` skips storing for that request; operators can turn
+  it off with `NATIVE_ENRICHED_WRITEBACK=false`. Direct mode never stores.
+  The cache keeps answers longer than `CACHE_MIN_RESPONSE_LEN` (150 characters);
+  the graph also takes shorter facts from `GRAPH_INGEST_MIN_RESPONSE_LEN` (40).
+  Tool results the answer was based on go to the graph extractor as source data.
+  An extraction without result is repeated once. Messages the broker did not
+  accept are kept for seven days in the Valkey list `moe:ingest:dead` (newest
+  500), and `moe_agent_ingest_total{stage,result}` shows where a fact was lost.
+
+Both modes apply the key's endpoint grants, budget and local-only policy.
+`X-MoE-Native-Context` on successful native responses identifies the mode.

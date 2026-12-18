@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 import state
+from services.pipeline.native_proxy import forward_native, resolve_native_endpoint
 from services.pipeline.disconnect import ClientDisconnected, run_until_disconnect
 from services.research_threads import research_thread_id
 import starfleet_config as _starfleet
@@ -51,7 +52,7 @@ from config import (
     RESEARCH_ROUTES_ENABLED,
     JUDGE_MODEL, JUDGE_URL, JUDGE_TOKEN,
     PLANNER_MODEL, PLANNER_URL, PLANNER_TOKEN,
-    URL_MAP, TOKEN_MAP, API_TYPE_MAP, TIMEOUT_MAP, INFERENCE_SERVERS_LIST, INFERENCE_DEFAULT_TIMEOUT,
+    URL_MAP, TOKEN_MAP, INFERENCE_SERVERS_LIST, INFERENCE_DEFAULT_TIMEOUT,
     MODES, _MODEL_ID_TO_MODE, _CLAUDE_PRETTY_NAMES, _model_display_name,
     MAX_GRAPH_CONTEXT_CHARS, MCP_URL, GRAPH_VIA_MCP,
     CACHE_HIT_THRESHOLD, SOFT_CACHE_THRESHOLD, SOFT_CACHE_MAX_EXAMPLES,
@@ -1635,6 +1636,48 @@ def _build_diagnostic_metadata(result: dict) -> dict:
     return meta
 
 
+async def _native_upstream_failure_response(
+    exc: BaseException,
+    *,
+    endpoint: dict,
+    chat_id: str,
+    user_id: str,
+    api_key_id: Optional[str],
+    session_id: Optional[str],
+    model: str,
+    started: float,
+) -> Optional[JSONResponse]:
+    """Turn a known upstream failure of a native model@node call into a
+    structured OpenAI error response; return None for unknown exceptions so
+    the caller re-raises them (genuine bugs must not look like node faults).
+    """
+    from services.pipeline.upstream_errors import map_native_upstream_error
+
+    mapped = map_native_upstream_error(
+        exc, node=str(endpoint.get("node", "")), model=str(endpoint.get("model", "")),
+    )
+    if mapped is None:
+        return None
+    latency_ms = round((time.monotonic() - started) * 1000)
+    logger.warning(
+        "Native upstream failure request=%s node=%s model=%s code=%s upstream_status=%s exc=%s",
+        chat_id, endpoint.get("node"), endpoint.get("model"), mapped.code,
+        mapped.upstream_status, type(exc).__name__,
+    )
+    await _deregister_active_request(
+        chat_id,
+        {"status": "failed", "error_code": mapped.code, "latency_ms": latency_ms},
+    )
+    if user_id != "anon":
+        await _log_usage_to_db(
+            user_id=user_id, api_key_id=api_key_id, request_id=chat_id,
+            model=model, moe_mode="native",
+            prompt_tokens=0, completion_tokens=0,
+            status="error", session_id=session_id, latency_ms=latency_ms,
+        )
+    return JSONResponse(status_code=mapped.status_code, content=mapped.body(chat_id))
+
+
 async def chat_completions(raw_request: Request, request: ChatCompletionRequest):
     # The non-streaming orchestration timeout is an end-to-end request budget,
     # including auth, template resolution and dynamic routing before LangGraph.
@@ -1845,71 +1888,17 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
 
     # Native LLM? check model_endpoint permission — only if no template and no MoE mode
     # Supports "model_name" (legacy) and "model_name@node" (new, OpenWebUI format)
-    _native_endpoint: Optional[dict] = None
-    _user_conns_map: dict = {}
-    try:
-        _user_conns_map = json.loads(user_ctx.get("user_connections_json", "{}") or "{}")
-    except Exception:
-        pass
+    _native_endpoint = None
     if not _tmpl_override and request.model not in _MODEL_ID_TO_MODE:
-        # Two-pass: exact matches first, wildcards second — prevents *@AIHUB from shadowing
-        # specific entries like qwen2.5:7b-ctx128k@N04-RTX that appear later in the list.
-        _ep_entries = user_perms.get("model_endpoint", [])
-        for _wildcard_pass in (False, True):
-            for _ep_entry in _ep_entries:
-                _ep_model, _, _ep_node = _ep_entry.partition("@")
-                if _ep_node not in URL_MAP:
-                    continue
-                _is_wildcard = _ep_model == "*"
-                if _is_wildcard != _wildcard_pass:
-                    continue
-                if (_ep_model == _req_model_base or _is_wildcard) and \
-                   (_req_node_hint is None or _req_node_hint == _ep_node):
-                    _native_endpoint = {
-                        "url":      URL_MAP[_ep_node],
-                        "token":    TOKEN_MAP.get(_ep_node, "ollama"),
-                        "model":    _req_model_base,
-                        "node":     _ep_node,
-                        "api_type": API_TYPE_MAP.get(_ep_node, "ollama"),
-                        "timeout":  TIMEOUT_MAP.get(_ep_node, INFERENCE_DEFAULT_TIMEOUT),
-                    }
-                    break
+        _native_endpoint = resolve_native_endpoint(_req_model_base, _req_node_hint, user_ctx, user_perms)
+        if user_ctx.get("native_context_mode") in ("raw", "enriched"):
             if _native_endpoint:
-                break
-        # Fallback: user-owned private connections (lower priority than global URL_MAP)
-        if not _native_endpoint and _user_conns_map:
-            if _req_node_hint and _req_node_hint in _user_conns_map:
-                _uc = _user_conns_map[_req_node_hint]
-                _native_endpoint = {
-                    "url":        _uc["url"],
-                    "token":      _uc.get("api_key") or "ollama",
-                    "model":      _req_model_base,
-                    "node":       _req_node_hint,
-                    "api_type":   _uc.get("api_type", "openai"),
-                    "timeout":    _uc.get("timeout", INFERENCE_DEFAULT_TIMEOUT),
-                    "_user_conn": True,
-                }
-            elif not _req_node_hint:
-                # Bare model name: check models_cache of each user connection.
-                # models_cache stores rich dicts {id, tags, ...} — match on the 'id' field.
-                for _cname, _uc in _user_conns_map.items():
-                    _mc = _uc.get("models_cache", [])
-                    _mc_ids = {
-                        (m.get("id", "") if isinstance(m, dict) else str(m))
-                        for m in _mc
-                    }
-                    if _req_model_base in _mc_ids:
-                        _native_endpoint = {
-                            "url":        _uc["url"],
-                            "token":      _uc.get("api_key") or "ollama",
-                            "model":      _req_model_base,
-                            "node":       _cname,
-                            "api_type":   _uc.get("api_type", "openai"),
-                            "timeout":    _uc.get("timeout", INFERENCE_DEFAULT_TIMEOUT),
-                            "_user_conn": True,
-                        }
-                        break  # first matching connection wins
-
+                return await forward_native(raw_request, await raw_request.json(), _native_endpoint, user_ctx,
+                                            user_perms, chat_id, session_id)
+            if _req_node_hint:
+                return JSONResponse(status_code=403, content={"error": {
+                    "message": "Native model or node is not granted", "code": "model_not_authorized",
+                }})
 
     # Resolved template info for live monitoring (populated when dynamic routing fires).
     _resolved_tmpl_name: str = ""
@@ -2510,8 +2499,20 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                     None,
                     "error",
                 )
-                asyncio.create_task(_deregister_active_request(chat_id))
-                raise
+                _native_err_resp = await _native_upstream_failure_response(
+                    _native_exc,
+                    endpoint=_native_endpoint,
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    api_key_id=api_key_id,
+                    session_id=session_id,
+                    model=request.model,
+                    started=_native_started,
+                )
+                if _native_err_resp is None:
+                    asyncio.create_task(_deregister_active_request(chat_id))
+                    raise
+                return _native_err_resp
             # Convert native Ollama response to OpenAI format
             _rmsg = _rdata.get("message", {})
             _tool_calls_native = _rmsg.get("tool_calls") or []
@@ -2625,8 +2626,20 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                     None,
                     "error",
                 )
-                asyncio.create_task(_deregister_active_request(chat_id))
-                raise
+                _native_err_resp = await _native_upstream_failure_response(
+                    _native_exc,
+                    endpoint=_native_endpoint,
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    api_key_id=api_key_id,
+                    session_id=session_id,
+                    model=request.model,
+                    started=_native_started,
+                )
+                if _native_err_resp is None:
+                    asyncio.create_task(_deregister_active_request(chat_id))
+                    raise
+                return _native_err_resp
         _nu = _nj.get("usage", {})
         _native_latency_ms = round(
             (time.monotonic() - _native_started) * 1000
