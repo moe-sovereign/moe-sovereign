@@ -74,7 +74,7 @@ async def test_idle_host_drains_rechecks_then_shuts_down():
     assert r.calls == [("shutdown", "pw")] and await r.state() == hp.STOPPING
     await r.advance(30)                     # host is gone
     assert await r.state() == hp.SLEEPING
-    assert [e[1] for e in r.db.events] == ["drain", "shutdown"]
+    assert [e[1] for e in r.db.events] == ["drain", "shutdown", "off"]
 
 
 @pytest.mark.asyncio
@@ -107,6 +107,8 @@ async def test_protected_or_disabled_host_never_shuts_down(over):
     for _ in range(5):
         await r.advance(700)
     assert await r.state() == hp.UP and not r.calls
+    hold = (await r.ctl.get_state("n11")).get("hold")
+    assert hold == ("protected" if over.get("power_protected") else "disabled")
 
 
 @pytest.mark.asyncio
@@ -121,6 +123,10 @@ async def test_wake_request_on_sleeping_host_then_up():
     r.up = True
     await r.advance(60)
     assert await r.state() == hp.UP
+    ready = [e for e in r.db.events if e[1] == "ready"]
+    assert len(ready) == 1 and "after wake command" in ready[0][2]["detail"]
+    off = [e for e in r.db.events if e[1] == "off"]
+    assert off and "after shutdown command" in off[0][2]["detail"]
 
 
 @pytest.mark.asyncio
@@ -196,12 +202,167 @@ async def test_expires_at_change_counts_as_request_and_aborts_drain():
 
 
 @pytest.mark.asyncio
-async def test_loaded_but_idle_model_still_blocks_until_ollama_unloads_it():
+async def test_loaded_but_idle_model_does_not_block_shutdown():
     r = Rig()
-    r.loaded = 1
+    r.loaded = 1                            # resident only because of Ollama's own keep_alive
     await r.ctl.tick()
-    await r.advance(3000)                   # far beyond keepalive, but the model is still loaded
-    assert await r.state() == hp.UP and not r.calls
-    r.loaded = 0                            # Ollama's own keep_alive expired
-    await r.advance(15)
+    await r.advance(3000)                   # far beyond keepalive, no traffic
     assert await r.state() == hp.DRAINING
+
+
+# ─── Switched socket (Home Assistant, mocked: no real switching) ─────────────
+
+class FakePlug:
+    PlugError = hc.ha_plug.PlugError
+
+    def __init__(self, rig):
+        self.rig, self.fail = rig, False
+
+    async def turn_off(self, url, token, entity):
+        self.rig.calls.append(("plug_off", entity, token))
+        if self.fail:
+            raise hc.ha_plug.PlugError("Home Assistant not reachable (ConnectError)")
+
+    async def turn_on(self, url, token, entity):
+        self.rig.calls.append(("plug_on", entity, token))
+        if self.fail:
+            raise hc.ha_plug.PlugError("Home Assistant not reachable (ConnectError)")
+
+
+def _plug_rig(**over):
+    r = Rig(plug_enabled=True, plug_ha_url="http://ha.local:8123", plug_entity_id="switch.buro_n11_m10",
+            plug_token_enc="enc:HA-TOKEN", plug_off_delay_s=180, plug_on_delay_s=30,
+            power_protected=False, **over)
+    r.plug = FakePlug(r)
+    r.ctl.plug = r.plug
+    return r
+
+
+async def _idle_until_stopping(r):
+    await r.ctl.tick()
+    await r.advance(700)          # draining
+    await r.advance(11)           # recheck -> shutdown command
+    assert r.calls[-1][0] == "shutdown" and await r.state() == hp.STOPPING
+
+
+def _actions(r): return [e[1] for e in r.db.events]
+
+
+@pytest.mark.asyncio
+async def test_socket_is_cut_only_after_silence_plus_buffer():
+    r = _plug_rig()
+    await _idle_until_stopping(r)
+    await r.advance(30)                                  # host stops answering -> buffer starts
+    assert await r.state() == hp.SLEEPING
+    await r.advance(120)                                 # 120 s < 180 s buffer
+    assert not any(c[0] == "plug_off" for c in r.calls)
+    await r.advance(70)                                  # buffer over
+    off = [c for c in r.calls if c[0] == "plug_off"]
+    assert len(off) == 1 and off[0][1] == "switch.buro_n11_m10" and off[0][2] == "HA-TOKEN"
+    assert r.calls.index(off[0]) > [c[0] for c in r.calls].index("shutdown")
+    await r.advance(60)
+    assert len([c for c in r.calls if c[0] == "plug_off"]) == 1       # only once
+    results = [e[2]["result"] for e in r.db.events if e[1] == "plug_off"]
+    assert results == ["scheduled", "ok"]
+
+
+@pytest.mark.asyncio
+async def test_host_answering_again_discards_the_buffer_and_keeps_power():
+    r = _plug_rig()
+    await _idle_until_stopping(r)
+    await r.advance(30)
+    assert await r.state() == hp.SLEEPING
+    r.up = True                                          # answers again inside the buffer
+    await r.advance(60)
+    await r.advance(400)
+    assert not any(c[0] == "plug_off" for c in r.calls)
+    assert any(e[1] == "plug_off" and e[2]["result"] == "aborted:host_answers" for e in r.db.events)
+
+
+@pytest.mark.asyncio
+async def test_failed_shutdown_never_touches_the_socket():
+    r = _plug_rig()
+    async def failing(h, pw, **kw): r.calls.append(("shutdown", pw)); return 255, "ssh failed"
+    r.ctl.shutdown = failing
+    await r.ctl.tick(); await r.advance(700); await r.advance(11)
+    await r.advance(900)
+    assert not any(c[0] == "plug_off" for c in r.calls)
+    assert any(e[1] == "shutdown" and e[2]["result"].startswith("failed") for e in r.db.events)
+
+
+@pytest.mark.asyncio
+async def test_host_still_answering_after_shutdown_is_audited_and_socket_stays_on():
+    r = _plug_rig()
+    async def ineffective(h, pw, **kw): r.calls.append(("shutdown", pw)); return 0, "ok"   # host keeps running
+    r.ctl.shutdown = ineffective
+    await r.ctl.tick(); await r.advance(700); await r.advance(11)
+    assert await r.state() == hp.STOPPING
+    await r.advance(hp.STOP_GRACE_S + 20)
+    assert not any(c[0] == "plug_off" for c in r.calls)
+    assert any(e[1] == "plug_off" and e[2]["result"] == "skipped:host_still_answers" for e in r.db.events)
+
+
+@pytest.mark.asyncio
+async def test_socket_off_failure_is_retried_then_audited_without_token():
+    r = _plug_rig()
+    r.plug.fail = True
+    await _idle_until_stopping(r)
+    await r.advance(30)
+    for _ in range(12):
+        await r.advance(100)
+    tries = [c for c in r.calls if c[0] == "plug_off"]
+    assert len(tries) == hc.PLUG_MAX_TRIES
+    results = [e[2]["result"] for e in r.db.events if e[1] == "plug_off"]
+    assert results[-1] == "failed:giving_up"
+    assert all("HA-TOKEN" not in json.dumps(e[2]) for e in r.db.events)
+
+
+@pytest.mark.asyncio
+async def test_wake_switches_socket_on_first_then_wakes_then_boot_counts_from_power():
+    r = _plug_rig()
+    await r.ctl.tick(); await r.advance(700); await r.advance(11); await r.advance(30)
+    await r.advance(200)                                  # socket cut, host asleep
+    assert await r.state() == hp.SLEEPING
+    r.calls.clear()
+    await r.redis.set(hc.WAKE_REQUEST_KEY.format("n11"), "1")
+    await r.advance(5)
+    assert [c[0] for c in r.calls] == ["plug_on"]         # power first, no wake command yet
+    assert await r.state() == hp.WAKING
+    await r.advance(10)
+    assert [c[0] for c in r.calls] == ["plug_on"]         # NIC delay (30 s) not over
+    await r.advance(30)
+    assert [c[0] for c in r.calls] == ["plug_on", "wake"]
+    r.up = True
+    await r.advance(30)
+    assert await r.state() == hp.UP
+
+
+@pytest.mark.asyncio
+async def test_wake_is_skipped_when_the_host_boots_by_itself_after_power_returns():
+    r = _plug_rig()
+    await r.ctl.tick(); await r.advance(700); await r.advance(11); await r.advance(30); await r.advance(200)
+    r.calls.clear()
+    await r.redis.set(hc.WAKE_REQUEST_KEY.format("n11"), "1")
+    await r.advance(5)
+    r.up = True                                           # AC-restore booted it
+    await r.advance(40)
+    assert [c[0] for c in r.calls] == ["plug_on"]
+    assert await r.state() == hp.UP
+
+
+@pytest.mark.asyncio
+async def test_socket_failure_on_wake_sends_no_wake_command():
+    r = _plug_rig()
+    await r.ctl.tick(); await r.advance(700); await r.advance(11); await r.advance(30); await r.advance(200)
+    r.calls.clear(); r.plug.fail = True
+    await r.redis.set(hc.WAKE_REQUEST_KEY.format("n11"), "1")
+    await r.advance(5); await r.advance(60)
+    assert [c[0] for c in r.calls] == ["plug_on"]
+    assert any(e[1] == "plug_on" and e[2]["result"] == "failed" for e in r.db.events)
+
+
+@pytest.mark.asyncio
+async def test_host_without_socket_behaves_as_before():
+    r = Rig()
+    await r.ctl.tick(); await r.advance(700); await r.advance(11); await r.advance(30)
+    assert not any(c[0].startswith("plug") for c in r.calls)

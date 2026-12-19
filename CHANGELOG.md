@@ -54,7 +54,8 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   orchestrator reads the same flat list as before. Existing lists are migrated by IP; migrated hosts start with
   power management off and protected.
 - **Idle shutdown and wake on demand.** A host powers off only when every enabled instance exceeded
-  `max(host keepalive, instance keepalive)` and no model is loaded (`/api/ps`); a probe failure blocks the shutdown.
+  `max(host keepalive, instance keepalive)`; a probe failure blocks the shutdown. A loaded but idle model does not
+  block it (see Fixed below).
   Instance keepalive overrides must be greater than the host value. Requests prefer awake nodes and wake a sleeping host
   only if the model is served nowhere else, within the request deadline (`HostAsleepError` otherwise).
 - **Cached model lists** keep models of sleeping hosts visible in `/servers`, `/v1/models` and routing (`cached`/asleep flag).
@@ -62,6 +63,19 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   (`HOST_POWER_SSH_CONFIG`), key overriding the global one. WoL can be sent through a relay host over SSH because
   container broadcasts do not reach the LAN. The connection test never powers a host off.
 - Documentation: `docs/admin/inference-hosts.md`.
+- **Switched socket (Home Assistant)** per host: after a shutdown the socket is cut, at wake it is switched on
+  first (`services/ha_plug.py`, `docs/admin/inference-hosts.md`). The token is entered in MoE Admin only and stored
+  encrypted.
+- **Reason for a held-back shutdown** on the host card; it is written to the power log only when it changes.
+- **Background work wakes its host.** The judge and the graph extraction call their configured host; a sleeping host
+  is woken instead of the call failing with "All connection attempts failed".
+
+### Fixed
+
+- **Hosts no longer stay up because a model is loaded.** Ollama keeps a model for about 24 h by default, and the
+  former `model_loaded` rule held the shutdown back for that long (seen on two hosts). Activity now comes from
+  `last_used` and from `expires_at` changing. Limit: one generation longer than the keepalive is not detected.
+- Offline hosts without "shut down when idle / start on demand" are hidden from `/v1/models`.
 
 ### Changed
 

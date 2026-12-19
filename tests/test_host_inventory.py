@@ -154,3 +154,22 @@ def test_coerce_instance_merges_settings_and_keeps_unknown_keys():
                                "settings": {"gpu_count": 4, "vram_gb": None}}, existing)
     assert inst["settings"] == {"api_type": "ollama", "future_key": [1], "gpu_count": 4}
     assert inst["token"] == "tok" and inst["port"] == 11434 and inst["host_id"] == "h"
+
+
+@pytest.mark.asyncio
+async def test_stale_page_cannot_overwrite_newer_inventory():
+    db = FakeDb()
+    await hi.ensure_migrated(db, LEGACY)
+    loaded = hi.admin_payload(db.hosts, db.instances)["version"]       # page A is rendered
+    first = _payload(db, notes="from page B")
+    first["base_version"] = loaded
+    await hi.apply_inventory(db, first, lambda env: None)                # page B saves first
+    stale = _payload(db, notes="stale page A")
+    stale["base_version"] = loaded                                       # page A still holds the old version
+    saved_before = db.saved
+    with pytest.raises(hi.InventoryError) as err:
+        await hi.apply_inventory(db, stale, lambda env: None)
+    assert "reload the page" in err.value.errors[0] and db.saved == saved_before
+    assert db.hosts[0]["notes"] == "from page B"
+    fresh = _payload(db, notes="current")                                # no base_version (wizard) still works
+    await hi.apply_inventory(db, fresh, lambda env: None)

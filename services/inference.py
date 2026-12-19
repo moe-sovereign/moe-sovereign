@@ -17,7 +17,7 @@ from config import (
     URL_MAP, TOKEN_MAP, API_TYPE_MAP, INFERENCE_SERVERS_LIST,
     EXPERT_MIN_DATAPOINTS, EXPERTS,
     JUDGE_TIMEOUT, PLANNER_TIMEOUT, EXPERT_TIMEOUT,
-    JUDGE_MODEL, JUDGE_URL, JUDGE_TOKEN,
+    JUDGE_MODEL, JUDGE_URL, JUDGE_TOKEN, JUDGE_ENDPOINT_NAME,
     _FALLBACK_NODE, _FALLBACK_MODEL, _FALLBACK_MODEL_SECOND,
     _FALLBACK_ENABLED, _ENDPOINT_DEGRADED_TTL, _EXTERNAL_ENDPOINT_PATTERNS,
     MAX_EXPERT_OUTPUT_CHARS, MAX_JUDGE_TOKENS, THOMPSON_SAMPLING_ENABLED,
@@ -978,6 +978,8 @@ async def ainvoke_judge_llm(prompt):
             _opts["num_ctx"] = _ctx
         if MAX_JUDGE_TOKENS > 0:
             _opts["num_predict"] = MAX_JUDGE_TOKENS
+        from services import host_wake
+        await host_wake.wake_for_background(state.redis_client, JUDGE_ENDPOINT_NAME, what="the judge")
         _messages = _judge_messages(prompt)
         _payload: dict = {
             "model":      JUDGE_MODEL,
@@ -1875,7 +1877,7 @@ async def _select_node(model_name: str, allowed_endpoints: List[str],
     allowed = await host_wake.prefer_awake(redis_cli, list(allowed_endpoints), model_name)
     node = await _select_node_impl(model_name, allowed, user_id, priority)
     name = node.get("name", "") if isinstance(node, dict) else ""
-    if name and await host_wake.node_state(redis_cli, name) in host_wake.ASLEEP_STATES:
+    if name and await host_wake.is_wakeable(redis_cli, name):
         budget = await host_wake.wake_budget_s(redis_cli, name, request_state)
         logger.info("⏻ node %s is asleep — waking its host (waiting up to %.0fs)", name, budget)
         await host_wake.ensure_awake(redis_cli, name, timeout_s=budget)

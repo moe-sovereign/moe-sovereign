@@ -41,9 +41,16 @@ Only when **all** of the following hold:
 
 1. power management is on, the host is not protected, and it has been up for at least the minimum uptime;
 2. for **every enabled** instance the idle time exceeds `max(host keepalive, instance keepalive)`;
-3. **no instance has a model loaded** (`/api/ps` is empty). Ollama unloads models by its own `keep_alive`
-   (some servers use 24 h on purpose) – the host can only shut down after that;
-4. every `/api/ps` probe succeeded – an unreachable instance blocks the shutdown.
+3. every `/api/ps` probe succeeded – an unreachable instance blocks the shutdown.
+
+A model that is still loaded does **not** keep a host awake: Ollama keeps a model for its own `keep_alive`
+(some servers use 24 h on purpose), which would block the shutdown for a day although nothing is running.
+Activity is detected from the instance's `last_used` time and from `expires_at` changing, so only real use
+counts. Limit: a single generation that runs longer than the keepalive is not seen as activity.
+
+While a host is up and a rule holds the shutdown back, the host card shows the reason (for example
+*Keepalive läuft noch*, *Host ist geschützt*, *Mindest-Uptime nicht erreicht*). The reason is logged only when
+it changes.
 
 The controller then marks the host **draining**, waits 10 s, re-checks everything and only then powers
 off. A request arriving in between aborts the shutdown. "Idle" is derived from Ollama's `expires_at`
@@ -56,6 +63,11 @@ Deactivated instances do not keep a host awake.
 * A sleeping host is woken only if the requested model is available nowhere else. The request waits at most
   for its remaining deadline (capped by the boot timeout). Otherwise it fails with a typed
   `HostAsleepError`.
+* Background work wakes its host as well: the judge that rates a stored answer and the graph extraction run on
+  a configured endpoint (`JUDGE_ENDPOINT`, `GRAPH_INGEST_ENDPOINT`). If that host went to sleep after the answer
+  was sent, it is woken (up to its boot timeout) instead of failing with "All connection attempts failed",
+  which previously lost the knowledge that would have been stored. A host that stays down fails the task like
+  any other error.
 * Models of sleeping hosts stay visible: the last known model list is cached per instance
   (`instance_model_cache`) and shown in `/servers` and `/v1/models` marked as cached.
 * Host states: `up`, `draining`, `stopping`, `sleeping`, `waking`, `wake_failed`, `unknown`
@@ -106,26 +118,33 @@ IPMI-over-LAN is enabled in the BMC. Redfish uses HTTPS with the BMC's self-sign
 *Verify BMC certificate* off unless the BMC has a trusted certificate. Redfish offers no power cycle: a cold
 restart is shutdown, wait until off, then start.
 
+## Switched socket (Home Assistant)
+
+For hosts without a BMC whose power supply keeps drawing current after a shutdown (for example an eGPU
+power supply on the same socket), a host can be wired to a switched socket in Home Assistant. It is opt-in
+per host (*Cut the socket after shutdown*) and uses only the services `switch/turn_on` and
+`switch/turn_off` plus reading the state of one `switch.*` entity.
+
+* **Shutdown:** shut down as usual, wait until the host stops answering, then wait the *buffer* (default
+  180 s, configurable per host). The buffer starts when the host first stops answering; if it answers again
+  the buffer is discarded and the socket stays on. Only then is the socket switched off. If the shutdown
+  fails or the host keeps answering, the socket is **not** switched and the reason is written to the audit
+  log (`plug_off`: `skipped:host_still_answers`, `aborted:host_answers`, `failed:retry`, `failed:giving_up`).
+* **Start:** the socket is switched on first, then, after the *wait after socket ON* (default 30 s), the
+  wake command is sent. The boot timeout counts from the moment the socket is on, plus that wait. If the
+  host boots on its own, no wake command is sent.
+* **Requirement:** the BIOS must power the host on after a power loss ("restore on AC power loss"). This
+  is **not verified** by MoE Admin. Without it, only Wake-on-LAN can start the host, which needs a
+  running WoL relay host.
+* **Token:** enter the Home Assistant URL and a long-lived token in the host card. The token is stored
+  Fernet-encrypted like the BMC password, never shown again, and never written to `.env`, Valkey or logs.
+  The URL and the entity id are visible only in the authenticated admin UI. The monitoring dashboard keeps
+  its own read-only token and is not involved.
+* *Test connection* reads the switch state; it never switches. *Protected* hosts and the second
+  confirmation for a manual shutdown work as before.
+
 ## Privacy
 
 IPs, MACs and BMC details are visible only in the authenticated admin UI. The Valkey mirror used by the
 orchestrator (`moe:hosts`, `moe:instance_host`) contains host names, instance names and policy flags only –
 no IP addresses, MACs, users or secrets.
-
-## Measured timings and timeout guidance
-
-Measured 2026-12-15 on **N07-M10** (G431-MM0, MegaRAC BMC, 4× Tesla M10, idle, Redfish; single run, so
-treat it as an order of magnitude, not a guarantee):
-
-| Step | Measured | Configured limit |
-|---|---|---|
-| `GracefulShutdown` → BMC reports `Off` | ≤ 30 s | stop grace 180 s (`STOP_GRACE_S`) |
-| `On` command → BMC reports `On` | ≈ 15 s | – |
-| `On` command → SSH reachable (firmware 73 s, loader 12 s, kernel 2 s, userspace 16 s) | ≈ 122 s | boot timeout **420 s** (≈ 3.4×) |
-| SSH reachable → Ollama API answering | a few seconds | `model_load_delay` of the instance still applies |
-
-The default boot timeout stays at 900 s for hosts that have not been cycled yet; GPU-dense hosts (N02, N04)
-POST for longer. After the first successful wake of a host, set its *Boot timeout* to about three times the
-measured value. A BMC can report a stale `Off` for a running host (seen on N07 before the first command). The controller therefore derives
-the host state from probes of the instance ports and never from the BMC power state; the BMC state is only shown by
-*Test connection*.

@@ -66,6 +66,27 @@ async def node_state(redis_cli: Any, node: str) -> Optional[str]:
         return None
 
 
+async def node_power_managed(redis_cli: Any, node: str) -> bool:
+    """True when the node's host is set to shut down when idle and start on demand."""
+    host_id = await node_host(redis_cli, node)
+    if not host_id:
+        return False
+    try:
+        raw = _text(await redis_cli.hget("moe:hosts", host_id))
+        return bool(json.loads(raw).get("power_mgmt_enabled")) if raw else False
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def is_wakeable(redis_cli: Any, node: str) -> bool:
+    """Powered down *and* managed: it can be listed from its cache and woken on demand.
+
+    A host that is merely offline (power management off) is neither listed nor woken."""
+    if await node_state(redis_cli, node) not in ASLEEP_STATES:
+        return False
+    return await node_power_managed(redis_cli, node)
+
+
 async def cached_models(redis_cli: Any, node: str) -> Optional[list[str]]:
     """Last known model names of a node; None when nothing is cached."""
     if redis_cli is None:
@@ -142,3 +163,16 @@ async def wake_budget_s(redis_cli: Any, node: str, request_state: Optional[dict]
     from services.deadline import remaining_timeout
 
     return remaining_timeout(request_state, boot, stage="host-wake")
+
+
+async def wake_for_background(redis_cli: Any, node: str, *, what: str) -> None:
+    """Wake the host of a node that a background task (judge, graph extraction) is about to call.
+
+    Background work has no request deadline, so the host's boot timeout is the limit. A host that
+    stays down raises :class:`HostAsleepError`; the caller treats it like any other failed call.
+    An unmanaged, unknown or already running host returns at once."""
+    if not node or redis_cli is None or not await is_wakeable(redis_cli, node):
+        return
+    budget = await wake_budget_s(redis_cli, node, None)
+    logger.info("⏻ node %s is asleep — waking its host for %s (waiting up to %.0fs)", node, what, budget)
+    await ensure_awake(redis_cli, node, timeout_s=budget)

@@ -5,8 +5,8 @@ be tested exhaustively.  Actuators (Wake-on-LAN, Redfish, IPMI, SSH) are thin
 async wrappers that never put secrets on a command line or into logs.
 
 Safety invariant: a host is only shut down when *every* enabled instance has
-been idle longer than its effective keepalive **and** every instance reports
-no loaded model.  Any probe failure or unknown state blocks the shutdown.
+been idle longer than its effective keepalive (a resident but idle model does
+not count as activity).  Any probe failure or unknown state blocks the shutdown.
 """
 
 from __future__ import annotations
@@ -27,8 +27,6 @@ UP, DRAINING, STOPPING, SLEEPING, WAKING, WAKE_FAILED, UNKNOWN = (
 )
 ROUTABLE_STATES = frozenset({UP})
 STOP_GRACE_S = 180  # a host still reachable this long after "stop" counts as up again
-# Measured on N07-M10 (2026-12-15, idle, Redfish GracefulShutdown): BMC Off after <=30 s,
-# so 180 s is a 6x buffer for a host that still has to stop services.
 
 
 # ─── Shutdown decision ───────────────────────────────────────────────────────
@@ -73,9 +71,10 @@ def decide_shutdown(
     for act in activities:
         if act.loaded_models is None:
             return Decision(False, f"probe_failed:{act.name}")
-    for act in activities:
-        if act.loaded_models > 0:
-            return Decision(False, f"model_loaded:{act.name}")
+    # A loaded model alone does not block: Ollama keeps models for its own
+    # (often 24 h) keep_alive, which would postpone the shutdown for a day.  A
+    # model counts as busy only while the instance is within its keepalive;
+    # powering off unloads whatever is still resident.
     for act in activities:
         if not act.keepalive_s:
             return Decision(False, f"no_keepalive:{act.name}")

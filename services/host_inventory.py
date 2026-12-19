@@ -6,6 +6,7 @@ and testable without a connection pool).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from typing import Any, Callable, Optional
@@ -24,6 +25,15 @@ class InventoryError(ValueError):
     def __init__(self, errors: list[str]):
         super().__init__("; ".join(errors))
         self.errors = errors
+
+
+def inventory_version(hosts: list[dict], instances: list[dict]) -> str:
+    """Fingerprint of the stored inventory (secrets only enter the hash, never the output).
+
+    The servers page carries it back on save: a page that was loaded before the
+    inventory changed elsewhere must not overwrite the newer values with its stale form."""
+    blob = json.dumps({"hosts": hosts, "instances": instances}, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
 def servers_json(servers: list[dict]) -> str:
@@ -63,6 +73,11 @@ async def apply_inventory(
     :class:`InventoryError` (nothing persisted) when validation fails.
     """
     old_hosts, old_instances = await load_inventory(db)
+    base = payload.get("base_version")
+    if base and base != inventory_version(old_hosts, old_instances):
+        raise InventoryError([
+            "The host inventory was changed since this page was loaded - reload the page "
+            "and repeat your change (nothing was saved)"])
     old_host_map = {h["id"]: h for h in old_hosts}
     old_inst_map = {i["name"]: i for i in old_instances}
 
@@ -119,6 +134,7 @@ async def mirror_to_valkey(redis_cli: Any, hosts: list[dict], instances: list[di
 def admin_payload(hosts: list[dict], instances: list[dict]) -> dict:
     """Inventory for the admin UI: no BMC password, no instance token."""
     return {
+        "version": inventory_version(hosts, instances),
         "hosts": [hr.host_admin_view(h) for h in hosts],
         "instances": [
             {**{k: v for k, v in i.items() if k != "token"},
