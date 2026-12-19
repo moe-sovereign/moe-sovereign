@@ -67,7 +67,38 @@ async def test_nothing_to_close_without_current_value():
 @pytest.mark.asyncio
 async def test_unparseable_value_is_treated_as_newer():
     s = _Session(["v3.7.10"])
-    assert await _mgr()._supersede_single_valued(s, "Loki", "HAS_VERSION", "nightly") == 1
+    assert await _mgr()._supersede_single_valued(s, "Loki", "HAS_VERSION", "latest") == 1
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("v4.0.0-rc.7", True), ("2.0.0-beta1", True), ("1.2.3-alpha.2", True), ("nightly", True), ("v3.7.11-preview", True),
+    ("v3.7.11", False), ("1.13.1", False), ("v1.2.3-production", False), ("v0.167.0", False),
+])
+def test_is_prerelease(text, expected):
+    from graph_rag.manager import is_prerelease
+    assert is_prerelease(text) is expected
+
+
+@pytest.mark.asyncio
+async def test_prerelease_never_displaces_a_stable_version():
+    s = _Session(["v3.7.11"])
+    closed = await _mgr()._supersede_single_valued(s, "Loki", "HAS_VERSION", "v4.0.0-rc.7")
+    assert closed == 0
+    q, p = s.writes[0]
+    assert "valid_to" in q and p["o"] == "v4.0.0-rc.7" and p["by"] == "v3.7.11"   # only the pre-release edge is closed
+
+
+@pytest.mark.asyncio
+async def test_stable_release_closes_an_older_prerelease_of_its_line_only():
+    s = _Session(["v3.7.0-rc.1", "v4.0.0-rc.7"])
+    closed = await _mgr()._supersede_single_valued(s, "Loki", "HAS_VERSION", "v3.7.11")
+    assert closed == 1 and s.writes[0][1]["closable"] == ["v3.7.0-rc.1"]          # the rc of the newer line stays
+
+
+@pytest.mark.asyncio
+async def test_prerelease_replaces_an_older_prerelease():
+    s = _Session(["v4.0.0-rc.6"])
+    assert await _mgr()._supersede_single_valued(s, "Loki", "HAS_VERSION", "v4.0.0-rc.7") == 1
 
 
 class _Graph:
