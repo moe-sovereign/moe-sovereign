@@ -99,6 +99,9 @@ services:
     read_only: true
     tmpfs:
       - /tmp:noexec,nosuid,size=64m
+    extra_hosts:
+      # reach the SearXNG container published on the Docker host (separate compose project)
+      - "host.docker.internal:host-gateway"
     env_file:
       - .env
     volumes:
@@ -269,6 +272,9 @@ services:
           memory: 6G
         reservations:
           memory: 512M
+    extra_hosts:
+      # reach the SearXNG container published on the Docker host (separate compose project)
+      - "host.docker.internal:host-gateway"
     env_file:
       - .env
     environment:

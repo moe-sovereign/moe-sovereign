@@ -41,6 +41,8 @@ PROM_AGENT_WRITEBACK  = Counter('moe_agent_writeback_total',   'Agent tool-path 
 # stage: publish | extract | store | judge; result: ok | empty | no_json | bad_json | error |
 # unscored | retry | dead_letter | skipped
 PROM_AGENT_INGEST     = Counter('moe_agent_ingest_total',      'Agent knowledge write-path outcomes', ['stage', 'result'])
+# backend: cache|searxng|github|arxiv|stackexchange|wikipedia|ddg; result: ok|empty|error|skipped|hit
+PROM_WEB_SEARCH       = Counter('moe_web_search_total', 'Web search backend outcomes', ['backend', 'result'])
 PROM_RESPONSE_TIME   = Histogram('moe_response_duration_seconds', 'Response duration',        ['mode'],
                                  buckets=[1, 2, 5, 10, 20, 30, 60, 120])
 # Nearest cache-entry cosine distance per lookup — the empirical distance
