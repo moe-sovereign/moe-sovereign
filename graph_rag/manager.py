@@ -308,6 +308,22 @@ def _count_ingest(stage: str, result: str) -> None:
         pass
 
 
+_VERSION_TOKEN = re.compile(r"(?<![\w./-])v?\d+\.\d+(?:\.\d+)*(?:-[0-9A-Za-z.]+)?(?![\w/])")
+
+
+def version_fact_fallback(question: str, answer: str) -> list:
+    """One HAS_VERSION triple for a plain "project X is at version Y" answer.
+
+    Used only when the extraction model returned nothing twice. It needs exactly one
+    owner/name project and exactly one version in the answer, so a vague or mixed
+    answer produces no fact rather than a wrong one."""
+    projects = [i for i in identifiers(f"{question}\n{answer}") if "/" in i and not _VERSION_TOKEN.fullmatch(i)]
+    versions = list(dict.fromkeys(_VERSION_TOKEN.findall(answer or "")))
+    if len(projects) != 1 or len(versions) != 1:
+        return []
+    return [{"s": projects[0], "s_type": "Tool", "r": "HAS_VERSION", "o": versions[0], "o_type": "Concept"}]
+
+
 def parse_triples(text: str) -> tuple[list, str]:
     """Pull the triple list out of an extraction reply.
 
@@ -1158,6 +1174,14 @@ class GraphRAGManager:
                     break
                 _count_ingest("extract", status if attempt == 2 else "retry")
                 logger.info("GraphRAG ingest: attempt %d extracted nothing (%s)", attempt, status)
+                if attempt == 1:
+                    extract_prompt += ("\n\nYour first reply contained no usable triple, but the text states "
+                                       "at least one confirmed fact. Return that fact as a JSON array.")
+            if not triples:
+                triples = version_fact_fallback(question, answer)
+                if triples:
+                    _count_ingest("extract", "fallback")
+                    logger.info("GraphRAG ingest: used the version fallback after an empty extraction")
             if not triples:
                 logger.warning("GraphRAG ingest: nothing extracted after retry (%s), answer %d chars",
                                status, len(answer))
