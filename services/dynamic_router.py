@@ -341,7 +341,7 @@ async def _asleep_node_models(node: str) -> list[dict]:
     from services import host_wake
 
     redis_cli = getattr(state, "redis_client", None)
-    if await host_wake.node_state(redis_cli, node) not in host_wake.ASLEEP_STATES:
+    if not await host_wake.is_wakeable(redis_cli, node):
         return []
     names = await host_wake.cached_models(redis_cli, node) or []
     return [{

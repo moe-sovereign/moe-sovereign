@@ -60,9 +60,14 @@ def test_instance_override_longer_than_host_is_honoured():
     assert not d.shutdown and d.reason == "within_keepalive:b"
 
 
-def test_loaded_model_blocks_even_if_idle_for_long():
-    d = _decide(acts=[_idle("a"), _idle("b", loaded=1, last_used=None)])
-    assert not d.shutdown and d.reason == "model_loaded:b"
+def test_idle_resident_model_does_not_block_shutdown():
+    # Ollama keeps the model for its own 24 h keep_alive; the host is idle anyway.
+    assert _decide(acts=[_idle("a"), _idle("b", loaded=1, last_used=NOW - 7200)]).shutdown
+
+
+def test_loaded_model_within_keepalive_still_blocks():
+    d = _decide(acts=[_idle("a"), _idle("b", loaded=1, last_used=NOW - 10)])
+    assert not d.shutdown and d.reason == "within_keepalive:b"
 
 
 def test_failed_probe_blocks_shutdown():

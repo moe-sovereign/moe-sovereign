@@ -109,3 +109,20 @@ async def test_wake_budget_respects_request_deadline(monkeypatch):
     assert await hw.wake_budget_s(r, "a1", None) == 900
     state = {"request_deadline_monotonic": time.monotonic() + 30}
     assert 25 < await hw.wake_budget_s(r, "a1", state) <= 30
+
+
+def _managed(r, host, enabled):
+    r.h.setdefault("moe:hosts", {})[host] = json.dumps({"id": host, "power_mgmt_enabled": enabled})
+
+
+@pytest.mark.asyncio
+async def test_only_managed_sleeping_hosts_are_wakeable_and_listable():
+    r = _redis({"ha": "sleeping", "hb": "sleeping"})
+    _managed(r, "ha", True)
+    _managed(r, "hb", False)
+    assert await hw.is_wakeable(r, "a1") is True
+    assert await hw.is_wakeable(r, "b1") is False      # offline, power management off -> hidden
+    r.kv[hw.HOST_STATE_KEY.format("ha")] = json.dumps({"state": "up"})
+    assert await hw.is_wakeable(r, "a1") is False      # awake hosts are simply listed live
+    assert await hw.node_power_managed(r, "a1") is True
+    assert await hw.node_power_managed(r, "unknown-node") is False

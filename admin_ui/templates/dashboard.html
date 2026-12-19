@@ -852,7 +852,10 @@ const HT = {
   saveFirst: {{ t(request, 'host.save_first') | tojson }},
   confirmShutdown: {{ t(request, 'host.confirm_shutdown') | tojson }},
   confirmProtected: {{ t(request, 'host.confirm_protected') | tojson }},
+  noLog: {{ t(request, 'host.log_empty') | tojson }},
   cachedModels: {{ t(request, 'host.cached_models') | tojson }},
+  hold: {{ t(request, 'host.hold') | tojson }},
+  holds: { disabled: {{ t(request, 'host.hold.disabled') | tojson }}, protected: {{ t(request, 'host.hold.protected') | tojson }}, no_method: {{ t(request, 'host.hold.no_method') | tojson }}, not_up: {{ t(request, 'host.hold.not_up') | tojson }}, min_uptime: {{ t(request, 'host.hold.min_uptime') | tojson }}, no_instances: {{ t(request, 'host.hold.no_instances') | tojson }}, probe_failed: {{ t(request, 'host.hold.probe_failed') | tojson }}, model_loaded: {{ t(request, 'host.hold.model_loaded') | tojson }}, no_keepalive: {{ t(request, 'host.hold.no_keepalive') | tojson }}, within_keepalive: {{ t(request, 'host.hold.within_keepalive') | tojson }} },
   states: {
     up: {{ t(request, 'host.state.up') | tojson }}, sleeping: {{ t(request, 'host.state.sleeping') | tojson }},
     waking: {{ t(request, 'host.state.waking') | tojson }}, stopping: {{ t(request, 'host.state.stopping') | tojson }},
@@ -873,9 +876,10 @@ const HT = {
     ssh_user: {{ t(request, 'host.ssh_user') | tojson }}, ssh_port: {{ t(request, 'host.ssh_port') | tojson }},
     ssh_host_alias: {{ t(request, 'host.ssh_host_alias') | tojson }}, ssh_key_path: {{ t(request, 'host.ssh_key_path') | tojson }}, ssh_alias_help: {{ t(request, 'host.ssh_alias_help') | tojson }},
     ssh_cmd: {{ t(request, 'host.ssh_cmd') | tojson }}, boot_timeout: {{ t(request, 'host.boot_timeout') | tojson }},
-    min_uptime: {{ t(request, 'host.min_uptime') | tojson }}, test: {{ t(request, 'host.test') | tojson }},
+    min_uptime: {{ t(request, 'host.min_uptime') | tojson }}, test: {{ t(request, 'host.test') | tojson }}, log: {{ t(request, 'host.log') | tojson }},
     wake: {{ t(request, 'host.wake') | tojson }}, shutdown: {{ t(request, 'host.shutdown') | tojson }},
     remove: {{ t(request, 'host.remove') | tojson }},
+    plug: {{ t(request, 'host.plug') | tojson }}, plug_enabled: {{ t(request, 'host.plug_enabled') | tojson }}, plug_url: {{ t(request, 'host.plug_url') | tojson }}, plug_entity: {{ t(request, 'host.plug_entity') | tojson }}, plug_token: {{ t(request, 'host.plug_token') | tojson }}, plug_token_keep: {{ t(request, 'host.plug_token_keep') | tojson }}, plug_off_delay: {{ t(request, 'host.plug_off_delay') | tojson }}, plug_on_delay: {{ t(request, 'host.plug_on_delay') | tojson }}, plug_help: {{ t(request, 'host.plug_help') | tojson }},
     wol_relay: {{ t(request, 'host.wol_relay') | tojson }}, wol_relay_help: {{ t(request, 'host.wol_relay_help') | tojson }},
   },
 };
@@ -951,10 +955,13 @@ function chk(label, f, value, col = 'col-12') {
 }
 
 function stateBadge(hostId) {
-  const st = (INV.states[hostId] || {}).state || 'unknown';
+  const info = INV.states[hostId] || {};
+  const st = info.state || 'unknown';
+  const hold = info.hold ? ` title="${escHtml(HT.hold + ': ' + (HT.holds[info.hold.split(':')[0]] || info.hold))}"` : '';
   const cls = {up: 'bg-success', sleeping: 'bg-secondary', waking: 'bg-warning text-dark', stopping: 'bg-secondary',
                draining: 'bg-info text-dark', wake_failed: 'bg-danger', unknown: 'bg-secondary'}[st] || 'bg-secondary';
-  return `<span class="badge ${cls}" data-host-state>${escHtml(HT.states[st] || st)}</span>`;
+  return `<span class="badge ${cls}" data-host-state${hold}>${escHtml(HT.states[st] || st)}</span>`
+    + (info.hold && st === 'up' ? `<span class="small text-muted" data-host-hold>${escHtml(HT.holds[info.hold.split(':')[0]] || info.hold)}${info.hold.includes(':') ? ' (' + escHtml(info.hold.split(':')[1]) + ')' : ''}</span>` : '');
 }
 
 function hostCard(h, isNew) {
@@ -979,6 +986,7 @@ function hostCard(h, isNew) {
       <span class="ms-auto d-flex flex-wrap gap-1">
         ${(isNew || external) ? '' : `
         <button type="button" class="btn btn-sm btn-outline-info py-0" onclick="hostTest(this)"><i class="bi bi-activity me-1"></i>${L.test}</button>
+        <button type="button" class="btn btn-sm btn-outline-secondary py-0" onclick="hostLog(this)"><i class="bi bi-journal-text me-1"></i>${L.log}</button>
         <button type="button" class="btn btn-sm btn-outline-success py-0" onclick="hostWake(this)"><i class="bi bi-power me-1"></i>${L.wake}</button>
         <button type="button" class="btn btn-sm btn-outline-warning py-0" onclick="hostShutdown(this)"><i class="bi bi-moon me-1"></i>${L.shutdown}</button>`}
         <button type="button" class="btn btn-sm btn-outline-danger py-0" title="${L.remove}" aria-label="${L.remove}" onclick="removeHost(this)"><i class="bi bi-x"></i></button>
@@ -1020,6 +1028,14 @@ function hostCard(h, isNew) {
         ${fld(L.ssh_key_path, 'ssh_key_path', h.ssh_key_path, {placeholder: '/app/data/host_power/id_ed25519'})}
         <div class="col-12 small text-body-secondary">${L.ssh_alias_help}</div>
         ${fld(L.ssh_cmd, 'ssh_shutdown_cmd', h.ssh_shutdown_cmd, {col: 'col-12 col-md-6'})}
+        <div class="col-12"><hr class="my-1"><strong class="small">${L.plug}</strong></div>
+        ${chk(L.plug_enabled, 'plug_enabled', h.plug_enabled)}
+        ${fld(L.plug_url, 'plug_ha_url', h.plug_ha_url, {placeholder: 'http://homeassistant.local:8123'})}
+        ${fld(L.plug_entity, 'plug_entity_id', h.plug_entity_id, {placeholder: 'switch.n11_m10'})}
+        ${fld(L.plug_token, 'plug_token', '', {type: 'password', placeholder: h.plug_token_set ? L.plug_token_keep : ''})}
+        ${fld(L.plug_off_delay, 'plug_off_delay_s', h.plug_off_delay_s, {type: 'number', min: 1})}
+        ${fld(L.plug_on_delay, 'plug_on_delay_s', h.plug_on_delay_s, {type: 'number', min: 1})}
+        <div class="col-12 small text-body-secondary">${L.plug_help}</div>
       </div>
     </details>`}`;
   el.addEventListener('input', e => {
@@ -1050,7 +1066,8 @@ function addHost() {
   if (!c.querySelector('.host-card')) c.innerHTML = '';
   const card = hostCard({id: '', name: '', os_ip: '', notes: '', bmc_type: 'redfish', shutdown_method: 'none',
     wake_method: 'none', power_mgmt_enabled: false, power_protected: false, wol_port: 9, ssh_port: 22,
-    ssh_shutdown_cmd: 'sudo -n systemctl poweroff', boot_timeout_s: 900, min_uptime_s: 600}, true);
+    ssh_shutdown_cmd: 'sudo -n systemctl poweroff', boot_timeout_s: 900, min_uptime_s: 600,
+    plug_off_delay_s: 180, plug_on_delay_s: 30}, true);
   c.appendChild(card);
   card.querySelector('[data-hf="name"]').focus();
   refreshHostSelects();
@@ -1073,6 +1090,7 @@ function hostCardData(card) {
     h[inp.dataset.hf] = inp.type === 'checkbox' ? inp.checked : inp.value;
   });
   if (h.bmc_password === '') delete h.bmc_password;
+  if (h.plug_token === '') delete h.plug_token;
   if (card.dataset.hostId === EXTERNAL_HOST) { h.id = EXTERNAL_HOST; h.name = h.name || 'External endpoints'; }
   return h;
 }
@@ -1127,6 +1145,19 @@ async function hostTest(btn) {
   out.className = 'host-test-result small mt-1';
   out.innerHTML = data.checks.map(c =>
     `<div class="${c.ok ? 'text-success' : 'text-danger'}"><i class="bi bi-${c.ok ? 'check-circle' : 'x-circle'} me-1"></i>${escHtml(c.check)}: ${escHtml(c.detail)}</div>`).join('');
+}
+
+async function hostLog(btn) {
+  const card = btn.closest('.host-card');
+  const out = card.querySelector('.host-test-result');
+  const r = await fetch(`/api/hosts/${encodeURIComponent(card.dataset.hostId)}/events?limit=30`);
+  const ev = r.ok ? await r.json() : [];
+  out.className = 'host-test-result small mt-1';
+  out.innerHTML = ev.length ? `<table class="table table-sm table-borderless mb-0"><tbody>` + ev.map(e =>
+    `<tr><td class="text-nowrap text-muted">${escHtml(new Date(e.created_at).toLocaleString())}</td>
+     <td>${escHtml(e.action)}</td><td>${escHtml(e.method || '')}</td><td>${escHtml(e.trigger)}</td>
+     <td>${escHtml(e.result)}</td><td>${escHtml(e.detail || '')}</td></tr>`).join('') + `</tbody></table>`
+    : escHtml(HT.noLog);
 }
 
 async function hostWake(btn) {
@@ -1301,7 +1332,7 @@ function collectInventory() {
     h.id = h.id || slugify(h.name);
     return h;
   });
-  return {hosts, instances: collectInstances()};
+  return {hosts, instances: collectInstances(), base_version: INV.version || ''};
 }
 
 document.addEventListener('DOMContentLoaded', () => {

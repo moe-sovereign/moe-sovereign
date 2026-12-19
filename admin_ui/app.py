@@ -3372,7 +3372,7 @@ async def _host_states(host_ids: list) -> dict:
             raw = await redis_cli.get(f"moe:host_state:{hid}")
             if raw:
                 data = json.loads(raw)
-                states[hid] = {"state": data.get("state", "unknown"), "since": data.get("since")}
+                states[hid] = {"state": data.get("state", "unknown"), "since": data.get("since"), "hold": data.get("hold", "")}
         except Exception:
             pass
     return states
@@ -3457,6 +3457,14 @@ async def api_host_test(host_id: str):
         db.decrypt_api_key(host.get("bmc_password_enc", "")),
         key_path=ctl.key_path, known_hosts=ctl.known_hosts, tcp_probe=_hc._tcp_probe,
         relay=await ctl.relay_for(host))
+    if host.get("plug_enabled"):
+        from services import ha_plug as _plug
+        try:
+            state = await _plug.get_state(*ctl._plug_args(host))
+            checks.append({"check": "socket", "ok": state in ("on", "off"),
+                           "detail": f"Home Assistant: switch is {state}"})
+        except _plug.PlugError as exc:
+            checks.append({"check": "socket", "ok": False, "detail": str(exc)})
     return {"checks": checks}
 
 

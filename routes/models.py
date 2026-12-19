@@ -270,12 +270,21 @@ async def get_model(model_id: str, raw_request: Request):
     }})
 
 
+async def _node_hidden(node: str) -> bool:
+    """Offline host without "shut down when idle / start on demand": not offered at all."""
+    from services import host_wake
+    import state as _state
+    redis_cli = getattr(_state, "redis_client", None)
+    return (await host_wake.node_state(redis_cli, node) in host_wake.ASLEEP_STATES
+            and not await host_wake.node_power_managed(redis_cli, node))
+
+
 async def _asleep_cached_models(node: str) -> list:
     """Last known model names of a node whose host is powered down; [] otherwise."""
     from services import host_wake
     import state as _state
     redis_cli = getattr(_state, "redis_client", None)
-    if await host_wake.node_state(redis_cli, node) not in host_wake.ASLEEP_STATES:
+    if not await host_wake.is_wakeable(redis_cli, node):
         return []
     return await host_wake.cached_models(redis_cli, node) or []
 
@@ -380,6 +389,8 @@ async def list_models(raw_request: Request):
         for entry in allowed_endpoints:
             model_n, _, node = entry.partition("@")
             if not model_n:
+                continue
+            if node and await _node_hidden(node):
                 continue
             if model_n == "*":
                 if node not in URL_MAP:

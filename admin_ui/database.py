@@ -507,6 +507,12 @@ CREATE TABLE IF NOT EXISTS inference_hosts (
     idle_keepalive_s    INTEGER,
     boot_timeout_s      INTEGER NOT NULL DEFAULT 900,
     min_uptime_s        INTEGER NOT NULL DEFAULT 600,
+    plug_enabled        BOOLEAN NOT NULL DEFAULT FALSE,
+    plug_ha_url         TEXT NOT NULL DEFAULT '',
+    plug_entity_id      TEXT NOT NULL DEFAULT '',
+    plug_token_enc      TEXT NOT NULL DEFAULT '',
+    plug_off_delay_s    INTEGER NOT NULL DEFAULT 180,
+    plug_on_delay_s     INTEGER NOT NULL DEFAULT 30,
     sort_order          INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS inference_instances (
@@ -522,6 +528,12 @@ CREATE TABLE IF NOT EXISTS inference_instances (
     settings            JSONB NOT NULL DEFAULT '{}'::jsonb
 );
 ALTER TABLE inference_hosts ADD COLUMN IF NOT EXISTS ssh_host_alias TEXT NOT NULL DEFAULT '';
+ALTER TABLE inference_hosts ADD COLUMN IF NOT EXISTS plug_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE inference_hosts ADD COLUMN IF NOT EXISTS plug_ha_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE inference_hosts ADD COLUMN IF NOT EXISTS plug_entity_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE inference_hosts ADD COLUMN IF NOT EXISTS plug_token_enc TEXT NOT NULL DEFAULT '';
+ALTER TABLE inference_hosts ADD COLUMN IF NOT EXISTS plug_off_delay_s INTEGER NOT NULL DEFAULT 180;
+ALTER TABLE inference_hosts ADD COLUMN IF NOT EXISTS plug_on_delay_s INTEGER NOT NULL DEFAULT 30;
 ALTER TABLE inference_hosts ADD COLUMN IF NOT EXISTS ssh_key_path  TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_inference_instances_host ON inference_instances(host_id);
 -- Last known model list per instance, so models of a sleeping host stay visible.
@@ -3151,7 +3163,8 @@ HOST_COLUMNS = (
     "bmc_password_enc", "bmc_tls_verify", "wol_mac", "wol_broadcast", "wol_port",
     "wol_relay", "ssh_user", "ssh_host_alias", "ssh_key_path", "ssh_port", "ssh_shutdown_cmd", "shutdown_method", "wake_method",
     "power_mgmt_enabled", "power_protected", "idle_keepalive_s", "boot_timeout_s",
-    "min_uptime_s",
+    "min_uptime_s", "plug_enabled", "plug_ha_url", "plug_entity_id", "plug_token_enc",
+    "plug_off_delay_s", "plug_on_delay_s",
 )
 
 

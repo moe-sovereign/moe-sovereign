@@ -29,9 +29,6 @@ SHUTDOWN_METHODS = ("none", "ssh", "redfish_graceful", "ipmi_soft")
 WAKE_METHODS = ("none", "redfish", "ipmi", "wol")
 BMC_TYPES = ("redfish", "ipmi")
 
-# Unmeasured hosts keep a conservative default; N07-M10 (G431-MM0, 4x M10) needed ~122 s from the
-# Redfish "On" command to a reachable SSH port (firmware 73 s + loader 12 s + kernel/userspace 18 s).
-# Set a per-host value of roughly 3x the measured time once a host has been cycled.
 DEFAULT_BOOT_TIMEOUT_S = 900
 DEFAULT_MIN_UPTIME_S = 600
 DEFAULT_SSH_SHUTDOWN_CMD = "sudo -n systemctl poweroff"
@@ -51,13 +48,19 @@ _LEGACY_COLUMN_KEYS = frozenset({"name", "url", "token"})
 PROJECTION_ONLY_KEYS = frozenset({"host", "idle_keepalive_s"})
 
 # Secrets and network identifiers: never leave the authenticated admin API.
-_HOST_SECRET_KEYS = frozenset({"bmc_password_enc", "bmc_password"})
+_HOST_SECRET_KEYS = frozenset({"bmc_password_enc", "bmc_password", "plug_token_enc", "plug_token"})
 _HOST_NETWORK_KEYS = frozenset(
-    {"os_ip", "bmc_ip", "bmc_mac", "wol_mac", "wol_broadcast", "ssh_user", "bmc_user", "wol_relay", "ssh_host_alias", "ssh_key_path"}
+    {"os_ip", "bmc_ip", "bmc_mac", "wol_mac", "wol_broadcast", "ssh_user", "bmc_user", "wol_relay", "ssh_host_alias", "ssh_key_path",
+     "plug_ha_url", "plug_entity_id"}
 )
 
 
 # ─── Construction ────────────────────────────────────────────────────────────
+
+DEFAULT_PLUG_OFF_DELAY_S = 180  # buffer after the host first stops answering before the socket is cut
+DEFAULT_PLUG_ON_DELAY_S = 30    # wait after the socket is on until the NIC/BIOS is up and WoL can be sent
+PLUG_ENTITY_RE = re.compile(r"^switch\.[a-z0-9_]{1,80}$")
+
 
 def new_host(**overrides: Any) -> dict:
     """Return a host record with all defaults; power management starts off."""
@@ -88,6 +91,13 @@ def new_host(**overrides: Any) -> dict:
         "idle_keepalive_s": None,
         "boot_timeout_s": DEFAULT_BOOT_TIMEOUT_S,
         "min_uptime_s": DEFAULT_MIN_UPTIME_S,
+        # Switched socket (Home Assistant): cuts the power after a clean shutdown, restores it first on wake.
+        "plug_enabled": False,
+        "plug_ha_url": "",
+        "plug_entity_id": "",
+        "plug_token_enc": "",
+        "plug_off_delay_s": DEFAULT_PLUG_OFF_DELAY_S,
+        "plug_on_delay_s": DEFAULT_PLUG_ON_DELAY_S,
     }
     host.update(overrides)
     return host
@@ -336,6 +346,19 @@ def validate_inventory(hosts: list[dict], instances: list[dict]) -> list[str]:
                 errors.append(f"{label}: wol_relay '{relay}' is not a defined host")
             elif not (relay_host.get("ssh_user") or relay_host.get("ssh_host_alias")):
                 errors.append(f"{label}: wol_relay host '{relay}' needs an ssh_user or ssh_host_alias")
+        if h.get("plug_enabled"):
+            url = (h.get("plug_ha_url") or "").strip()
+            if not re.match(r"^https?://[^\s/]+(/[^\s]*)?$", url):
+                errors.append(f"{label}: switched socket needs a Home Assistant URL (http:// or https://)")
+            if not PLUG_ENTITY_RE.match(h.get("plug_entity_id") or ""):
+                errors.append(f"{label}: switched socket entity must be a switch.* entity id")
+            if not h.get("plug_token_enc"):
+                errors.append(f"{label}: switched socket needs a Home Assistant token")
+            if shutdown == "none":
+                errors.append(f"{label}: switched socket needs a shutdown_method (the socket is cut only after a clean shutdown)")
+            for key in ("plug_off_delay_s", "plug_on_delay_s"):
+                if not _positive_int(h.get(key)):
+                    errors.append(f"{label}: {key} must be a positive integer")
         if h.get("power_mgmt_enabled"):
             if shutdown == "none":
                 errors.append(f"{label}: power management needs a shutdown_method")
@@ -390,6 +413,7 @@ def host_admin_view(host: dict) -> dict:
     """Host as shown in the authenticated admin UI: secrets replaced by a flag."""
     view = {k: v for k, v in host.items() if k not in _HOST_SECRET_KEYS}
     view["bmc_password_set"] = bool(host.get("bmc_password_enc"))
+    view["plug_token_set"] = bool(host.get("plug_token_enc"))
     return view
 
 
@@ -448,13 +472,19 @@ def coerce_host(raw: dict, existing: Optional[dict] = None, *, encrypt=None) -> 
         value = raw.get(key, default)
         if isinstance(default, bool):
             host[key] = coerce_bool(value)
-        elif key in ("wol_port", "ssh_port", "boot_timeout_s", "min_uptime_s"):
+        elif key in ("wol_port", "ssh_port", "boot_timeout_s", "min_uptime_s", "plug_off_delay_s", "plug_on_delay_s"):
             host[key] = coerce_int(value, default)
         elif key == "idle_keepalive_s":
             host[key] = coerce_int(value, None)
         else:
             host[key] = (str(value).strip() if value is not None else "")
     host["id"] = host["id"].lower() or slugify(host["name"])
+    host["plug_token_enc"] = (existing or {}).get("plug_token_enc", "")
+    plug_token = (raw.get("plug_token") or "").strip()
+    if plug_token and encrypt is not None:
+        host["plug_token_enc"] = encrypt(plug_token)
+    if raw.get("plug_token_clear"):
+        host["plug_token_enc"] = ""
     host["bmc_password_enc"] = (existing or {}).get("bmc_password_enc", "")
     plaintext = (raw.get("bmc_password") or "").strip()
     if plaintext and encrypt is not None:

@@ -614,6 +614,12 @@ async def _kafka_consumer_loop() -> None:
                         # they write entities directly to Neo4j via ingest_synthesis
                         # and do not require a second extraction pass on the global judge.
                         if not _is_curator:
+                            # the extraction model may sit on a host that went to sleep since the answer
+                            from services import host_wake as _hw
+                            await _hw.wake_for_background(
+                                state.redis_client,
+                                os.getenv("GRAPH_INGEST_ENDPOINT") or os.getenv("JUDGE_ENDPOINT", ""),
+                                what="graph extraction")
                             await state.graph_manager.extract_and_ingest(
                                 payload.get("input", ""),
                                 payload.get("answer", ""),
