@@ -460,6 +460,10 @@ ENTITY_INDEX_EMBED_URL    = os.getenv("MOE_EMBED_URL", "http://moe-embed:11434")
 ENTITY_INDEX_EMBED_MODEL  = os.getenv("ENTITY_INDEX_EMBED_MODEL", "bge-m3")
 ENTITY_INDEX_MAX_DISTANCE = float(os.getenv("ENTITY_INDEX_MAX_DISTANCE", "0.40"))
 ENTITY_INDEX_SYNC_SECONDS = int(os.getenv("ENTITY_INDEX_SYNC_SECONDS", "300"))
+# Re-worded questions (services/question_cache.py): nearest question vector (cosine distance); the judge
+# confirms every candidate in the background and the confirmed wording is then served from the exact-match cache.
+QUESTION_CACHE_ENABLED      = os.getenv("QUESTION_CACHE_ENABLED", "true").lower() in ("1", "true", "yes")
+QUESTION_CACHE_MAX_DISTANCE = float(os.getenv("QUESTION_CACHE_MAX_DISTANCE", "0.30"))
 AGENT_INGEST_JUDGE        = os.getenv("AGENT_INGEST_JUDGE", "true").lower() in ("1", "true", "yes")
 
 # =============================================================================

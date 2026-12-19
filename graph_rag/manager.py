@@ -32,6 +32,17 @@ from config import (
 
 logger = logging.getLogger("MOE-SOVEREIGN.GraphRAG")
 
+# Relations with exactly one current value per subject; a newer value closes the older edge.
+from graph_rag.names import tenant_entity_name  # noqa: E402
+
+SINGLE_VALUED_RELATIONS = frozenset({"HAS_VERSION"})
+
+
+def version_tuple(text: str) -> tuple:
+    """Numeric parts of a version string ("v3.7.11" -> (3, 7, 11)); () when it has no digits."""
+    return tuple(int(n) for n in re.findall(r"\d+", str(text))[:6])
+
+
 # Relation pairs that are logically contradictory (subject → rel → object).
 # If (A)-[TREATS]->(B) exists and a new triple (A)-[CAUSES]->(B) arrives → conflict.
 _CONTRADICTORY_PAIRS: Dict[str, List[str]] = {
@@ -1040,6 +1051,42 @@ class GraphRAGManager:
                 return f"({s_name})-[{contra}]->({o_name}) exists, conflicts with [{rel_type}]"
         return None
 
+    async def _supersede_single_valued(self, session, subject: str, rel_type: str, obj: str) -> int:
+        """Close earlier automatically extracted facts of a one-value relation (e.g. HAS_VERSION).
+
+        A project has one current version: when a newer value is recorded the older edge gets
+        ``valid_to`` (retrieval skips edges that have it).  A value that is *older* than the
+        current one is stored as history instead, so a question about an old release cannot
+        displace the latest version.  Curated or verified edges are never closed.
+        """
+        result = await session.run(
+            f"MATCH (a:Entity {{name: $s}})-[r:{rel_type}]->(x:Entity) "
+            "WHERE r.valid_to IS NULL AND x.name <> $o AND coalesce(r.verified, false) = false "
+            "AND r.source = 'extracted' RETURN x.name AS name",
+            {"s": subject, "o": obj},
+        )
+        current = [row["name"] async for row in result]
+        if not current:
+            return 0
+        new_v = version_tuple(obj)
+        newer_exists = bool(new_v) and any(version_tuple(c) > new_v for c in current if version_tuple(c))
+        if newer_exists:
+            # history only: the stored current version is newer than this one
+            await session.run(
+                f"MATCH (a:Entity {{name: $s}})-[r:{rel_type}]->(b:Entity {{name: $o}}) "
+                "SET r.valid_to = timestamp(), r.superseded_by = $by",
+                {"s": subject, "o": obj, "by": max(current, key=version_tuple)},
+            )
+            return 0
+        await session.run(
+            f"MATCH (a:Entity {{name: $s}})-[r:{rel_type}]->(x:Entity) "
+            "WHERE r.valid_to IS NULL AND x.name <> $o AND coalesce(r.verified, false) = false "
+            "AND r.source = 'extracted' SET r.valid_to = timestamp(), r.superseded_by = $o",
+            {"s": subject, "o": obj},
+        )
+        logger.info("GraphRAG: %s %s %s supersedes %s", subject, rel_type, obj, current)
+        return len(current)
+
     async def extract_and_ingest(
         self,
         question: str,
@@ -1151,6 +1198,19 @@ class GraphRAGManager:
                     except Exception:
                         pass
 
+                # Entity names are globally unique in the graph. A name that another tenant already owns
+                # must not take this tenant's fact (it would hang on a node this tenant cannot see).
+                foreign: Set[str] = set()
+                if tenant_id and _incoming_names:
+                    try:
+                        _f = await session.run(
+                            "MATCH (e:Entity) WHERE e.name IN $names AND e.tenant_id IS NOT NULL "
+                            "AND e.tenant_id <> $t RETURN e.name AS name",
+                            {"names": list(_incoming_names), "t": tenant_id})
+                        foreign = {r["name"] async for r in _f}
+                    except Exception:
+                        pass
+
                 for triple in triples[:8]:
                     # A missing type is not a reason to drop an otherwise usable fact.
                     triple.setdefault("s_type", "Concept")
@@ -1170,6 +1230,10 @@ class GraphRAGManager:
                     # caused by minor spelling differences across knowledge sources.
                     s_name = _fuzzy_resolve_entity_name(s_name, _known_entity_names) or s_name
                     o_name = _fuzzy_resolve_entity_name(o_name, _known_entity_names) or o_name
+                    if s_name in foreign:
+                        s_name = tenant_entity_name(s_name, tenant_id)
+                    if o_name in foreign:
+                        o_name = tenant_entity_name(o_name, tenant_id)
 
                     # Conflict check before saving
                     conflict = await self._check_conflict(session, s_name, rel_type, o_name)
@@ -1234,6 +1298,7 @@ class GraphRAGManager:
                             r.source_ref         = $source_ref,
                             r.confidence         = $confidence,
                             r.valid_from         = timestamp()
+                        REMOVE r.valid_to, r.superseded_by
                         RETURN r.version AS v, r.prev_confidence AS pc,
                                r.prev_source_model AS prev_model
                         """,
@@ -1292,6 +1357,8 @@ class GraphRAGManager:
                                 f"⚖️ Graph conflict logged: ({s_name})-[{rel_type}]->({o_name})"
                                 f" conf {_prev_conf:.2f}→{confidence:.2f} v{_ver}"
                             )
+                    if rel_type in SINGLE_VALUED_RELATIONS:
+                        await self._supersede_single_valued(session, s_name, rel_type, o_name)
                     ingested += 1
 
             _count_ingest("store", "ok" if ingested else "empty")

@@ -9,6 +9,8 @@ import re
 from datetime import datetime, timezone
 from typing import List
 
+from graph_rag.names import plain_entity_name
+
 MAX_HOPS = 3
 MAX_SEEDS = 10
 FACTS_PER_HOP = 20
@@ -42,6 +44,17 @@ RETURN startNode(r).name AS subject, type(r) AS relation, endNode(r).name AS obj
 ORDER BY coalesce(r.verified, false) DESC, coalesce(r.confidence, 0) DESC, subject, object
 LIMIT $limit
 """
+
+
+TIME_CRITICAL_RELATIONS = frozenset({"HAS_VERSION"})
+OUTDATED_AFTER_DAYS = 30
+
+
+def _age_days(day: str) -> int:
+    try:
+        return (datetime.now(timezone.utc).date() - datetime.fromisoformat(day).date()).days
+    except ValueError:
+        return 0
 
 
 def _recorded_on(valid_from) -> str:
@@ -93,9 +106,12 @@ async def chain_facts(driver, terms: List[str], tenants: List[str], max_facts: i
             frontier = []
             async for row in result:
                 fact = {k: row[k] for k in ("subject", "relation", "object", "source")}
+                fact["subject"], fact["object"] = plain_entity_name(fact["subject"]), plain_entity_name(fact["object"])
                 recorded = _recorded_on(row.get("valid_from"))
                 if recorded:  # "latest" is only true as of the day the fact was recorded
                     fact["recorded"] = recorded
+                    if row["relation"] in TIME_CRITICAL_RELATIONS and _age_days(recorded) > OUTDATED_AFTER_DAYS:
+                        fact["may_be_outdated"] = True
                 if row.get("source_ref"):
                     fact["from"] = row["source_ref"]
                 key = (fact["subject"], fact["relation"], fact["object"])

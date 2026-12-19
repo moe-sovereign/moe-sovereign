@@ -13,7 +13,8 @@ from config import API_TYPE_MAP, INFERENCE_DEFAULT_TIMEOUT, TIMEOUT_MAP, TOKEN_M
 from services.routing import _resolve_template_selection
 from services.rate_limiter import throttle
 from services.inference import _audit_create, _audit_complete
-from services.pipeline.native_context import enrich_native_messages
+from metrics import PROM_NATIVE_UNKNOWN
+from services.pipeline.native_context import enrich_native_messages, has_reference, looks_unknown, recheck_payload
 from services.pipeline.native_writeback import NativeWriteback
 from services.pipeline.upstream_errors import map_native_upstream_error
 from services.sovereignty import EgressDenied, assert_egress_allowed, resolve_local_only
@@ -96,6 +97,36 @@ def _shared_responses_state(body: dict) -> bool:
     return False
 
 
+async def _recheck_unknown(client, url: str, headers: dict, payload: dict, parsed: dict, usage: dict):
+    """Ask once more when a short non-streamed answer gives up although facts were attached.
+
+    Returns (raw bytes, parsed response) of the second answer, or None to keep the first one.
+    A streamed answer cannot be taken back once the client has seen it, so only the non-streaming
+    path retries; the streaming path just counts the case.
+    """
+    choice = (parsed.get("choices") or [{}])[0]
+    message = choice.get("message") or {}
+    answer = message.get("content") or ""
+    if message.get("tool_calls") or choice.get("finish_reason") != "stop" or not looks_unknown(answer):
+        return None
+    PROM_NATIVE_UNKNOWN.labels(action="retried").inc()
+    try:
+        r = await client.post(url, headers=headers, json=recheck_payload(payload, answer))
+        r.raise_for_status()
+        second = r.json()
+    except (httpx.HTTPError, ValueError):
+        PROM_NATIVE_UNKNOWN.labels(action="unchanged").inc()
+        return None
+    new = ((second.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    if not new.strip() or looks_unknown(new):
+        PROM_NATIVE_UNKNOWN.labels(action="unchanged").inc()
+        return None
+    PROM_NATIVE_UNKNOWN.labels(action="improved").inc()
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        usage[key] = int(usage.get(key) or 0) + int((second.get("usage") or {}).get(key) or 0)
+    return r.content, second
+
+
 async def forward_native(request, body: dict, endpoint: dict, user_ctx: dict, permissions: dict,
                          request_id: str, session_id: str | None, *, api: str = "openai"):
     mode = user_ctx["native_context_mode"]
@@ -126,6 +157,7 @@ async def forward_native(request, body: dict, endpoint: dict, user_ctx: dict, pe
         body = await enrich_native_messages(body, model=endpoint["model"], user_id=user_id,
                                             permissions=permissions, api=api, trace_id=request_id)
         await _record_stage(request_id, "tool_model_call", "started", endpoint["model"])
+    facts_attached = mode == "enriched" and has_reference(body)
     payload = {**body, "model": endpoint["model"]}
     for field in ("no_cache", "max_agentic_rounds"):
         payload.pop(field, None)
@@ -174,6 +206,8 @@ async def forward_native(request, body: dict, endpoint: dict, user_ctx: dict, pe
         await stack.aclose()
         if mode == "enriched":
             await _record_stage(request_id, "tool_model_call", "done")
+        if facts_attached and payload.get("stream") and writeback and looks_unknown(writeback.answer()):
+            PROM_NATIVE_UNKNOWN.labels(action="streaming").inc()
         if writeback:
             writeback.store(chat_id=request_id, model=endpoint["model"], session_id=session_id or "",
                             api_key_id=key_id)
@@ -226,9 +260,14 @@ async def forward_native(request, body: dict, endpoint: dict, user_ctx: dict, pe
             stream_owns_cleanup = True
             return response
         data = await upstream.aread()
-        usage.update(upstream.json().get("usage") or {})
+        parsed = upstream.json()
+        usage.update(parsed.get("usage") or {})
+        if facts_attached and api == "openai":
+            retry = await _recheck_unknown(client, url, headers, payload, parsed, usage)
+            if retry is not None:
+                data, parsed = retry
         if writeback:
-            writeback.feed_response(upstream.json())
+            writeback.feed_response(parsed)
         status = "ok"
         return Response(data, status_code=upstream.status_code, media_type="application/json", headers=response_headers)
     except (httpx.HTTPError, json.JSONDecodeError) as exc:

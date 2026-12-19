@@ -457,6 +457,12 @@ import state as _state_ref
 _state_ref.cache_collection = cache_collection
 _state_ref.route_collection = route_collection
 _state_ref.agent_cache_collection = agent_cache_collection
+if not _EDGE_MODE:
+    try:
+        _state_ref.question_collection = chroma_client.get_or_create_collection(
+            "moe_agent_questions", metadata={"hnsw:space": "cosine"}, embedding_function=None)
+    except Exception as _exc:  # optional index
+        logging.getLogger("MOE-SOVEREIGN").warning("question index unavailable: %s", type(_exc).__name__)
 
 # MODES, _MODEL_ID_TO_MODE imported from config.py
 from config import MODES, _MODEL_ID_TO_MODE

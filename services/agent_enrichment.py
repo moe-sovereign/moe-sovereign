@@ -50,6 +50,9 @@ from config import (
 )
 from graph_rag.chains import chain_facts, identifiers
 from metrics import PROM_AGENT_CACHE, PROM_AGENT_INGEST, PROM_AGENT_WRITEBACK
+import state
+from graph_rag.chains import identifiers
+from services import question_cache
 from services.helpers import _entry_is_fresh
 from services.kafka import _kafka_publish
 from services.async_utils import run_sync_daemon
@@ -873,6 +876,11 @@ async def _agent_cache_lookup_impl(query: str, scope: str, redis_client, collect
 
     if collection is None:
         return None
+    candidate = await question_cache.find(
+        getattr(state, "question_collection", None), collection, scope, query,
+        min_confidence=AGENT_CACHE_MIN_CONF, fresh=lambda ts: _entry_is_fresh(ts, AGENT_CACHE_TTL_DAYS))
+    if candidate:
+        _spawn_alias_check(scope, query, candidate, redis_client)
     res = await run_sync_daemon(
         collection.query,
         query_texts=[query],
@@ -897,6 +905,34 @@ async def _agent_cache_lookup_impl(query: str, scope: str, redis_client, collect
         break  # only the nearest non-flagged neighbour is considered — matches
                # the interactive cache_lookup_node behaviour.
     return None
+
+
+_alias_tasks: set = set()
+
+
+def _spawn_alias_check(scope: str, query: str, candidate: dict, redis_client) -> None:
+    """Let the judge decide in the background whether a re-worded question may share a cached answer."""
+    task = asyncio.create_task(_confirm_alias(scope, query, candidate, redis_client))
+    _alias_tasks.add(task)
+    task.add_done_callback(_alias_tasks.discard)
+
+
+async def _confirm_alias(scope: str, query: str, candidate: dict, redis_client) -> None:
+    """On SAME the new wording becomes an exact-match (L0) entry of the cached answer; anything else changes nothing."""
+    if redis_client is None:
+        return
+    tried = f"moe:agent:alias_tried:{_l0_key(scope, query).rsplit(':', 1)[1]}"
+    try:
+        if not await redis_client.set(tried, "1", nx=True, ex=3600):
+            return   # this wording was already judged within the last hour
+        from services.inference import ainvoke_judge_llm
+        reply = await ainvoke_judge_llm(question_cache.same_prompt(query, candidate["question"]))
+        verdict = question_cache.parse_verdict(getattr(reply, "content", ""))
+        PROM_AGENT_CACHE.labels(path="alias", result={True: "confirmed", False: "rejected", None: "unscored"}[verdict]).inc()
+        if verdict:
+            await redis_client.setex(_l0_key(scope, query), AGENT_CACHE_L0_TTL, candidate["answer"])
+    except Exception as exc:  # noqa: BLE001 - background optimisation, never visible to the client
+        logger.debug("agent alias check failed: %s", type(exc).__name__)
 
 
 async def agent_graph_context(
@@ -1026,8 +1062,9 @@ async def agent_writeback(
             or _NON_ANSWER.match(answer)):
         PROM_AGENT_WRITEBACK.labels(path=path_label, result="skipped").inc()
         return None
-    # Short answers can still be a fact for the graph; only the cache needs a longer text.
-    cacheable = len(answer) > CACHE_MIN_RESPONSE_LEN
+    # Short chat replies are not worth caching, but a short fact answer that names something ("loki is v3.7.11")
+    # is exactly what a repeated question wants back; the judge still has to approve it before it is served.
+    cacheable = len(answer) > CACHE_MIN_RESPONSE_LEN or bool(identifiers(f"{query}\n{answer}"))
 
     doc_id = hashlib.sha256(answer.encode()).hexdigest()[:32]
     metadata = {
@@ -1051,6 +1088,15 @@ async def agent_writeback(
             logger.warning("agent_writeback: L1 upsert failed: %s", e)
             PROM_AGENT_WRITEBACK.labels(path=path_label, result="error").inc()
             return None
+
+    if cacheable:
+        await question_cache.remember(getattr(state, "question_collection", None), scope, query, doc_id)
+
+    if not cacheable and not evidence and not identifiers(f"{query}\n{answer}"):
+        # A short chat reply without a name, number or tool output holds nothing worth an extraction call.
+        PROM_AGENT_INGEST.labels(stage="publish", result="skipped").inc()
+        PROM_AGENT_WRITEBACK.labels(path=path_label, result="skipped").inc()
+        return None
 
     knowledge_type = "procedural" if any(kw in answer for kw in _PROC_MARKERS) else "factual"
     ingest_payload = {

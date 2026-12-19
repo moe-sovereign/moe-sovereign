@@ -113,12 +113,12 @@ SHORT = "Die neueste Version ist v0.14.1, veröffentlicht am 17. Dezember."  # 6
 
 
 @pytest.mark.asyncio
-async def test_short_fact_goes_to_the_graph_but_not_the_cache():
+async def test_short_fact_with_a_name_goes_to_the_graph_and_the_cache():
     collection, kafka = MagicMock(), AsyncMock(return_value=True)
     with patch.object(agent_enrichment, "_kafka_publish", kafka), patch.object(agent_enrichment, "AGENT_INGEST_JUDGE", True):
         await agent_writeback("Welche Version?", SHORT, "s", "user:u", "u", "m", "sess", None, collection,
                               evidence="tag_name: v0.14.1")
-    collection.upsert.assert_not_called()
+    collection.upsert.assert_called_once()   # the answer names something: worth serving again
     sent = kafka.await_args.args[1]
     assert sent["answer"] == SHORT and sent["evidence"] == "tag_name: v0.14.1"
 
@@ -185,3 +185,41 @@ def test_project_names_come_from_paths_only():
     from graph_rag.chains import project_names
     assert project_names(["caddyserver/caddy", "Korvath-7497", "ollama/ollama", "ollama/ollama"]) == ["caddy", "ollama"]
     assert project_names(["a/bc"]) == []
+
+
+@pytest.mark.asyncio
+async def test_short_chat_reply_without_names_is_not_extracted(monkeypatch):
+    from services import agent_enrichment as ae
+    published = []
+
+    async def pub(topic, payload):
+        published.append(payload)
+        return True
+    monkeypatch.setattr(ae, "_kafka_publish", pub)
+
+    class Coll:
+        def upsert(self, **kw):
+            pass
+    await ae.agent_writeback("hallo wie gehts", "Gut, danke der Nachfrage, und dir so, mein Freund?", "s", "user:u", "u", "m", "sid", None, Coll())
+    await ae.agent_writeback("latest etcd", "etcd v3.7.5 is the latest release, noted today.", "s", "user:u", "u", "m", "sid", None, Coll())
+    assert len(published) == 1 and "etcd" in published[0]["input"]
+
+
+@pytest.mark.asyncio
+async def test_short_fact_answer_with_a_name_is_cached_but_plain_chat_is_not(monkeypatch):
+    from services import agent_enrichment as ae
+
+    async def pub(topic, payload):
+        return True
+    monkeypatch.setattr(ae, "_kafka_publish", pub)
+    monkeypatch.setattr(ae, "AGENT_INGEST_JUDGE", False)
+    stored = []
+
+    class Coll:
+        def upsert(self, **kw):
+            stored.append(kw["documents"][0])
+    fact = "Die neueste Release-Version von grafana/loki ist v3.7.11, veröffentlicht am 27. November."
+    assert len(fact) < 150
+    await ae.agent_writeback("latest grafana/loki release", fact, "s", "user:u", "u", "m", "sid", None, Coll())
+    await ae.agent_writeback("wie gehts", "Gut, danke der Nachfrage, und dir so, mein Freund?", "s", "user:u", "u", "m", "sid", None, Coll())
+    assert stored == [fact]
