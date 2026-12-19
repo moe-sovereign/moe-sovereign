@@ -438,7 +438,7 @@ async def _poll_and_record_gpu_history() -> None:
 async def lifespan(app: FastAPI):
     await db.init_db()
     await db.seed_initial_admin()
-    logger.info(f"User DB initialized: {db.DB_PATH}")
+    logger.info("User DB initialized: %s", _re.sub(r"://[^@/]*@", "://***@", str(db.DB_PATH)))
     # Migrate expert templates from .env to database (one-time) and populate cache
     await refresh_expert_templates_cache()
     asyncio.create_task(_budget_alert_loop())
