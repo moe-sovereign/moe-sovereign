@@ -344,6 +344,10 @@ ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS dynamic_routing    BOOLEAN NOT NUL
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS local_only_routing BOOLEAN NOT NULL DEFAULT FALSE;
 -- Per-key Ollama num_ctx override for native model calls (0 = use model default)
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS native_num_ctx INTEGER NOT NULL DEFAULT 0;
+-- NULL retains the historical adapter behavior for existing keys.
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS native_context_mode TEXT
+    CHECK (native_context_mode IN ('raw', 'enriched'));
+ALTER TABLE api_keys ALTER COLUMN native_context_mode SET DEFAULT 'raw';
 -- Soft-archive: key is hidden from UI but kept for audit trail (only valid when is_active=FALSE)
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS is_archived BOOLEAN NOT NULL DEFAULT FALSE;
 
@@ -1146,7 +1150,7 @@ async def create_api_key(user_id: str, label: str = "") -> tuple[str, dict]:
     key_dict = {"id": kid, "user_id": user_id, "key_prefix": key_prefix,
                 "label": label, "is_active": True, "created_at": now,
                 "last_used_at": None, "expires_at": None, "cc_profile_id": None,
-                "dynamic_routing": False, "local_only_routing": False, "native_num_ctx": 0}
+                "dynamic_routing": False, "local_only_routing": False, "native_num_ctx": 0, "native_context_mode": "raw"}
     return raw, key_dict
 
 
@@ -1156,7 +1160,7 @@ async def list_api_keys(user_id: str) -> list[dict]:
         async with conn.cursor() as cur:
             await cur.execute(
                 "SELECT id,user_id,key_prefix,label,is_active,is_archived,created_at,last_used_at,expires_at,"
-                "cc_profile_id,dynamic_routing,local_only_routing,native_num_ctx "
+                "cc_profile_id,dynamic_routing,local_only_routing,native_num_ctx,native_context_mode "
                 "FROM api_keys WHERE user_id=%s AND is_archived=FALSE ORDER BY created_at DESC",
                 (user_id,),
             )
@@ -1212,7 +1216,7 @@ async def get_active_key_hashes(user_id: str) -> list[dict]:
     async with _get_pool().connection() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
-                "SELECT id, key_hash, cc_profile_id, dynamic_routing, local_only_routing, native_num_ctx "
+                "SELECT id, key_hash, cc_profile_id, dynamic_routing, local_only_routing, native_num_ctx, native_context_mode "
                 "FROM api_keys WHERE user_id=%s AND is_active=TRUE",
                 (user_id,),
             )
@@ -1302,6 +1306,29 @@ async def set_api_key_local_only_routing(key_id: str, user_id: str, enabled: boo
     if ok:
         await sync_user_to_redis(user_id)
     return ok
+
+
+async def set_api_key_native_context_mode(key_id: str, user_id: str, mode: str) -> bool:
+    """Set the native context policy ('raw' or 'enriched') for a non-archived API key.
+
+    Args:
+        key_id: Identifier of the target API key.
+        user_id: Owner user ID scoping the update.
+        mode: Native context mode ('raw' or 'enriched').
+
+    Returns:
+        True if a matching non-archived key row was updated and synced to Valkey.
+    """
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "UPDATE api_keys SET native_context_mode=%s WHERE id=%s AND user_id=%s AND NOT is_archived",
+                (mode, key_id, user_id),
+            )
+            updated = cur.rowcount > 0
+    if updated:
+        await sync_user_to_redis(user_id)
+    return updated
 
 
 async def set_api_key_native_num_ctx(key_id: str, user_id: str, num_ctx: int) -> bool:
@@ -2044,6 +2071,7 @@ async def sync_user_to_redis(user_id: str) -> None:
                     "key_cc_profile_id":      rec.get("cc_profile_id") or "",
                     "dynamic_routing":        "1" if rec.get("dynamic_routing") else "0",
                     "local_only_routing":     "1" if rec.get("local_only_routing") else "0",
+                    "native_context_mode":    rec.get("native_context_mode") or "",
                     "native_num_ctx":         str(rec.get("native_num_ctx") or 0),
                 })
                 await r.expire(redis_key, 86400)

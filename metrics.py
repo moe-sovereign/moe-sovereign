@@ -37,6 +37,14 @@ PROM_ROUTING_BANDIT  = Counter('moe_routing_bandit_total',     'Routing-gate dec
 # error for write-back. path: anthropic | openai.
 PROM_AGENT_CACHE      = Counter('moe_agent_cache_total',       'Agent tool-path cache lookups', ['path', 'result'])
 PROM_AGENT_WRITEBACK  = Counter('moe_agent_writeback_total',   'Agent tool-path write-backs',   ['path', 'result'])
+# Agent knowledge write path, one count per outcome so a lost fact is explainable.
+# stage: publish | extract | store | judge; result: ok | empty | no_json | bad_json | error |
+# unscored | retry | dead_letter | skipped
+PROM_AGENT_INGEST     = Counter('moe_agent_ingest_total',      'Agent knowledge write-path outcomes', ['stage', 'result'])
+# backend: cache|searxng|github|arxiv|stackexchange|wikipedia|ddg; result: ok|empty|error|skipped|hit
+PROM_WEB_SEARCH       = Counter('moe_web_search_total', 'Web search backend outcomes', ['backend', 'result'])
+# action: retried | improved | unchanged | streaming (given up although facts were attached, not retried)
+PROM_NATIVE_UNKNOWN   = Counter('moe_native_unknown_answer_total', 'Native answers that gave up despite attached facts', ['action'])
 PROM_RESPONSE_TIME   = Histogram('moe_response_duration_seconds', 'Response duration',        ['mode'],
                                  buckets=[1, 2, 5, 10, 20, 30, 60, 120])
 # Nearest cache-entry cosine distance per lookup — the empirical distance

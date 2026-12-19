@@ -17,11 +17,13 @@ import re
 import time
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
+
 from typing import Any, Callable, Dict, List, Optional, Set
 
 import httpx
 from neo4j import AsyncGraphDatabase, AsyncDriver
 
+from graph_rag.chains import identifiers
 from config import (
     GRAPH_INGEST_MODEL, GRAPH_INGEST_URL, GRAPH_INGEST_TOKEN,
     GRAPHRAG_T2C_ENABLED, GRAPHRAG_T2C_TIMEOUT, GRAPHRAG_T2C_MAX_NODES,
@@ -29,6 +31,17 @@ from config import (
 )
 
 logger = logging.getLogger("MOE-SOVEREIGN.GraphRAG")
+
+# Relations with exactly one current value per subject; a newer value closes the older edge.
+from graph_rag.names import tenant_entity_name  # noqa: E402
+
+SINGLE_VALUED_RELATIONS = frozenset({"HAS_VERSION"})
+
+
+def version_tuple(text: str) -> tuple:
+    """Numeric parts of a version string ("v3.7.11" -> (3, 7, 11)); () when it has no digits."""
+    return tuple(int(n) for n in re.findall(r"\d+", str(text))[:6])
+
 
 # Relation pairs that are logically contradictory (subject → rel → object).
 # If (A)-[TREATS]->(B) exists and a new triple (A)-[CAUSES]->(B) arrives → conflict.
@@ -98,7 +111,8 @@ Types: Drug|Disease|Symptom|Treatment|Anatomy|Medical_Concept|Drug_Class|
   Action|Location|Condition|Math_Concept|Science|Concept|Language|Narrative|Person|AI_Concept
 Relations: IS_A|PART_OF|TREATS|CAUSES|INTERACTS_WITH|CONTRAINDICATES|DEFINES|
   REGULATES|USES|IMPLEMENTS|DEPENDS_ON|EXTENDS|RELATED_TO|EQUIVALENT_TO|
-  AFFECTS|RUNS|NECESSITATES_PRESENCE|DEPENDS_ON_LOCATION|ENABLES_ACTION"""
+  AFFECTS|RUNS|CONTROLS|MANUFACTURES|RESPONSIBLE_FOR|HAS_VERSION|
+  NECESSITATES_PRESENCE|DEPENDS_ON_LOCATION|ENABLES_ACTION"""
 
 _T2C_EXAMPLES = """Examples:
 Q: What laws regulate banks?
@@ -175,6 +189,12 @@ _ingest_semaphore: Optional[asyncio.Semaphore] = None
 _FUZZY_ENTITY_THRESHOLD = float(0.82)
 
 
+def _identifier_tokens(name: str) -> List[str]:
+    """Tokens that tell two similar names apart: with a digit (versions, addresses, serial
+    suffixes) or a single letter ("werk-D"/"werk-T"), order-independent."""
+    return sorted(t for t in re.findall(r"[^\W_]+", name) if len(t) == 1 or any(c.isdigit() for c in t))
+
+
 def _fuzzy_resolve_entity_name(name: str, candidates: Set[str], threshold: float = _FUZZY_ENTITY_THRESHOLD) -> str:
     """Return the canonical entity name from candidates that best matches `name`.
 
@@ -194,14 +214,24 @@ def _fuzzy_resolve_entity_name(name: str, candidates: Set[str], threshold: float
         candidates: Set of already-known entity names from Neo4j.
         threshold:  Minimum similarity ratio to accept a match (default: 0.82).
 
+    Names whose numbers or identifiers differ are never merged, however similar the
+    rest is: "192.168.1.10"/"192.168.1.11" or "qwen3.6"/"qwen3.8" are different things.
+    The same holds for paths.
+
     Returns:
         The best matching canonical name if similarity >= threshold, else `name`.
     """
     if name in candidates:
         return name
     name_lower = name.lower()
+    identifiers = _identifier_tokens(name_lower)
     best_score, best_candidate = 0.0, name
     for candidate in candidates:
+        # Paths and repository names are addresses: only a different case is the same one.
+        if ("/" in name_lower or "/" in candidate) and candidate.lower() != name_lower:
+            continue
+        if _identifier_tokens(candidate.lower()) != identifiers:
+            continue
         score = SequenceMatcher(None, name_lower, candidate.lower()).ratio()
         if score > best_score or (score == best_score and len(candidate) < len(best_candidate)):
             best_score, best_candidate = score, candidate
@@ -267,6 +297,45 @@ def make_fact(subject: str, edge: Dict[str, Any]) -> Dict[str, Any]:
         "version": int(edge["version"]) if edge.get("version") is not None else None,
         "authority": fact_authority(edge),
     }
+
+
+def _count_ingest(stage: str, result: str) -> None:
+    """Outcome counter for the knowledge write path; never lets metrics break ingest."""
+    try:
+        from metrics import PROM_AGENT_INGEST
+        PROM_AGENT_INGEST.labels(stage=stage, result=result).inc()
+    except Exception:
+        pass
+
+
+def parse_triples(text: str) -> tuple[list, str]:
+    """Pull the triple list out of an extraction reply.
+
+    Tries every '[' as the start of a JSON value, so prose or a reasoning
+    preamble before the array, a ```json fence, or a ']' inside a name no
+    longer hides the array. Returns (triples, status) with status ok, empty
+    (a list without usable triples), bad_json (brackets but nothing decodes)
+    or no_json.
+    """
+    text = text or ""
+    decoder = json.JSONDecoder()
+    decoded_any = False
+    pos = text.find("[")
+    seen_bracket = pos != -1
+    while pos != -1:
+        try:
+            value, _ = decoder.raw_decode(text[pos:])
+        except ValueError:
+            value = None
+        if isinstance(value, list):
+            decoded_any = True
+            triples = [t for t in value if isinstance(t, dict) and all(k in t for k in ("s", "r", "o"))]
+            if triples:
+                return triples, "ok"
+        pos = text.find("[", pos + 1)
+    if decoded_any:
+        return [], "empty"
+    return [], "bad_json" if seen_bracket else "no_json"
 
 
 class GraphRAGManager:
@@ -796,7 +865,8 @@ class GraphRAGManager:
         words = re.findall(r"\b[A-Za-zÄäÖöÜüß]{4,}\b", text)
         seen: set = set()
         result = []
-        for w in caps + words:
+        # Full identifiers first: "Korvath-7497" must not shrink to "Korvath".
+        for w in identifiers(text) + caps + words:
             key = w.lower()
             if key not in _STOPWORDS and key not in seen:
                 seen.add(key)
@@ -981,6 +1051,42 @@ class GraphRAGManager:
                 return f"({s_name})-[{contra}]->({o_name}) exists, conflicts with [{rel_type}]"
         return None
 
+    async def _supersede_single_valued(self, session, subject: str, rel_type: str, obj: str) -> int:
+        """Close earlier automatically extracted facts of a one-value relation (e.g. HAS_VERSION).
+
+        A project has one current version: when a newer value is recorded the older edge gets
+        ``valid_to`` (retrieval skips edges that have it).  A value that is *older* than the
+        current one is stored as history instead, so a question about an old release cannot
+        displace the latest version.  Curated or verified edges are never closed.
+        """
+        result = await session.run(
+            f"MATCH (a:Entity {{name: $s}})-[r:{rel_type}]->(x:Entity) "
+            "WHERE r.valid_to IS NULL AND x.name <> $o AND coalesce(r.verified, false) = false "
+            "AND r.source = 'extracted' RETURN x.name AS name",
+            {"s": subject, "o": obj},
+        )
+        current = [row["name"] async for row in result]
+        if not current:
+            return 0
+        new_v = version_tuple(obj)
+        newer_exists = bool(new_v) and any(version_tuple(c) > new_v for c in current if version_tuple(c))
+        if newer_exists:
+            # history only: the stored current version is newer than this one
+            await session.run(
+                f"MATCH (a:Entity {{name: $s}})-[r:{rel_type}]->(b:Entity {{name: $o}}) "
+                "SET r.valid_to = timestamp(), r.superseded_by = $by",
+                {"s": subject, "o": obj, "by": max(current, key=version_tuple)},
+            )
+            return 0
+        await session.run(
+            f"MATCH (a:Entity {{name: $s}})-[r:{rel_type}]->(x:Entity) "
+            "WHERE r.valid_to IS NULL AND x.name <> $o AND coalesce(r.verified, false) = false "
+            "AND r.source = 'extracted' SET r.valid_to = timestamp(), r.superseded_by = $o",
+            {"s": subject, "o": obj},
+        )
+        logger.info("GraphRAG: %s %s %s supersedes %s", subject, rel_type, obj, current)
+        return len(current)
+
     async def extract_and_ingest(
         self,
         question: str,
@@ -993,6 +1099,7 @@ class GraphRAGManager:
         expert_domain: str = "",
         tenant_id: Optional[str] = None,
         redis_client: Any = None,
+        evidence: str = "",
     ) -> str:
         """
         Extracts entities and relations from an LLM response via a judge LLM
@@ -1010,7 +1117,10 @@ class GraphRAGManager:
             "  IS_A, PART_OF, TREATS, CAUSES, INTERACTS_WITH, CONTRAINDICATES,\n"
             "  DEFINES, REGULATES, USES, IMPLEMENTS, DEPENDS_ON, EXTENDS,\n"
             "  RELATED_TO, EQUIVALENT_TO, AFFECTS, RUNS,\n"
-            "  NECESSITATES_PRESENCE, DEPENDS_ON_LOCATION, ENABLES_ACTION\n\n"
+            "  CONTROLS, MANUFACTURES, RESPONSIBLE_FOR, HAS_VERSION,\n"
+            "  NECESSITATES_PRESENCE, DEPENDS_ON_LOCATION, ENABLES_ACTION\n"
+            "Read every triple as a sentence 'subject RELATION object': the subject is the one that acts.\n"
+            "Choose the most specific relation; RELATED_TO only if nothing else fits.\n\n"
             "Allowed entity types:\n"
             "  Drug, Disease, Symptom, Treatment, Anatomy, Medical_Concept,\n"
             "  Law, Right, Legal_Concept, Language, Framework, Tool, Protocol,\n"
@@ -1021,21 +1131,37 @@ class GraphRAGManager:
             "  at a location, use NECESSITATES_PRESENCE (Action → Location).\n"
             "  If a prerequisite condition or resource enables an action, use\n"
             "  ENABLES_ACTION (Condition → Action). Maximum 4 procedural triples.\n\n"
-            'Format: [{"s":"Name","s_type":"Type","r":"RELATION","o":"Name","o_type":"Type"}]\n\n'
-            f"Text:\n{answer[:1800]}\n\n"
+            'Format: [{"s":"Name","s_type":"Type","r":"RELATION","o":"Name","o_type":"Type"}]\n'
+            "Use REAL entity names taken from the text — never the placeholder words "
+            '"Name" or "RELATION".\n\n'
+            + (f"Source data (tool results the answer is based on; authoritative):\n{evidence[:1500]}\n\n"
+               if evidence else "")
+            + f"Text:\n{answer[:1800]}\n\n"
             "JSON array (ONLY the array, no explanatory text):"
         )
+        source_ref = "tool-result" if evidence else "answer"
+        # Facts are found again by the names a later question uses, so keep those names verbatim.
+        names = identifiers(f"{question}\n{answer}")
+        if names:
+            extract_prompt = extract_prompt.replace(
+                "Format:", "Use these names exactly as written wherever the text speaks about them: "
+                + ", ".join(names[:8]) + ". A version belongs to its project: "
+                "subject = the project, relation HAS_VERSION, object = the version.\n\nFormat:", 1)
 
         try:
-            async with _get_ingest_semaphore():
-                result = await llm.ainvoke(extract_prompt)
-            match = re.search(r"\[.*?\]", result.content, re.S)
-            if not match:
-                return
-
-            triples = json.loads(match.group())
-            if not triples or not isinstance(triples, list):
-                return
+            triples, status = [], "no_json"
+            for attempt in (1, 2):
+                async with _get_ingest_semaphore():
+                    result = await llm.ainvoke(extract_prompt)
+                triples, status = parse_triples(getattr(result, "content", ""))
+                if triples:
+                    break
+                _count_ingest("extract", status if attempt == 2 else "retry")
+                logger.info("GraphRAG ingest: attempt %d extracted nothing (%s)", attempt, status)
+            if not triples:
+                logger.warning("GraphRAG ingest: nothing extracted after retry (%s), answer %d chars",
+                               status, len(answer))
+                return knowledge_type
 
             # Auto-detect knowledge_type from extracted triples
             detected_type = (
@@ -1060,16 +1186,35 @@ class GraphRAGManager:
                 _known_entity_names: Set[str] = set()
                 if _prefixes:
                     try:
+                        # Only the writer's own and global names are merge targets:
+                        # another tenant's entity must never absorb this fact.
                         _idx_result = await session.run(
                             "MATCH (e:Entity) WHERE substring(toUpper(e.name), 0, 3) IN $pfx "
+                            "AND (e.tenant_id IS NULL OR e.tenant_id = $tenant_id) "
                             "RETURN e.name AS name",
-                            {"pfx": list(_prefixes)},
+                            {"pfx": list(_prefixes), "tenant_id": tenant_id},
                         )
                         _known_entity_names = {r["name"] async for r in _idx_result}
                     except Exception:
                         pass
 
+                # Entity names are globally unique in the graph. A name that another tenant already owns
+                # must not take this tenant's fact (it would hang on a node this tenant cannot see).
+                foreign: Set[str] = set()
+                if tenant_id and _incoming_names:
+                    try:
+                        _f = await session.run(
+                            "MATCH (e:Entity) WHERE e.name IN $names AND e.tenant_id IS NOT NULL "
+                            "AND e.tenant_id <> $t RETURN e.name AS name",
+                            {"names": list(_incoming_names), "t": tenant_id})
+                        foreign = {r["name"] async for r in _f}
+                    except Exception:
+                        pass
+
                 for triple in triples[:8]:
+                    # A missing type is not a reason to drop an otherwise usable fact.
+                    triple.setdefault("s_type", "Concept")
+                    triple.setdefault("o_type", "Concept")
                     if not all(k in triple for k in ("s", "s_type", "r", "o", "o_type")):
                         continue
                     rel_type = re.sub(r"[^A-Z_]", "", str(triple["r"]).upper())
@@ -1085,6 +1230,10 @@ class GraphRAGManager:
                     # caused by minor spelling differences across knowledge sources.
                     s_name = _fuzzy_resolve_entity_name(s_name, _known_entity_names) or s_name
                     o_name = _fuzzy_resolve_entity_name(o_name, _known_entity_names) or o_name
+                    if s_name in foreign:
+                        s_name = tenant_entity_name(s_name, tenant_id)
+                    if o_name in foreign:
+                        o_name = tenant_entity_name(o_name, tenant_id)
 
                     # Conflict check before saving
                     conflict = await self._check_conflict(session, s_name, rel_type, o_name)
@@ -1137,6 +1286,7 @@ class GraphRAGManager:
                             r.domain        = $domain,
                             r.expert_domain = $expert_domain,
                             r.source_model  = $source_model,
+                            r.source_ref    = $source_ref,
                             r.confidence    = $confidence,
                             r.version       = 1
                         ON MATCH SET
@@ -1145,8 +1295,10 @@ class GraphRAGManager:
                             r.superseded_version = r.version,
                             r.version            = coalesce(r.version, 0) + 1,
                             r.source_model       = $source_model,
+                            r.source_ref         = $source_ref,
                             r.confidence         = $confidence,
                             r.valid_from         = timestamp()
+                        REMOVE r.valid_to, r.superseded_by
                         RETURN r.version AS v, r.prev_confidence AS pc,
                                r.prev_source_model AS prev_model
                         """,
@@ -1159,6 +1311,7 @@ class GraphRAGManager:
                             "domain":        domain or "unknown",
                             "expert_domain": expert_domain,
                             "source_model":  source_model,
+                            "source_ref":    source_ref,
                             "confidence":    confidence,
                             "tenant_id":     tenant_id,
                         },
@@ -1204,18 +1357,20 @@ class GraphRAGManager:
                                 f"⚖️ Graph conflict logged: ({s_name})-[{rel_type}]->({o_name})"
                                 f" conf {_prev_conf:.2f}→{confidence:.2f} v{_ver}"
                             )
+                    if rel_type in SINGLE_VALUED_RELATIONS:
+                        await self._supersede_single_valued(session, s_name, rel_type, o_name)
                     ingested += 1
 
-            if ingested or conflicts:
-                logger.info(
-                    f"GraphRAG ingest: {ingested} saved, {conflicts} conflicts skipped "
-                    f"[{detected_type}]"
-                )
+            _count_ingest("store", "ok" if ingested else "empty")
+            logger.info(
+                f"GraphRAG ingest: {ingested} saved, {conflicts} conflicts skipped "
+                f"[{detected_type}]"
+                + ("" if ingested else f" of {len(triples)} extracted triples")
+            )
             return detected_type
 
-        except json.JSONDecodeError:
-            logger.debug("GraphRAG ingest: no valid JSON extracted")
         except Exception as e:
+            _count_ingest("store", "error")
             logger.warning(f"GraphRAG ingest error: {e}")
         return knowledge_type
 
