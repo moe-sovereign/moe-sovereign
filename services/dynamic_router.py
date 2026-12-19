@@ -331,6 +331,29 @@ async def _run_sovereign_classifier(prompt: str) -> Optional[dict]:
         return None
 
 
+# A model that only exists on a sleeping host is still routable (the host is woken on
+# demand) but must lose against any awake alternative. Larger than every other term.
+ASLEEP_PENALTY = 5.0
+
+
+async def _asleep_node_models(node: str) -> list[dict]:
+    """Cached models of a node whose host is powered down (empty when it is merely unreachable)."""
+    from services import host_wake
+
+    redis_cli = getattr(state, "redis_client", None)
+    if await host_wake.node_state(redis_cli, node) not in host_wake.ASLEEP_STATES:
+        return []
+    names = await host_wake.cached_models(redis_cli, node) or []
+    return [{
+        "model_id": f"{name}@{node}",
+        "model_name": name,
+        "endpoint": node,
+        "is_warmed": False,
+        "is_local": True,
+        "is_asleep": True,
+    } for name in names]
+
+
 async def _get_cluster_state() -> list[dict]:
     """Gets lists of available models and warmed state, cached for 10s."""
     now = time.monotonic()
@@ -363,6 +386,7 @@ async def _get_cluster_state() -> list[dict]:
                         })
             except Exception as e:
                 logger.debug(f"Telemetry: failed to poll local endpoint {node}: {e}")
+                models_list.extend(await _asleep_node_models(node))
 
         # 2. Query all configured cloud/OpenAI-compatible endpoints.
         # These are derived dynamically from INFERENCE_SERVERS (MoE Admin UI) —
@@ -518,6 +542,7 @@ async def _score_and_allocate_model(category: str, models: list[dict], model_met
 
         # Score calculation
         score = (
+            -(ASLEEP_PENALTY if m.get("is_asleep") else 0.0) +
             W_WARMED * (1.0 if m["is_warmed"] else 0.0) +
             W_LOCAL * (1.0 if is_local else 0.0) +
             W_BENCH * bench_val +

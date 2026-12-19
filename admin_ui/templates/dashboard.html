@@ -108,6 +108,18 @@
               </label>
             </div>
           </div>
+          <div class="mt-3" id="hosts-panel">
+            <div class="d-flex align-items-center justify-content-between flex-wrap mb-1 gap-2">
+              <span class="form-label mb-0 fw-semibold"><i class="bi bi-pc-display me-1"></i>{{ t(request, 'host.title') }}</span>
+              <button type="button" class="btn btn-sm btn-outline-success" id="add-host-btn" onclick="addHost()">
+                <i class="bi bi-plus"></i> {{ t(request, 'host.add') }}
+              </button>
+            </div>
+            <p class="small text-body-secondary mb-2">{{ t(request, 'host.intro') }}</p>
+            <input type="hidden" name="hosts_json" id="hosts-json" value="">
+            <script type="application/json" id="inventory-data">{{ host_inventory | tojson if host_inventory is defined and host_inventory else 'null' }}</script>
+            <div id="hosts-container" class="d-flex flex-column gap-2 mb-3"></div>
+          </div>
           <div class="mt-3">
             <div class="d-flex align-items-center justify-content-between flex-wrap mb-2 gap-2">
               <span class="form-label mb-0">{{ t(request, 'lbl.ollama_servers') }}</span>
@@ -139,13 +151,14 @@
             <table class="table table-sm mb-2" id="servers-table" data-resizable-columns="inference-servers">
               <thead>
                 <tr>
-                  <th data-column-width="220" data-column-min="150">Name</th>
-                  <th data-column-width="360" data-column-min="240">URL (/v1)</th>
+                  <th data-column-width="200" data-column-min="150">Name</th>
+                  <th data-column-width="330" data-column-min="240">{{ t(request, 'host.col_host') }}</th>
                   <th data-column-width="75" data-column-min="64">GPUs</th>
                   <th data-column-width="100" data-column-min="85" title="Total usable VRAM in GB. Used for floating node selection — models larger than this are not routed here.">VRAM GB <i class="bi bi-info-circle text-muted" style="font-size:.75rem"></i></th>
                   <th data-column-width="85" data-column-min="75" title="{{ t(request, 'tip.factor') }}">{{ t(request, 'table.factor') }} <i class="bi bi-info-circle text-muted" style="font-size:.75rem"></i></th>
                   <th data-column-width="100" data-column-min="85" title="{{ t(request, 'tip.timeout') }}">{{ t(request, 'lbl.timeout') }} <i class="bi bi-info-circle text-muted" style="font-size:.75rem"></i></th>
                   <th data-column-width="85" data-column-min="75" title="Pre-analysis delay in seconds before the planner fires (per server). Accounts for slow model load times (e.g. large fp16 models).">Delay s <i class="bi bi-info-circle text-muted" style="font-size:.75rem"></i></th>
+                  <th data-column-width="110" data-column-min="90" title="{{ t(request, 'host.instance_keepalive_tip') }}">{{ t(request, 'host.instance_keepalive') }} <i class="bi bi-info-circle text-muted" style="font-size:.75rem"></i></th>
                   <th data-column-width="230" data-column-min="210" title="Self-imposed outbound rate limit toward this provider: N requests per M seconds/minutes/hours. MoE-Sovereign queues and waits internally instead of forwarding calls the provider would answer with 429. Empty = unlimited.">Rate-Limit <i class="bi bi-info-circle text-muted" style="font-size:.75rem"></i></th>
                   <th data-column-width="160" data-column-min="130">API-Typ</th>
                   <th data-column-width="160" data-column-min="130">{{ t(request, 'lbl.token') }}</th>
@@ -155,78 +168,7 @@
                   <th data-column-width="76" data-column-min="76"></th>
                 </tr>
               </thead>
-              <tbody id="server-tbody">
-                {% for srv in inference_servers %}
-                <tr>
-                  <td><input type="text" name="srv_name_{{ loop.index0 }}" value="{{ srv.name }}"
-                             class="form-control form-control-sm font-monospace" placeholder="RTX"></td>
-                  <td><input type="url"  name="srv_url_{{ loop.index0 }}"  value="{{ srv.url }}"
-                             class="form-control form-control-sm font-monospace" placeholder="http://....:11434/v1"></td>
-                  <td><input type="number" name="srv_gpu_count_{{ loop.index0 }}" value="{{ srv.gpu_count }}"
-                             class="form-control form-control-sm" min="0" max="64"></td>
-                  <td><input type="number" name="srv_vram_gb_{{ loop.index0 }}" value="{{ srv.get('vram_gb', '') }}"
-                             class="form-control form-control-sm" min="0" max="1000" step="1" placeholder="auto"></td>
-                  <td><input type="number" name="srv_cost_factor_{{ loop.index0 }}" value="{{ srv.get('cost_factor', 1.0) }}"
-                             class="form-control form-control-sm" min="0.1" max="100" step="0.1"></td>
-                  <td>
-                    <input type="number" name="srv_timeout_{{ loop.index0 }}"
-                           value="{{ srv.get('timeout', '') }}"
-                           class="form-control form-control-sm" min="1" placeholder="global">
-                  </td>
-                  <td>
-                    <input type="number" name="srv_load_delay_{{ loop.index0 }}"
-                           value="{{ srv.get('model_load_delay', '') }}"
-                           class="form-control form-control-sm" min="0" max="300" step="1" placeholder="auto">
-                  </td>
-                  <td>
-                    <div class="d-flex align-items-center gap-1">
-                      <input type="number" name="srv_rate_limit_requests_{{ loop.index0 }}"
-                             value="{{ srv.get('rate_limit_requests', '') }}"
-                             class="form-control form-control-sm" min="0" step="1" placeholder="∞" style="width:52px" title="Anzahl Requests">
-                      <span class="text-muted small">/</span>
-                      <input type="number" name="srv_rate_limit_period_amount_{{ loop.index0 }}"
-                             value="{{ srv.get('rate_limit_period_amount', 1) }}"
-                             class="form-control form-control-sm" min="1" step="1" style="width:44px" title="Anzahl Einheit">
-                      <select name="srv_rate_limit_period_unit_{{ loop.index0 }}" class="form-select form-select-sm" style="width:80px" title="Einheit">
-                        <option value="second" {% if srv.get('rate_limit_period_unit','second')=='second' %}selected{% endif %}>sec</option>
-                        <option value="minute" {% if srv.get('rate_limit_period_unit')=='minute' %}selected{% endif %}>min</option>
-                        <option value="hour"   {% if srv.get('rate_limit_period_unit')=='hour' %}selected{% endif %}>h</option>
-                      </select>
-                    </div>
-                  </td>
-                  <td>
-                    <select name="srv_api_type_{{ loop.index0 }}" class="form-select form-select-sm">
-                      <option value="ollama" {% if srv.get('api_type','ollama')=='ollama' %}selected{% endif %}>Ollama</option>
-                      <option value="openai" {% if srv.get('api_type','ollama')=='openai' %}selected{% endif %}>OpenAI</option>
-                      <option value="anthropic" {% if srv.get('api_type','ollama')=='anthropic' %}selected{% endif %}>Anthropic Messages API</option>
-                    </select>
-                  </td>
-                  <td><input type="password" name="srv_token_{{ loop.index0 }}"
-                             class="form-control form-control-sm font-monospace"
-                             placeholder="{% if srv.get('token') and srv.get('token') != 'ollama' %}••••••••{% else %}ollama{% endif %}"
-                             autocomplete="new-password"></td>
-                  <td class="text-center align-middle">
-                    <input type="checkbox" name="srv_enabled_{{ loop.index0 }}" value="1"
-                           class="form-check-input" {% if srv.get('enabled', True) %}checked{% endif %}>
-                  </td>
-                  <td class="text-center align-middle">
-                    <input type="checkbox" name="srv_ontology_enabled_{{ loop.index0 }}" value="1"
-                           class="form-check-input"
-                           title="{{ t(request, 'tip.ontology_cronjob') }}"
-                           {% if srv.get('ontology_enabled') %}checked{% endif %}>
-                  </td>
-                  <td><span class="badge bg-secondary srv-status-badge" style="font-size:.75rem">–</span></td>
-                  <td><div class="d-flex gap-1">
-                    <button type="button" class="btn btn-sm btn-outline-secondary px-1 py-0"
-                            title="Modell-Tags bearbeiten"
-                            onclick="openSrvTagModal(this.closest('tr').querySelector('input[name^=srv_name_]').value)">
-                      <i class="bi bi-tags"></i></button>
-                    <button type="button" class="btn btn-sm btn-outline-danger px-1 py-0"
-                            onclick="removeServerRow(this)"><i class="bi bi-x"></i></button>
-                  </div></td>
-                </tr>
-                {% endfor %}
-              </tbody>
+              <tbody id="server-tbody"></tbody>
             </table>
             </div>
             <button type="button" class="btn btn-sm btn-outline-success me-2" onclick="addServerRow()">
@@ -901,99 +843,473 @@ function escHtml(str) {
                     .replace(/</g,'&lt;').replace(/>/g,'&gt;');
 }
 
-// ─── Inference-Server Editor ─────────────────────────────────────────────────
+// ─── Host + instance editor ──────────────────────────────────────────────────
 
-function buildServerRow(idx, name, url, gpuCount, vramGb, apiType, token, timeout, costFactor, enabled, loadDelay, rlRequests, rlAmount, rlUnit) {
+const HT = {
+  none: {{ t(request, 'host.method_none') | tojson }},
+  external: {{ t(request, 'host.external') | tojson }},
+  noHosts: {{ t(request, 'host.no_hosts') | tojson }},
+  saveFirst: {{ t(request, 'host.save_first') | tojson }},
+  confirmShutdown: {{ t(request, 'host.confirm_shutdown') | tojson }},
+  confirmProtected: {{ t(request, 'host.confirm_protected') | tojson }},
+  cachedModels: {{ t(request, 'host.cached_models') | tojson }},
+  states: {
+    up: {{ t(request, 'host.state.up') | tojson }}, sleeping: {{ t(request, 'host.state.sleeping') | tojson }},
+    waking: {{ t(request, 'host.state.waking') | tojson }}, stopping: {{ t(request, 'host.state.stopping') | tojson }},
+    draining: {{ t(request, 'host.state.draining') | tojson }}, wake_failed: {{ t(request, 'host.state.wake_failed') | tojson }},
+    unknown: {{ t(request, 'host.state.unknown') | tojson }},
+  },
+  L: {
+    name: {{ t(request, 'host.name') | tojson }}, id: {{ t(request, 'host.id') | tojson }}, os_ip: {{ t(request, 'host.os_ip') | tojson }},
+    notes: {{ t(request, 'host.notes') | tojson }}, power: {{ t(request, 'host.power') | tojson }},
+    power_enabled: {{ t(request, 'host.power_enabled') | tojson }}, power_protected: {{ t(request, 'host.power_protected') | tojson }},
+    keepalive: {{ t(request, 'host.keepalive') | tojson }}, keepalive_help: {{ t(request, 'host.keepalive_help') | tojson }},
+    shutdown_method: {{ t(request, 'host.shutdown_method') | tojson }}, wake_method: {{ t(request, 'host.wake_method') | tojson }},
+    bmc_type: {{ t(request, 'host.bmc_type') | tojson }}, bmc_ip: {{ t(request, 'host.bmc_ip') | tojson }},
+    bmc_mac: {{ t(request, 'host.bmc_mac') | tojson }}, bmc_user: {{ t(request, 'host.bmc_user') | tojson }},
+    bmc_password: {{ t(request, 'host.bmc_password') | tojson }}, bmc_password_keep: {{ t(request, 'host.bmc_password_keep') | tojson }},
+    bmc_tls: {{ t(request, 'host.bmc_tls') | tojson }}, wol_mac: {{ t(request, 'host.wol_mac') | tojson }},
+    wol_broadcast: {{ t(request, 'host.wol_broadcast') | tojson }}, wol_port: {{ t(request, 'host.wol_port') | tojson }},
+    ssh_user: {{ t(request, 'host.ssh_user') | tojson }}, ssh_port: {{ t(request, 'host.ssh_port') | tojson }},
+    ssh_host_alias: {{ t(request, 'host.ssh_host_alias') | tojson }}, ssh_key_path: {{ t(request, 'host.ssh_key_path') | tojson }}, ssh_alias_help: {{ t(request, 'host.ssh_alias_help') | tojson }},
+    ssh_cmd: {{ t(request, 'host.ssh_cmd') | tojson }}, boot_timeout: {{ t(request, 'host.boot_timeout') | tojson }},
+    min_uptime: {{ t(request, 'host.min_uptime') | tojson }}, test: {{ t(request, 'host.test') | tojson }},
+    wake: {{ t(request, 'host.wake') | tojson }}, shutdown: {{ t(request, 'host.shutdown') | tojson }},
+    remove: {{ t(request, 'host.remove') | tojson }},
+    wol_relay: {{ t(request, 'host.wol_relay') | tojson }}, wol_relay_help: {{ t(request, 'host.wol_relay_help') | tojson }},
+  },
+};
+
+let INV = {hosts: [], instances: [], states: {}, cached_models: {}};
+const EXTERNAL_HOST = 'external';
+
+function formChanged() {
+  document.getElementById('config-form').dispatchEvent(new Event('moe:form-change'));
+}
+
+function slugify(v) {
+  return (v || '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 63);
+}
+
+function normalizeInventory(data) {
+  return Object.assign({hosts: [], instances: [], states: {}, cached_models: {}}, data || {});
+}
+
+// The inventory is embedded server-side so the form baseline (dirty tracking) is stable;
+// the fetch is only a fallback and the refresh path after power actions.
+async function loadInventory(forceFetch) {
+  const embedded = document.getElementById('inventory-data');
+  const initial = embedded ? JSON.parse(embedded.textContent) : null;
+  if (initial && !forceFetch) {
+    INV = normalizeInventory(initial);
+  } else {
+    try {
+      const r = await fetch('/api/hosts');
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      INV = normalizeInventory(await r.json());
+    } catch (e) {
+      console.warn('inventory load failed', e);
+    }
+  }
+  renderHosts();
+  renderInstances();
+}
+
+async function refreshHostStates() {
+  try {
+    const r = await fetch('/api/hosts');
+    if (!r.ok) return;
+    const fresh = normalizeInventory(await r.json());
+    INV.states = fresh.states;
+    document.querySelectorAll('#hosts-container .host-card').forEach(card => {
+      const badge = card.querySelector('[data-host-state]');
+      if (badge && card.dataset.hostId) badge.outerHTML = stateBadge(card.dataset.hostId);
+    });
+  } catch (e) { /* state display is best effort */ }
+}
+
+function fld(label, f, value, opts = {}) {
+  const type = opts.type || 'text';
+  const col = opts.col || 'col-6 col-md-3';
+  const attrs = [opts.placeholder ? `placeholder="${escHtml(opts.placeholder)}"` : '',
+                 opts.min !== undefined ? `min="${opts.min}"` : '', opts.readonly ? 'readonly' : '',
+                 type === 'password' ? 'autocomplete="new-password"' : ''].join(' ');
+  return `<div class="${col}"><label class="form-label small mb-0">${label}</label>
+    <input type="${type}" class="form-control form-control-sm ${opts.mono === false ? '' : 'font-monospace'}" data-hf="${f}"
+           value="${escHtml(value ?? '')}" ${attrs}></div>`;
+}
+
+function sel(label, f, value, options, col = 'col-6 col-md-3') {
+  const o = options.map(([v, t]) => `<option value="${v}" ${v === value ? 'selected' : ''}>${escHtml(t)}</option>`).join('');
+  return `<div class="${col}"><label class="form-label small mb-0">${label}</label>
+    <select class="form-select form-select-sm" data-hf="${f}">${o}</select></div>`;
+}
+
+function chk(label, f, value, col = 'col-12') {
+  return `<div class="${col}"><div class="form-check"><input class="form-check-input" type="checkbox" data-hf="${f}" ${value ? 'checked' : ''}>
+    <label class="form-check-label small">${label}</label></div></div>`;
+}
+
+function stateBadge(hostId) {
+  const st = (INV.states[hostId] || {}).state || 'unknown';
+  const cls = {up: 'bg-success', sleeping: 'bg-secondary', waking: 'bg-warning text-dark', stopping: 'bg-secondary',
+               draining: 'bg-info text-dark', wake_failed: 'bg-danger', unknown: 'bg-secondary'}[st] || 'bg-secondary';
+  return `<span class="badge ${cls}" data-host-state>${escHtml(HT.states[st] || st)}</span>`;
+}
+
+function hostCard(h, isNew) {
+  const L = HT.L;
+  const bmcOpts = [['redfish', 'Redfish'], ['ipmi', 'IPMI (ipmitool)']];
+  const shutdownOpts = [['none', HT.none], ['ssh', 'SSH'], ['redfish_graceful', 'BMC Redfish (graceful)'], ['ipmi_soft', 'BMC IPMI (soft)']];
+  const wakeOpts = [['none', HT.none], ['wol', 'Wake-on-LAN'], ['redfish', 'BMC Redfish (On)'], ['ipmi', 'BMC IPMI (power on)']];
+  const cached = (INV.instances || []).filter(i => i.host_id === h.id)
+                   .reduce((n, i) => n + ((INV.cached_models || {})[i.name] || 0), 0);
+  const el = document.createElement('div');
+  el.className = 'card card-body p-2 host-card';
+  el.dataset.hostId = h.id || '';
+  el.dataset.isNew = isNew ? '1' : '';
+  el.dataset.bmcPasswordSet = h.bmc_password_set ? '1' : '';
+  const external = h.id === EXTERNAL_HOST;
+  el.innerHTML = `
+    <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+      <i class="bi bi-pc-display"></i>
+      <strong class="host-title">${escHtml(h.name || h.id || '…')}</strong>
+      ${isNew ? '' : stateBadge(h.id)}
+      ${cached ? `<span class="small text-muted">${escHtml(HT.cachedModels.replace('{count}', cached))}</span>` : ''}
+      <span class="ms-auto d-flex flex-wrap gap-1">
+        ${(isNew || external) ? '' : `
+        <button type="button" class="btn btn-sm btn-outline-info py-0" onclick="hostTest(this)"><i class="bi bi-activity me-1"></i>${L.test}</button>
+        <button type="button" class="btn btn-sm btn-outline-success py-0" onclick="hostWake(this)"><i class="bi bi-power me-1"></i>${L.wake}</button>
+        <button type="button" class="btn btn-sm btn-outline-warning py-0" onclick="hostShutdown(this)"><i class="bi bi-moon me-1"></i>${L.shutdown}</button>`}
+        <button type="button" class="btn btn-sm btn-outline-danger py-0" title="${L.remove}" aria-label="${L.remove}" onclick="removeHost(this)"><i class="bi bi-x"></i></button>
+      </span>
+    </div>
+    <div class="row g-2">
+      ${fld(L.name, 'name', h.name, {mono: false})}
+      ${fld(L.id, 'id', h.id, {readonly: !isNew, placeholder: 'n04'})}
+      ${external ? '' : fld(L.os_ip, 'os_ip', h.os_ip, {placeholder: '192.168.1.10'})}
+      ${fld(L.notes, 'notes', h.notes, {mono: false})}
+    </div>
+    <div class="host-test-result small mt-1"></div>
+    ${external ? '' : `
+    <details class="mt-2" ${h.power_mgmt_enabled ? 'open' : ''}>
+      <summary class="small fw-semibold">${L.power}</summary>
+      <div class="row g-2 mt-1">
+        ${chk(L.power_enabled, 'power_mgmt_enabled', h.power_mgmt_enabled)}
+        ${chk(L.power_protected, 'power_protected', h.power_protected)}
+        ${fld(L.keepalive, 'idle_keepalive_s', h.idle_keepalive_s, {type: 'number', min: 1, placeholder: '1800'})}
+        ${sel(L.shutdown_method, 'shutdown_method', h.shutdown_method, shutdownOpts)}
+        ${sel(L.wake_method, 'wake_method', h.wake_method, wakeOpts)}
+        ${fld(L.boot_timeout, 'boot_timeout_s', h.boot_timeout_s, {type: 'number', min: 1})}
+        ${fld(L.min_uptime, 'min_uptime_s', h.min_uptime_s, {type: 'number', min: 1})}
+        <div class="col-12 small text-body-secondary">${L.keepalive_help}</div>
+        ${sel(L.bmc_type, 'bmc_type', h.bmc_type, bmcOpts)}
+        ${fld(L.bmc_ip, 'bmc_ip', h.bmc_ip)}
+        ${fld(L.bmc_mac, 'bmc_mac', h.bmc_mac)}
+        ${fld(L.bmc_user, 'bmc_user', h.bmc_user)}
+        ${fld(L.bmc_password, 'bmc_password', '', {type: 'password', placeholder: h.bmc_password_set ? L.bmc_password_keep : ''})}
+        ${chk(L.bmc_tls, 'bmc_tls_verify', h.bmc_tls_verify, 'col-6 col-md-3 align-self-end')}
+        ${fld(L.wol_mac, 'wol_mac', h.wol_mac)}
+        ${fld(L.wol_broadcast, 'wol_broadcast', h.wol_broadcast, {placeholder: '192.168.1.255'})}
+        ${fld(L.wol_port, 'wol_port', h.wol_port, {type: 'number', min: 1})}
+        ${fld(L.wol_relay, 'wol_relay', h.wol_relay, {placeholder: 'docker-host'})}
+        <div class="col-12 small text-body-secondary">${L.wol_relay_help}</div>
+        ${fld(L.ssh_user, 'ssh_user', h.ssh_user)}
+        ${fld(L.ssh_port, 'ssh_port', h.ssh_port, {type: 'number', min: 1})}
+        ${fld(L.ssh_host_alias, 'ssh_host_alias', h.ssh_host_alias, {placeholder: 'N11-M10'})}
+        ${fld(L.ssh_key_path, 'ssh_key_path', h.ssh_key_path, {placeholder: '/app/data/host_power/id_ed25519'})}
+        <div class="col-12 small text-body-secondary">${L.ssh_alias_help}</div>
+        ${fld(L.ssh_cmd, 'ssh_shutdown_cmd', h.ssh_shutdown_cmd, {col: 'col-12 col-md-6'})}
+      </div>
+    </details>`}`;
+  el.addEventListener('input', e => {
+    const f = e.target.dataset.hf;
+    if (f === 'name' || f === 'id') {
+      if (f === 'name' && el.dataset.isNew && !el.querySelector('[data-hf="id"]').dataset.touched) {
+        el.querySelector('[data-hf="id"]').value = slugify(e.target.value);
+      }
+      if (f === 'id') e.target.dataset.touched = '1';
+      el.querySelector('.host-title').textContent = el.querySelector('[data-hf="name"]').value || el.querySelector('[data-hf="id"]').value || '…';
+      refreshHostSelects();
+    }
+    formChanged();
+  });
+  el.addEventListener('change', formChanged);
+  return el;
+}
+
+function renderHosts() {
+  const c = document.getElementById('hosts-container');
+  c.innerHTML = '';
+  if (!INV.hosts.length) { c.innerHTML = `<div class="small text-muted">${HT.noHosts}</div>`; return; }
+  INV.hosts.forEach(h => c.appendChild(hostCard(h, false)));
+}
+
+function addHost() {
+  const c = document.getElementById('hosts-container');
+  if (!c.querySelector('.host-card')) c.innerHTML = '';
+  const card = hostCard({id: '', name: '', os_ip: '', notes: '', bmc_type: 'redfish', shutdown_method: 'none',
+    wake_method: 'none', power_mgmt_enabled: false, power_protected: false, wol_port: 9, ssh_port: 22,
+    ssh_shutdown_cmd: 'sudo -n systemctl poweroff', boot_timeout_s: 900, min_uptime_s: 600}, true);
+  c.appendChild(card);
+  card.querySelector('[data-hf="name"]').focus();
+  refreshHostSelects();
+  formChanged();
+}
+
+function removeHost(btn) {
+  const card = btn.closest('.host-card');
+  const id = card.querySelector('[data-hf="id"]').value;
+  const used = Array.from(document.querySelectorAll('#server-tbody [data-f="host"]')).some(s => s.value === id);
+  if (used) { alert('Remove or move the instances of this host first.'); return; }
+  card.remove();
+  refreshHostSelects();
+  formChanged();
+}
+
+function hostCardData(card) {
+  const h = {};
+  card.querySelectorAll('[data-hf]').forEach(inp => {
+    h[inp.dataset.hf] = inp.type === 'checkbox' ? inp.checked : inp.value;
+  });
+  if (h.bmc_password === '') delete h.bmc_password;
+  if (card.dataset.hostId === EXTERNAL_HOST) { h.id = EXTERNAL_HOST; h.name = h.name || 'External endpoints'; }
+  return h;
+}
+
+function currentHosts() {
+  return Array.from(document.querySelectorAll('#hosts-container .host-card')).map(hostCardData)
+              .filter(h => h.id || h.name);
+}
+
+function refreshHostSelects() {
+  const hosts = currentHosts();
+  document.querySelectorAll('#server-tbody [data-f="host"]').forEach(select => {
+    const keep = select.value;
+    select.innerHTML = hosts.map(h => {
+      const id = h.id || slugify(h.name);
+      return `<option value="${escHtml(id)}">${escHtml(h.name || id)}</option>`;
+    }).join('');
+    select.value = keep;
+    toggleHostPort(select);
+  });
+}
+
+function toggleHostPort(select) {
+  const row = select.closest('tr');
+  const ext = select.value === EXTERNAL_HOST;
+  row.querySelector('[data-f="port"]').style.display = ext ? 'none' : '';
+  row.querySelector('[data-f="url_override"]').style.display = ext ? '' : 'none';
+}
+
+async function hostAction(btn, path, body) {
+  const card = btn.closest('.host-card');
+  const out = card.querySelector('.host-test-result');
+  out.className = 'host-test-result small mt-1 text-muted';
+  out.textContent = '…';
+  try {
+    const r = await fetch(`/api/hosts/${encodeURIComponent(card.dataset.hostId)}/${path}`, {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {})});
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.detail || ('HTTP ' + r.status));
+    return data;
+  } catch (e) {
+    out.className = 'host-test-result small mt-1 text-danger';
+    out.textContent = e.message;
+    return null;
+  }
+}
+
+async function hostTest(btn) {
+  const data = await hostAction(btn, 'test');
+  if (!data) return;
+  const out = btn.closest('.host-card').querySelector('.host-test-result');
+  out.className = 'host-test-result small mt-1';
+  out.innerHTML = data.checks.map(c =>
+    `<div class="${c.ok ? 'text-success' : 'text-danger'}"><i class="bi bi-${c.ok ? 'check-circle' : 'x-circle'} me-1"></i>${escHtml(c.check)}: ${escHtml(c.detail)}</div>`).join('');
+}
+
+async function hostWake(btn) {
+  const data = await hostAction(btn, 'wake');
+  if (!data) return;
+  const out = btn.closest('.host-card').querySelector('.host-test-result');
+  out.className = 'host-test-result small mt-1 ' + (data.ok ? 'text-success' : 'text-danger');
+  out.textContent = data.detail;
+  setTimeout(refreshHostStates, 4000);
+}
+
+async function hostShutdown(btn) {
+  const card = btn.closest('.host-card');
+  const name = card.querySelector('[data-hf="name"]').value || card.dataset.hostId;
+  if (!confirm(HT.confirmShutdown.replace('{name}', name))) return;
+  const protectedHost = card.querySelector('[data-hf="power_protected"]')?.checked;
+  if (protectedHost && !confirm(HT.confirmProtected.replace('{name}', name))) return;
+  const data = await hostAction(btn, 'shutdown', {confirm: true, confirm_protected: !!protectedHost});
+  if (!data) return;
+  const out = card.querySelector('.host-test-result');
+  out.className = 'host-test-result small mt-1 ' + (data.ok ? 'text-success' : 'text-danger');
+  out.textContent = data.detail;
+  setTimeout(refreshHostStates, 4000);
+}
+
+// ─── Instances ───────────────────────────────────────────────────────────────
+
+const INSTANCE_DEFAULT = {name: '', host_id: '', port: 11434, url_override: '', idle_keepalive_s: '', token_set: false,
+  settings: {gpu_count: 1, cost_factor: 1.0, api_type: 'ollama', enabled: true}};
+
+function buildServerRow(idx, inst) {
+  const s = inst.settings || {};
   const apiLabels = {ollama:'Ollama', openai:'OpenAI', anthropic:'Anthropic Messages API'};
   const apiOpts = ['ollama','openai','anthropic'].map(t =>
-    `<option value="${t}" ${t===(apiType||'ollama')?'selected':''}>${apiLabels[t]}</option>`
-  ).join('');
-  const checkedAttr = (enabled !== false) ? 'checked' : '';
+    `<option value="${t}" ${t===(s.api_type||'ollama')?'selected':''}>${apiLabels[t]}</option>`).join('');
+  const rlUnit = s.rate_limit_period_unit || 'second';
   const tr = document.createElement('tr');
   tr.innerHTML =
-    `<td><input type="text" name="srv_name_${idx}" value="${escHtml(name)}"
+    `<td><input type="text" data-f="name" value="${escHtml(inst.name)}"
                class="form-control form-control-sm font-monospace" placeholder="RTX"></td>
-     <td><input type="url"  name="srv_url_${idx}"  value="${escHtml(url)}"
-               class="form-control form-control-sm font-monospace" placeholder="http://....:11434/v1"></td>
-     <td><input type="number" name="srv_gpu_count_${idx}" value="${gpuCount||1}"
+     <td><div class="d-flex gap-1">
+       <select data-f="host" class="form-select form-select-sm"></select>
+       <input type="number" data-f="port" value="${inst.port ?? ''}" class="form-control form-control-sm" min="1" max="65535" placeholder="11434" style="max-width:90px">
+       <input type="url" data-f="url_override" value="${escHtml(inst.url_override || '')}" class="form-control form-control-sm font-monospace" placeholder="https://api.example.com/v1" style="display:none">
+     </div></td>
+     <td><input type="number" data-f="gpu_count" value="${s.gpu_count ?? 1}"
                class="form-control form-control-sm" min="0" max="64"></td>
-     <td><input type="number" name="srv_vram_gb_${idx}" value="${vramGb||''}"
+     <td><input type="number" data-f="vram_gb" value="${s.vram_gb ?? ''}"
                class="form-control form-control-sm" min="0" max="1000" step="1" placeholder="auto"></td>
-     <td><input type="number" name="srv_cost_factor_${idx}" value="${costFactor||1.0}"
+     <td><input type="number" data-f="cost_factor" value="${s.cost_factor ?? 1.0}"
                class="form-control form-control-sm" min="0.1" max="100" step="0.1"></td>
-     <td><input type="number" name="srv_timeout_${idx}" value="${timeout||''}"
+     <td><input type="number" data-f="timeout" value="${s.timeout ?? ''}"
                class="form-control form-control-sm" min="1" placeholder="global"></td>
-     <td><input type="number" name="srv_load_delay_${idx}" value="${loadDelay||''}"
+     <td><input type="number" data-f="model_load_delay" value="${s.model_load_delay ?? ''}"
                class="form-control form-control-sm" min="0" max="300" step="1" placeholder="auto"></td>
+     <td><input type="number" data-f="idle_keepalive_s" value="${inst.idle_keepalive_s ?? ''}"
+               class="form-control form-control-sm" min="1" placeholder="host"></td>
      <td><div class="d-flex align-items-center gap-1">
-       <input type="number" name="srv_rate_limit_requests_${idx}" value="${rlRequests||''}"
+       <input type="number" data-f="rate_limit_requests" value="${s.rate_limit_requests ?? ''}"
                class="form-control form-control-sm" min="0" step="1" placeholder="&infin;" style="width:52px" title="Anzahl Requests">
        <span class="text-muted small">/</span>
-       <input type="number" name="srv_rate_limit_period_amount_${idx}" value="${rlAmount||1}"
+       <input type="number" data-f="rate_limit_period_amount" value="${s.rate_limit_period_amount ?? 1}"
                class="form-control form-control-sm" min="1" step="1" style="width:44px" title="Anzahl Einheit">
-       <select name="srv_rate_limit_period_unit_${idx}" class="form-select form-select-sm" style="width:80px" title="Einheit">
-         <option value="second" ${(rlUnit||'second')==='second'?'selected':''}>sec</option>
+       <select data-f="rate_limit_period_unit" class="form-select form-select-sm" style="width:80px" title="Einheit">
+         <option value="second" ${rlUnit==='second'?'selected':''}>sec</option>
          <option value="minute" ${rlUnit==='minute'?'selected':''}>min</option>
          <option value="hour" ${rlUnit==='hour'?'selected':''}>h</option>
        </select>
      </div></td>
-     <td><select name="srv_api_type_${idx}" class="form-select form-select-sm">${apiOpts}</select></td>
-     <td><input type="password" name="srv_token_${idx}"
+     <td><select data-f="api_type" class="form-select form-select-sm">${apiOpts}</select></td>
+     <td><input type="password" data-f="token"
                class="form-control form-control-sm font-monospace"
-               placeholder="${(token && token !== 'ollama') ? '••••••••' : 'ollama'}"
+               placeholder="${inst.token_set ? '••••••••' : 'ollama'}"
                autocomplete="new-password"></td>
      <td class="text-center align-middle">
-       <input type="checkbox" name="srv_enabled_${idx}" value="1" class="form-check-input" ${checkedAttr}>
+       <input type="checkbox" data-f="enabled" value="1" class="form-check-input" ${s.enabled !== false ? 'checked' : ''}>
      </td>
      <td class="text-center align-middle">
-       <input type="checkbox" name="srv_ontology_enabled_${idx}" value="1" class="form-check-input">
+       <input type="checkbox" data-f="ontology_enabled" value="1" class="form-check-input" ${s.ontology_enabled ? 'checked' : ''}>
      </td>
      <td><span class="badge bg-secondary srv-status-badge" style="font-size:.75rem">–</span></td>
      <td><div class="d-flex gap-1">
        <button type="button" class="btn btn-sm btn-outline-secondary px-1 py-0"
                title="Modell-Tags bearbeiten"
-               onclick="openSrvTagModal(this.closest('tr').querySelector('input[name^=srv_name_]').value)">
+               onclick="openSrvTagModal(this.closest('tr').querySelector('[data-f=name]').value)">
          <i class="bi bi-tags"></i></button>
        <button type="button" class="btn btn-sm btn-outline-danger px-1 py-0"
                onclick="removeServerRow(this)"><i class="bi bi-x"></i></button>
      </div></td>`;
+  tr.querySelector('[data-f="host"]').addEventListener('change', e => toggleHostPort(e.target));
   return tr;
+}
+
+function renderInstances() {
+  const tbody = document.getElementById('server-tbody');
+  tbody.innerHTML = '';
+  INV.instances.forEach((inst, i) => tbody.appendChild(buildServerRow(i, inst)));
+  refreshHostSelects();
+  Array.from(tbody.rows).forEach((row, i) => {
+    row.querySelector('[data-f="host"]').value = INV.instances[i].host_id;
+    toggleHostPort(row.querySelector('[data-f="host"]'));
+  });
+  reindexServerRows();
 }
 
 function addServerRow() {
   const tbody = document.getElementById('server-tbody');
-  tbody.appendChild(buildServerRow(tbody.rows.length, '', '', 1, '', 'ollama', 'ollama', '', 1.0));
+  const hosts = currentHosts();
+  const inst = JSON.parse(JSON.stringify(INSTANCE_DEFAULT));
+  inst.host_id = hosts.length ? (hosts[0].id || slugify(hosts[0].name)) : '';
+  tbody.appendChild(buildServerRow(tbody.rows.length, inst));
+  refreshHostSelects();
+  const row = tbody.rows[tbody.rows.length - 1];
+  if (inst.host_id) row.querySelector('[data-f="host"]').value = inst.host_id;
+  toggleHostPort(row.querySelector('[data-f="host"]'));
   reindexServerRows();
-  document.getElementById('config-form').dispatchEvent(new Event('moe:form-change'));
+  formChanged();
 }
 
 function removeServerRow(btn) {
   btn.closest('tr').remove();
   reindexServerRows();
-  document.getElementById('config-form').dispatchEvent(new Event('moe:form-change'));
+  formChanged();
 }
 
+// Form-field names stay srv_<field>_<n> so dirty tracking and tooling keep working.
 function reindexServerRows() {
-  const tbody = document.getElementById('server-tbody');
-  Array.from(tbody.rows).forEach((row, i) => {
-    const inputs  = row.querySelectorAll('input');
-    const selects = row.querySelectorAll('select');
-    if (inputs[0]) inputs[0].name = `srv_name_${i}`;
-    if (inputs[1]) inputs[1].name = `srv_url_${i}`;
-    if (inputs[2]) inputs[2].name = `srv_gpu_count_${i}`;
-    if (inputs[3]) inputs[3].name = `srv_vram_gb_${i}`;
-    if (inputs[4]) inputs[4].name = `srv_cost_factor_${i}`;
-    if (inputs[5]) inputs[5].name = `srv_timeout_${i}`;
-    if (inputs[6]) inputs[6].name = `srv_load_delay_${i}`;
-    if (inputs[7]) inputs[7].name = `srv_rate_limit_requests_${i}`;
-    if (inputs[8]) inputs[8].name = `srv_rate_limit_period_amount_${i}`;
-    if (inputs[9]) inputs[9].name = `srv_token_${i}`;
-    if (inputs[10]) inputs[10].name = `srv_enabled_${i}`;
-    if (inputs[11]) inputs[11].name = `srv_ontology_enabled_${i}`;
-    if (selects[0]) selects[0].name = `srv_rate_limit_period_unit_${i}`;
-    if (selects[1]) selects[1].name = `srv_api_type_${i}`;
+  Array.from(document.getElementById('server-tbody').rows).forEach((row, i) => {
+    row.querySelectorAll('[data-f]').forEach(el => { el.name = `srv_${el.dataset.f}_${i}`; });
   });
 }
+
+function numOrNull(v, int) {
+  if (v === '' || v === null || v === undefined) return null;
+  const n = int ? parseInt(v, 10) : parseFloat(v);
+  return Number.isNaN(n) ? null : n;
+}
+
+function collectInstances() {
+  return Array.from(document.getElementById('server-tbody').rows).map(row => {
+    const f = n => row.querySelector(`[data-f="${n}"]`);
+    const rl = numOrNull(f('rate_limit_requests').value);
+    const hostId = f('host').value;
+    return {
+      name: f('name').value.trim(), host_id: hostId,
+      port: hostId === EXTERNAL_HOST ? null : numOrNull(f('port').value, true),
+      url_override: hostId === EXTERNAL_HOST ? f('url_override').value.trim() : '',
+      idle_keepalive_s: numOrNull(f('idle_keepalive_s').value, true),
+      token: f('token').value.trim(),
+      settings: {
+        gpu_count: numOrNull(f('gpu_count').value, true) ?? 1,
+        vram_gb: numOrNull(f('vram_gb').value, true),
+        cost_factor: numOrNull(f('cost_factor').value) ?? 1.0,
+        timeout: numOrNull(f('timeout').value, true),
+        model_load_delay: numOrNull(f('model_load_delay').value, true),
+        rate_limit_requests: rl && rl > 0 ? rl : null,
+        rate_limit_period_amount: rl && rl > 0 ? (numOrNull(f('rate_limit_period_amount').value) ?? 1) : null,
+        rate_limit_period_unit: rl && rl > 0 ? f('rate_limit_period_unit').value : null,
+        api_type: f('api_type').value,
+        enabled: f('enabled').checked,
+        ontology_enabled: f('ontology_enabled').checked ? true : null,
+      },
+    };
+  });
+}
+
+function collectInventory() {
+  const hosts = currentHosts().map(h => {
+    ['idle_keepalive_s', 'wol_port', 'ssh_port', 'boot_timeout_s', 'min_uptime_s'].forEach(k => {
+      if (k in h) h[k] = numOrNull(h[k], true);
+    });
+    h.id = h.id || slugify(h.name);
+    return h;
+  });
+  return {hosts, instances: collectInstances()};
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  loadInventory();
+  document.getElementById('config-form').addEventListener('submit', () => {
+    document.getElementById('hosts-json').value = JSON.stringify(collectInventory());
+  });
+});
 
 async function testAllServers() {
   const tbody  = document.getElementById('server-tbody');
@@ -1003,7 +1319,7 @@ async function testAllServers() {
     const data = await fetch('/api/servers/health').then(r => r.json());
     data.forEach(srv => {
       Array.from(tbody.rows).forEach(row => {
-        const nameInput = row.querySelector('input[name^="srv_name_"]');
+        const nameInput = row.querySelector('[data-f="name"]');
         if (!nameInput || nameInput.value !== srv.name) return;
         const badge = row.querySelector('.srv-status-badge');
         if (!badge) return;

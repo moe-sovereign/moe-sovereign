@@ -22,6 +22,20 @@ ADMIN = Path(__file__).resolve().parents[1] / "admin_ui"
 KEY = "moe-column-widths:v2:/:inference-servers:compact"
 
 
+def synthetic_inventory(names):
+    """Hosts/instances for fixtures: one documentation-range host, one instance per name."""
+    host = dict(id="host-a", name="Host A", os_ip="192.0.2.10", notes="", bmc_type="redfish", bmc_ip="",
+                bmc_mac="", bmc_user="", bmc_tls_verify=False, wol_mac="", wol_broadcast="", wol_port=9,
+                ssh_user="", ssh_port=22, ssh_shutdown_cmd="sudo systemctl poweroff", shutdown_method="none",
+                wake_method="none", power_mgmt_enabled=False, power_protected=False, idle_keepalive_s=None,
+                boot_timeout_s=900, min_uptime_s=600, bmc_password_set=False)
+    instances = [dict(name=n, host_id="host-a", port=11434 + i, scheme="http", path_suffix="/v1",
+                      url_override="", idle_keepalive_s=None, sort_order=i, token_set=False,
+                      settings=dict(gpu_count=1, cost_factor=1.0, api_type="ollama", enabled=True))
+                 for i, n in enumerate(names)]
+    return dict(hosts=[host], instances=instances, states={}, cached_models={})
+
+
 class FixtureHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/":
@@ -54,6 +68,7 @@ class AdminTableColumnsBrowserTest(unittest.TestCase):
             request=request, csrf_token="synthetic-test-token", config={},
             enabled_profiles_count=0, profiles=[], server_names=["comparison-node-alpha"],
             inference_servers=[dict(name="comparison-node-alpha", url="https://inference.example.test/v1", gpu_count=1)],
+            host_inventory=synthetic_inventory(["comparison-node-alpha"]),
         )
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(FixtureHandler, directory=str(ADMIN)))
         html = html.replace('</main>', '<table id="untouched"><thead><tr><th>Name</th><th>Value</th></tr></thead><tbody><tr><td>Example</td><td><input value="unchanged"></td></tr></tbody></table></main>')
@@ -74,6 +89,7 @@ class AdminTableColumnsBrowserTest(unittest.TestCase):
         self.page = self.context.new_page()
         self.page.goto(self.url)
         self.page.wait_for_selector("#servers-table .moe-column-handle")
+        self.page.wait_for_selector("#server-tbody tr")
 
     def width(self, index=0):
         return self.page.locator("#servers-table thead th").nth(index).bounding_box()["width"]
@@ -81,7 +97,7 @@ class AdminTableColumnsBrowserTest(unittest.TestCase):
     def test_resize_keeps_table_width_and_form_data(self):
         page = self.page
         values = page.locator("#config-form").evaluate("form => [...new FormData(form).entries()]")
-        before = [self.width(i) for i in (0, 1, 2, 3, 8, 10, 12, 13)]
+        before = [self.width(i) for i in (0, 1, 2, 3, 9, 11, 13, 14)]
         table_width = page.locator('#servers-table').bounding_box()['width']
         handle = page.locator("#servers-table .moe-column-handle").first
         handle.scroll_into_view_if_needed()
@@ -113,7 +129,7 @@ class AdminTableColumnsBrowserTest(unittest.TestCase):
         self.assertEqual(page.locator('#servers-table th:visible').count(), 8)
         self.assertFalse(page.locator('[name="srv_token_0"]').is_visible())
         page.get_by_label('Weitere Einstellungen').check()
-        self.assertEqual(page.locator('#servers-table th:visible').count(), 14)
+        self.assertEqual(page.locator('#servers-table th:visible').count(), 15)
         self.assertTrue(page.locator('[name="srv_token_0"]').is_visible())
         page.locator('[name="srv_timeout_0"]').fill('180')
         page.get_by_label('Weitere Einstellungen').uncheck()
@@ -123,12 +139,12 @@ class AdminTableColumnsBrowserTest(unittest.TestCase):
         self.assertEqual(dict(form)['srv_timeout_0'], '180')
         page.evaluate("addServerRow()")
         self.assertEqual(page.locator('#server-tbody tr').count(), 2)
-        urls = page.locator('#server-tbody input[name^="srv_url_"]')
+        urls = page.locator('#server-tbody input[name^="srv_port_"]')
         self.assertAlmostEqual(urls.nth(0).bounding_box()['width'], urls.nth(1).bounding_box()['width'], delta=1)
         self.assertFalse(page.locator('[name="srv_token_1"]').is_visible())
-        urls.nth(1).fill('https://second.example.test/v1')
+        urls.nth(1).fill('11500')
         page.evaluate("removeServerRow(document.querySelector('#server-tbody tr button'))")
-        self.assertEqual(page.locator('[name="srv_url_0"]').input_value(), 'https://second.example.test/v1')
+        self.assertEqual(page.locator('[name="srv_port_0"]').input_value(), '11500')
         self.assertEqual(page.locator('#servers-table .moe-column-handle').count(), 7)
 
     def test_responsive_layout_and_resize_bounds(self):
@@ -139,6 +155,8 @@ class AdminTableColumnsBrowserTest(unittest.TestCase):
                     with self.subTest(width=width, theme=theme, expanded=expanded):
                         page.set_viewport_size(dict(width=width, height=1000))
                         page.evaluate("theme => document.documentElement.dataset.bsTheme = theme", theme)
+                        # Sticky navbar/save bar cover edge-aligned elements: centre the toggle first.
+                        page.locator('#server-extra-columns').evaluate("el => el.scrollIntoView({block: 'center'})")
                         page.get_by_label('Weitere Einstellungen').set_checked(expanded)
                         page.wait_for_timeout(50)
                         self.assertLessEqual(page.evaluate('document.documentElement.scrollWidth'), width + 1)
@@ -148,8 +166,12 @@ class AdminTableColumnsBrowserTest(unittest.TestCase):
                         handle.press('ArrowRight')
                         self.assertAlmostEqual(table.bounding_box()['width'], total, delta=1)
                         self.assertGreaterEqual(self.width(1), 239)
+        page.locator('#server-extra-columns').evaluate("el => el.scrollIntoView({block: 'center'})")
         page.get_by_label('Weitere Einstellungen').uncheck()
-        page.get_by_role('button', name='Spaltenbreiten zurücksetzen').click()
+        reset = page.get_by_role('button', name='Spaltenbreiten zurücksetzen')
+        # The sticky save bar may cover an element that was only scrolled to the viewport edge.
+        reset.evaluate("el => el.scrollIntoView({block: 'center'})")
+        reset.click()
         page.locator('#servers-table').scroll_into_view_if_needed()
         page.screenshot(path='/tmp/moe-admin-columns-refined.png')
 
@@ -179,9 +201,10 @@ class AdminTableColumnsBrowserTest(unittest.TestCase):
         self.addCleanup(context.close)
         page = context.new_page()
         page.goto(self.url)
-        self.assertEqual(page.locator('#servers-table th:visible').count(), 14)
-        self.assertTrue(page.locator('[name="srv_token_0"]').is_visible())
-        self.assertTrue(page.locator('[name="srv_timeout_0"]').is_visible())
+        # Hosts/instances are edited by JavaScript only (the server applies the submitted
+        # inventory JSON); without it every column must still be shown, never hidden.
+        self.assertEqual(page.locator('#servers-table th:visible').count(), 15)
+        self.assertEqual(page.locator('#hosts-container').count(), 1)
 
 
 if __name__ == "__main__":

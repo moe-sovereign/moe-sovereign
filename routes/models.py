@@ -270,6 +270,16 @@ async def get_model(model_id: str, raw_request: Request):
     }})
 
 
+async def _asleep_cached_models(node: str) -> list:
+    """Last known model names of a node whose host is powered down; [] otherwise."""
+    from services import host_wake
+    import state as _state
+    redis_cli = getattr(_state, "redis_client", None)
+    if await host_wake.node_state(redis_cli, node) not in host_wake.ASLEEP_STATES:
+        return []
+    return await host_wake.cached_models(redis_cli, node) or []
+
+
 @router.get("/v1/models")
 async def list_models(raw_request: Request):
     raw_key  = _extract_api_key(raw_request)
@@ -374,6 +384,7 @@ async def list_models(raw_request: Request):
             if model_n == "*":
                 if node not in URL_MAP:
                     continue
+                _wc_models: list = []
                 try:
                     _wc_models = await _node_model_ids(node)
                     _wc_loaded = await _node_loaded_ctx(node)
@@ -393,7 +404,18 @@ async def list_models(raw_request: Request):
                                 _wc_entry["context_window"] = _wc_ctx
                             native_models.append(_wc_entry)
                 except Exception:
-                    pass
+                    # Unreachable node: a powered-down host keeps listing its last known models.
+                    _wc_models = await _asleep_cached_models(node)
+                for _wc_m in _wc_models:
+                    mid = f"{_wc_m}@{node}"
+                    if mid not in seen and mid not in existing_ids:
+                        seen.add(mid)
+                        native_models.append({
+                            "id": mid, "object": "model",
+                            "owned_by": "moe-sovereign", "created": _model_created,
+                            "description": f"Direkt via {node}",
+                            "display_name": f"{_wc_m} ({node})",
+                        })
                 continue
             model_id = f"{model_n}@{node}" if node else model_n
             if model_id not in seen and model_id not in existing_ids:

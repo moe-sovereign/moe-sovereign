@@ -97,6 +97,7 @@ nav:
     - Expert Templates: admin/templates.md
     - Claude Code Profiles: admin/profiles.md
     - Skills: admin/skills.md
+    - Inference Hosts & Power: admin/inference-hosts.md
     - Monitoring & Processes: admin/monitoring.md
     - Starfleet — Ambient Intelligence: system/starfleet.md
     - Maintenance & Disk Management: admin/maintenance.md

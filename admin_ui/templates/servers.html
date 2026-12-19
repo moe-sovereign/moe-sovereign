@@ -164,6 +164,17 @@ async function loadAll() {
     return;
   }
 
+  // Power state per instance (host sleeping/waking is not the same as "offline").
+  let hostState = {};
+  try {
+    const inv = await fetch('/api/hosts').then(r => r.ok ? r.json() : null);
+    if (inv) {
+      const byHost = {};
+      inv.instances.forEach(i => { byHost[i.name] = i.host_id; });
+      Object.keys(byHost).forEach(n => { hostState[n] = (inv.states[byHost[n]] || {}).state || 'unknown'; });
+    }
+  } catch (e) { /* inventory is optional for the health view */ }
+
   // Match by server name (robust against ordering differences)
   data.forEach(srv => {
     const name  = srv.name;
@@ -177,8 +188,14 @@ async function loadAll() {
       if (lat)  lat.textContent  = `${srv.latency_ms} ms`;
       if (mCnt) mCnt.textContent = srv.models_count;
     } else {
-      badge.className   = 'badge bg-danger';
-      badge.textContent = 'offline';
+      const ps = hostState[name];
+      if (ps === 'sleeping' || ps === 'waking' || ps === 'stopping' || ps === 'draining') {
+        badge.className   = ps === 'waking' ? 'badge bg-warning text-dark' : 'badge bg-secondary';
+        badge.textContent = ps;
+      } else {
+        badge.className   = 'badge bg-danger';
+        badge.textContent = 'offline';
+      }
       if (lat)  lat.textContent  = '–';
       if (mCnt) mCnt.textContent = '–';
     }
@@ -204,6 +221,17 @@ async function loadModels(idx, serverName) {
       return r.json();
     });
     if (loading) loading.style.display = 'none';
+    if (table && models.length && models[0].cached) {
+      // Instance unreachable (e.g. host asleep): show the last known list, clearly marked.
+      let note = document.getElementById(`srv-models-cached-${idx}`);
+      if (!note) {
+        note = document.createElement('div');
+        note.id = `srv-models-cached-${idx}`;
+        note.className = 'small text-warning mb-1';
+        table.parentNode.insertBefore(note, table);
+      }
+      note.textContent = `cached list (instance not reachable) — last seen ${models[0].last_seen_at || '?'}`;
+    }
     if (table) {
       const tbody = table.querySelector('tbody');
       tbody.innerHTML = '';

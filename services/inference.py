@@ -768,7 +768,7 @@ async def _invoke_judge_with_retry(
             # Floating mode: model set but URL empty → discover best node
             if (state.get("judge_model_override") or "").strip() and not (state.get("judge_url_override") or "").strip():
                 _all_eps = [s["name"] for s in INFERENCE_SERVERS_LIST]
-                _node = await _select_node(_jm, _all_eps, user_id=state.get("user_id", ""))
+                _node = await _select_node(_jm, _all_eps, user_id=state.get("user_id", ""), request_state=state)
                 _ju  = _node.get("url") or URL_MAP.get(_node["name"], "")
                 _jt  = _node.get("token", "ollama")
                 logger.info("🌐 Floating judge: %s → %s", _jm, _node["name"])
@@ -1359,7 +1359,7 @@ async def _invoke_planner_with_retry(
     # Floating mode: model set but URL empty → discover best node
     if (state.get("planner_model_override") or "").strip() and not (state.get("planner_url_override") or "").strip():
         _all_eps = [s["name"] for s in INFERENCE_SERVERS_LIST]
-        _node = await _select_node(_pm, _all_eps, user_id=state.get("user_id", ""))
+        _node = await _select_node(_pm, _all_eps, user_id=state.get("user_id", ""), request_state=state)
         _pu = _node.get("url") or URL_MAP.get(_node["name"], "")
         _pt = _node.get("token", "ollama")
         logger.info("🌐 Floating planner: %s → %s", _pm, _node["name"])
@@ -1618,7 +1618,7 @@ async def _get_judge_llm(state: "AgentState") -> "ChatOpenAI":
     if m and not u:
         # Floating judge: discover the best node for this model
         all_eps = [s["name"] for s in INFERENCE_SERVERS_LIST]
-        node = await _select_node(m, all_eps, user_id=state.get("user_id", ""))
+        node = await _select_node(m, all_eps, user_id=state.get("user_id", ""), request_state=state)
         _url = node.get("url") or URL_MAP.get(node["name"], "")
         _tok = node.get("token", "ollama")
         logger.info(f"🌐 Floating judge: {m} → {node['name']}")
@@ -1652,7 +1652,7 @@ async def _get_planner_llm(state: "AgentState") -> "ChatOpenAI":
     if m and not u:
         # Floating planner: discover the best node for this model
         all_eps = [s["name"] for s in INFERENCE_SERVERS_LIST]
-        node = await _select_node(m, all_eps, user_id=state.get("user_id", ""))
+        node = await _select_node(m, all_eps, user_id=state.get("user_id", ""), request_state=state)
         _url = node.get("url") or URL_MAP.get(node["name"], "")
         _tok = node.get("token", "ollama")
         logger.info(f"🌐 Floating planner: {m} → {node['name']}")
@@ -1861,7 +1861,29 @@ def _node_vram_by_url(base_url: str) -> float:
 
 
 async def _select_node(model_name: str, allowed_endpoints: List[str],
-                       user_id: str = "", priority: str = "normal") -> dict:
+                       user_id: str = "", priority: str = "normal",
+                       request_state: Optional[dict] = None) -> dict:
+    """Select a node, preferring awake hosts, and wake the chosen host if it sleeps.
+
+    Power policy (see services/host_wake.py): sleeping hosts are dropped from the
+    candidates unless the model is served nowhere else; a sleeping choice is woken
+    and awaited for at most the remaining request budget. Without host management
+    (no Valkey mirror) this is exactly the previous behaviour.
+    """
+    from services import host_wake
+    redis_cli = state.redis_client
+    allowed = await host_wake.prefer_awake(redis_cli, list(allowed_endpoints), model_name)
+    node = await _select_node_impl(model_name, allowed, user_id, priority)
+    name = node.get("name", "") if isinstance(node, dict) else ""
+    if name and await host_wake.node_state(redis_cli, name) in host_wake.ASLEEP_STATES:
+        budget = await host_wake.wake_budget_s(redis_cli, name, request_state)
+        logger.info("⏻ node %s is asleep — waking its host (waiting up to %.0fs)", name, budget)
+        await host_wake.ensure_awake(redis_cli, name, timeout_s=budget)
+    return node
+
+
+async def _select_node_impl(model_name: str, allowed_endpoints: List[str],
+                            user_id: str = "", priority: str = "normal") -> dict:
     """Selects the optimal node for model_name from the allowed endpoints.
 
     Strategy (4 phases):

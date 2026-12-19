@@ -5,6 +5,37 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [Unreleased] - 2026-12-15
+
+### Added
+
+- **Host-centric inference inventory with power management** (`services/host_registry.py`,
+  `host_power.py`, `host_controller.py`, `host_inventory.py`, `host_wake.py`; MoE Admin → Configuration).
+  Hosts (OS IP, optional BMC via Redfish/IPMI, Wake-on-LAN, SSH shutdown) own instances; the instance URL is
+  derived from the host. PostgreSQL (`inference_hosts`, `inference_instances`, `instance_model_cache`,
+  `host_power_events`) is the source of truth and `INFERENCE_SERVERS` in `.env` is regenerated from it, so the
+  orchestrator reads the same flat list as before. Existing lists are migrated by IP; migrated hosts start with
+  power management off and protected.
+- **Idle shutdown and wake on demand.** A host powers off only when every enabled instance exceeded
+  `max(host keepalive, instance keepalive)` and no model is loaded (`/api/ps`); a probe failure blocks the shutdown.
+  Instance keepalive overrides must be greater than the host value. Requests prefer awake nodes and wake a sleeping host
+  only if the model is served nowhere else, within the request deadline (`HostAsleepError` otherwise).
+- **Cached model lists** keep models of sleeping hosts visible in `/servers`, `/v1/models` and routing (`cached`/asleep flag).
+- **Per-host SSH alias and key path** (`ssh_host_alias`, `ssh_key_path`): HostName/User/Port from the container's ssh config
+  (`HOST_POWER_SSH_CONFIG`), key overriding the global one. WoL can be sent through a relay host over SSH because
+  container broadcasts do not reach the LAN. The connection test never powers a host off.
+- Documentation: `docs/admin/inference-hosts.md`.
+
+### Changed
+
+- **Power timeouts from measurements.** N07-M10 (Redfish, 2026-12-15, single idle run): shutdown to BMC `Off` ≤ 30 s,
+  `On` to reachable SSH ≈ 122 s. Stop grace reduced from 300 s to 180 s; boot timeout of N07 set to 420 s; the default
+  for not yet measured hosts stays 900 s.
+- Admin image installs `ipmitool`; the instance table has 15 columns (host select, port, keepalive override).
+
+### Notes
+
+- A BMC can report a stale `PowerState: Off` for a running host; host state is derived from instance port probes, not the BMC.
 ## [Unreleased] - 2026-11-25
 
 ### Fixed

@@ -289,7 +289,7 @@ async def expert_worker(state_: AgentState):
             if not raw_ep or raw_ep == [""] or raw_ep == [""]:
                 raw_ep = [s["name"] for s in INFERENCE_SERVERS_LIST]
                 logger.info(f"🌐 Floating mode: searching all {len(raw_ep)} nodes for {model_name}")
-            selected   = await _select_node(model_name, raw_ep, user_id=state_.get("user_id", ""))
+            selected   = await _select_node(model_name, raw_ep, user_id=state_.get("user_id", ""), request_state=state_)
             endpoint   = selected["name"]
             url        = selected.get("url") or URL_MAP.get(endpoint) or ""
             if not url:
