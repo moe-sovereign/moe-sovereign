@@ -5,6 +5,27 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [Unreleased] - 2026-12-20
+
+### Added
+
+- **Joint v1 answer verifier endpoint** (`routes/verify.py`, `services/verifier_contract.py`, JSON schemas in
+  `schemas/joint_v1/`): `POST /v1/verify` returns a verification envelope for a question and an answer; it needs an
+  API key like every other `/v1` route. `scripts/verifier_server.py` serves the scoring model and reports a model
+  digest in `/health`. Optional service `moe-verifier` (compose profile `verifier`); its port is bound to
+  `127.0.0.1` and the orchestrator reaches it over the compose network. Optional `VERIFIER_INTERNAL_TOKEN` adds a
+  Bearer check (constant-time); without it the verifier accepts any caller on its network. Settings: `VERIFIER_*`
+  in `.env.example`. Default `VERIFIER_MODE=off`.
+- `benchmarks/common/state_manifest.py` and `zero_leak_harness.py`: run manifest over ten state surfaces with
+  secret redaction, used to detect state drift between benchmark runs. Calibration helper:
+  `benchmarks/orchestration_suite/prm/calibrate_verifier.py`.
+- The installer checks `VERIFIER_HOST_PORT` like the other host ports.
+
+### Fixed
+
+- `services/quality_gate.py` called `run_dspy_teleprompter_gate`, which no longer exists, so a trace with assertion
+  tiers raised `NameError`. It now uses `check_trace_assertion_tiers`.
+
 ## [Unreleased] - 2026-12-19
 
 ### Added

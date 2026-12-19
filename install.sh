@@ -307,6 +307,7 @@ _MOE_HOST_PORTS=(
   "MARQUEZ_ADMIN_PORT:5001:codex"
   "MARQUEZ_WEB_PORT:3030:codex"
   "LAKEFS_HOST_PORT:8010:codex"
+  "VERIFIER_HOST_PORT:8120:verifier"
 )
 
 # True when something on this host already listens on TCP port $1.
