@@ -43,6 +43,14 @@ def version_tuple(text: str) -> tuple:
     return tuple(int(n) for n in re.findall(r"\d+", str(text))[:6])
 
 
+_PRERELEASE = re.compile(r"(?i)(?:^|[-.+_ ])(?:rc|alpha|beta|preview|pre|dev|snapshot|nightly|canary)(?![a-z])")
+
+
+def is_prerelease(text: str) -> bool:
+    """True for a release candidate, alpha, beta, nightly and similar ("v4.0.0-rc.7")."""
+    return bool(_PRERELEASE.search(str(text)))
+
+
 # Relation pairs that are logically contradictory (subject → rel → object).
 # If (A)-[TREATS]->(B) exists and a new triple (A)-[CAUSES]->(B) arrives → conflict.
 _CONTRADICTORY_PAIRS: Dict[str, List[str]] = {
@@ -1085,23 +1093,34 @@ class GraphRAGManager:
         if not current:
             return 0
         new_v = version_tuple(obj)
-        newer_exists = bool(new_v) and any(version_tuple(c) > new_v for c in current if version_tuple(c))
+        stable = [c for c in current if not is_prerelease(c)]
+        if is_prerelease(obj) and stable:
+            # a pre-release is never the "current version" while a stable one is stored
+            newer_exists, by = True, max(stable, key=version_tuple)
+        else:
+            # a stable value competes with stable ones only; a pre-release with pre-releases
+            rivals = [c for c in current if is_prerelease(c) == is_prerelease(obj)]
+            newer_exists = bool(new_v) and any(version_tuple(c) > new_v for c in rivals if version_tuple(c))
+            by = max(rivals, key=version_tuple) if rivals else ""
         if newer_exists:
-            # history only: the stored current version is newer than this one
+            # history only: the stored current version outranks this one
             await session.run(
                 f"MATCH (a:Entity {{name: $s}})-[r:{rel_type}]->(b:Entity {{name: $o}}) "
                 "SET r.valid_to = timestamp(), r.superseded_by = $by",
-                {"s": subject, "o": obj, "by": max(current, key=version_tuple)},
+                {"s": subject, "o": obj, "by": by},
             )
             return 0
+        # a stable release closes older values, and pre-releases of the same or an earlier line
+        closable = [c for c in current if is_prerelease(obj) or not is_prerelease(c)
+                    or (version_tuple(c)[:3] <= new_v[:3])]
         await session.run(
             f"MATCH (a:Entity {{name: $s}})-[r:{rel_type}]->(x:Entity) "
-            "WHERE r.valid_to IS NULL AND x.name <> $o AND coalesce(r.verified, false) = false "
+            "WHERE r.valid_to IS NULL AND x.name IN $closable AND coalesce(r.verified, false) = false "
             "AND r.source = 'extracted' SET r.valid_to = timestamp(), r.superseded_by = $o",
-            {"s": subject, "o": obj},
+            {"s": subject, "o": obj, "closable": closable},
         )
-        logger.info("GraphRAG: %s %s %s supersedes %s", subject, rel_type, obj, current)
-        return len(current)
+        logger.info("GraphRAG: %s %s %s supersedes %s", subject, rel_type, obj, closable)
+        return len(closable)
 
     async def extract_and_ingest(
         self,
