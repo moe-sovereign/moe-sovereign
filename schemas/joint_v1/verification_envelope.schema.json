@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://moe-sovereign.org/schemas/joint_v1/verification_envelope.schema.json",
+  "title": "Joint 5-State Verification Envelope (joint_v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "envelope_id",
+    "subject_type",
+    "subject_id",
+    "state",
+    "outcome",
+    "claim_type",
+    "actor",
+    "timestamp_utc",
+    "evidence_hash"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "joint_v1"
+    },
+    "envelope_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "subject_type": {
+      "type": "string",
+      "enum": ["job", "artifact", "experiment_run", "claim"]
+    },
+    "subject_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "state": {
+      "type": "string",
+      "enum": [
+        "claimed_complete",
+        "execution_succeeded",
+        "result_verified",
+        "reproduced",
+        "accepted"
+      ]
+    },
+    "previous_state": {
+      "type": ["string", "null"],
+      "enum": [
+        "claimed_complete",
+        "execution_succeeded",
+        "result_verified",
+        "reproduced",
+        "accepted",
+        null
+      ]
+    },
+    "outcome": {
+      "type": "string",
+      "enum": [
+        "ok",
+        "execution_failed",
+        "execution_timed_out",
+        "masking_rejected",
+        "input_tampered",
+        "verification_rejected",
+        "verification_uncertain"
+      ]
+    },
+    "claim_type": {
+      "type": "string",
+      "enum": ["deterministic", "hybrid", "analytical"]
+    },
+    "actor": {
+      "type": "string",
+      "minLength": 1
+    },
+    "timestamp_utc": {
+      "type": "string",
+      "minLength": 1
+    },
+    "evidence_hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "execution_evidence": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "required": [
+        "exit_code",
+        "timed_out",
+        "masking_flags",
+        "input_tampered",
+        "stdout_sha256",
+        "stderr_sha256",
+        "duration_ms"
+      ],
+      "properties": {
+        "exit_code": { "type": "integer" },
+        "timed_out": { "type": "boolean" },
+        "masking_flags": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "input_tampered": { "type": "boolean" },
+        "stdout_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "stderr_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "duration_ms": { "type": "integer", "minimum": 0 },
+        "env_digest": { "type": ["string", "null"] },
+        "resource_spec": { "type": ["object", "null"] }
+      }
+    },
+    "verifier_verdict": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "required": [
+        "verifier_id",
+        "calibration_profile",
+        "calibration_status",
+        "checks_passed",
+        "checks_failed"
+      ],
+      "properties": {
+        "verifier_id": { "type": "string", "minLength": 1 },
+        "verifier_model_digest": { "type": ["string", "null"] },
+        "raw_score": { "type": ["number", "null"] },
+        "calibrated_score": { "type": ["number", "null"] },
+        "calibration_profile": { "type": "string" },
+        "calibration_status": {
+          "type": "string",
+          "enum": ["calibrated", "uncalibrated_fallback", "deterministic_only"]
+        },
+        "checks_passed": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "checks_failed": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "decision_id": { "type": ["string", "null"] }
+      }
+    },
+    "reproduction": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "required": [
+        "reproducer_actor",
+        "original_owner",
+        "matching_code_version",
+        "matching_inputs_sha256",
+        "matching_env_digest",
+        "matching_resources",
+        "output_sha256"
+      ],
+      "properties": {
+        "reproducer_actor": { "type": "string", "minLength": 1 },
+        "original_owner": { "type": "string", "minLength": 1 },
+        "matching_code_version": { "type": "boolean" },
+        "matching_inputs_sha256": { "type": "boolean" },
+        "matching_env_digest": { "type": "boolean" },
+        "matching_resources": { "type": "boolean" },
+        "output_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+      }
+    }
+  }
+}

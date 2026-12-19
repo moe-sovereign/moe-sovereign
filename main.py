@@ -1391,6 +1391,7 @@ from routes.codex_proxy      import router as _codex_proxy_router
 from routes.context_search   import router as _context_search_router
 from routes.embeddings       import router as _embeddings_router
 from routes.gates            import router as _gates_router
+from routes.verify           import router as _verify_router
 from routes.handover         import router as _handover_router
 from routes.kpi              import router as _kpi_router
 from routes.debate_analysis  import router as _debate_analysis_router
@@ -1412,6 +1413,7 @@ app.include_router(_anthropic_router)
 app.include_router(_codex_proxy_router)
 app.include_router(_context_search_router)
 app.include_router(_gates_router)
+app.include_router(_verify_router)
 app.include_router(_handover_router)
 app.include_router(_embeddings_router)
 app.include_router(_kpi_router)

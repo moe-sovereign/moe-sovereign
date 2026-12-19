@@ -257,10 +257,11 @@ def evaluate_quality_gate(state_: dict) -> QualityGateDecision:
     if trust_verdict == "BLOCK":
         return QualityGateDecision("block", "verifier_block" if verifier_verdict == "BLOCK" else "trust_score_block", cynefin_domain)
 
-    # Optional 3-tier assertion gate check via DSPy teleprompter trace if provided
+    # Optional 3-tier assertion gate check via trace assertion tiers if provided
     trace_data = state_.get("dspy_trace") or state_.get("trace")
     if isinstance(trace_data, dict):
-        dspy_res = run_dspy_teleprompter_gate(trace_data)
+        # Replaced removed run_dspy_teleprompter_gate with check_trace_assertion_tiers to prevent NameError.
+        dspy_res = check_trace_assertion_tiers(trace_data)
         if not dspy_res.get("passed"):
             return QualityGateDecision("block", f"dspy_tier{dspy_res.get('tier_failed')}_failed:{dspy_res.get('reason')}", cynefin_domain)
 

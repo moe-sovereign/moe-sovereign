@@ -1037,6 +1037,30 @@ services:
     networks:
       - authentik_network
 
+  moe-verifier:
+    build:
+      context: .
+      dockerfile: Dockerfile.verifier
+    container_name: moe-verifier
+    profiles: [verifier]
+    restart: unless-stopped
+    environment:
+      VERIFIER_HOST: 0.0.0.0
+      VERIFIER_PORT: 8120
+      VERIFIER_MODEL_DIR: /models/verifier
+      VERIFIER_INTERNAL_TOKEN: ${VERIFIER_INTERNAL_TOKEN:-}
+    volumes:
+      - ${VERIFIER_MODEL_DIR:-./models/verifier}:/models/verifier:ro
+    ports:
+      - "127.0.0.1:${VERIFIER_HOST_PORT:-8120}:8120"   # loopback only; the orchestrator reaches it over the compose network
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8120/health',timeout=3).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - default
+
 volumes:
   caddy_data:
   caddy_config:
