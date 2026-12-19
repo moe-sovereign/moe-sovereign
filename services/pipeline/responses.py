@@ -57,6 +57,7 @@ from metrics import (
     PROM_JUDGE_REFINED, PROM_EXPERT_FAILURES,
     PROM_SYNTHESIS_CREATED, PROM_THOMPSON,
 )
+from services.pipeline.native_proxy import explicit_native_request
 from services.auth import _validate_api_key, _extract_api_key, _extract_session_id
 from services.kafka import _kafka_publish
 from services.routing import (
@@ -499,6 +500,16 @@ async def responses_api(raw_request: Request, request: _ResponsesRequest):
     def dataset_user_query(*a, **kw): return {}
     def dataset_response(*a, **kw): return {}
     response_id = f"resp_{uuid.uuid4().hex}"
+    if "@" in request.model:
+        raw_key = _extract_api_key(raw_request)
+        user_ctx = await _validate_api_key(raw_key) if raw_key else {"error": "invalid_key"}
+        if "error" in user_ctx:
+            status = 429 if user_ctx["error"] == "budget_exceeded" else 401
+            return JSONResponse(status_code=status, content={"error": {"code": user_ctx["error"]}})
+        direct = await explicit_native_request(raw_request, await raw_request.json(), user_ctx, response_id,
+                                               _extract_session_id(raw_request), api="responses")
+        if direct is not None:
+            return direct
     _ol_run_id = await _ol_start(
         "responses_api",
         inputs=[dataset_user_query("")],

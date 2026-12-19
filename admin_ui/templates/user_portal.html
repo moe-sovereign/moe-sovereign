@@ -1440,6 +1440,7 @@ const CSRF_TOKEN = "{{ csrf_token }}";
                 <th>Key-Prefix</th>
                 <th>Label</th>
                 <th>CC Profile</th>
+                <th>{{ t(request, 'portal.native_context') }}</th>
                 <th title="KI-gestützte dynamische Experten-Auswahl">Dyn. Routing</th>
                 <th title="Nur lokale Inference-Endpoints verwenden (kein Cloud-API-Zugriff)">Local Only</th>
                 <th>{{ t(request, 'portal.col_created') }}</th>
@@ -1472,6 +1473,18 @@ const CSRF_TOKEN = "{{ csrf_token }}";
                   {% else %}
                   <small class="text-muted">—</small>
                   {% endif %}
+                </td>
+                <td>
+                  <select class="form-select form-select-sm"
+                          aria-label="{{ t(request, 'portal.native_context') }} · {{ k.key_prefix }}"
+                          data-url="/user/api/keys/{{ k.id }}/native-context" data-saved="{{ k.native_context_mode or '' }}"
+                          onchange="saveNativeContext(this)">
+                    {% if not k.native_context_mode %}
+                    <option value="" selected disabled>{{ t(request, 'portal.native_legacy') }}</option>
+                    {% endif %}
+                    <option value="raw"{% if k.native_context_mode == 'raw' %} selected{% endif %}>{{ t(request, 'portal.native_raw') }}</option>
+                    <option value="enriched"{% if k.native_context_mode == 'enriched' %} selected{% endif %}>{{ t(request, 'portal.native_enriched') }}</option>
+                  </select>
                 </td>
                 <td>
                   <div class="form-check form-switch d-flex justify-content-center mb-0"
@@ -1513,7 +1526,7 @@ const CSRF_TOKEN = "{{ csrf_token }}";
                 </td>
               </tr>
               {% else %}
-              <tr><td colspan="9" class="text-muted text-center py-3">{{ t(request, 'portal.no_api_keys') }}</td></tr>
+              <tr><td colspan="10" class="text-muted text-center py-3">{{ t(request, 'portal.no_api_keys') }}</td></tr>
               {% endfor %}
             </tbody>
           </table>
@@ -1576,6 +1589,8 @@ const CSRF_TOKEN = "{{ csrf_token }}";
           window.location.reload();
         }
       }
+
+      {% include "native_context_script.html" %}
 
       async function saveKeyDynamicRouting(keyId, enabled) {
         const r = await fetch(`/user/api/keys/${keyId}/dynamic-routing`, {

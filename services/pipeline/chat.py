@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 import state
+from services.pipeline.native_proxy import forward_native, resolve_native_endpoint
 from services.pipeline.disconnect import ClientDisconnected, run_until_disconnect
 from services.research_threads import research_thread_id
 import starfleet_config as _starfleet
@@ -51,7 +52,7 @@ from config import (
     RESEARCH_ROUTES_ENABLED,
     JUDGE_MODEL, JUDGE_URL, JUDGE_TOKEN,
     PLANNER_MODEL, PLANNER_URL, PLANNER_TOKEN,
-    URL_MAP, TOKEN_MAP, API_TYPE_MAP, TIMEOUT_MAP, INFERENCE_SERVERS_LIST, INFERENCE_DEFAULT_TIMEOUT,
+    URL_MAP, TOKEN_MAP, INFERENCE_SERVERS_LIST, INFERENCE_DEFAULT_TIMEOUT,
     MODES, _MODEL_ID_TO_MODE, _CLAUDE_PRETTY_NAMES, _model_display_name,
     MAX_GRAPH_CONTEXT_CHARS, MCP_URL, GRAPH_VIA_MCP,
     CACHE_HIT_THRESHOLD, SOFT_CACHE_THRESHOLD, SOFT_CACHE_MAX_EXAMPLES,
@@ -435,7 +436,7 @@ async def _agent_writeback_traced(chat_id: str, *args, **kwargs) -> None:
 
 async def _wrap_agent_writeback_sse(
     body_iterator, chat_id: str, query: str, scope: str, tenant_id, user_id: str,
-    source_model: str, session_id: str, api_key_id: str = "",
+    source_model: str, session_id: str, api_key_id: str = "", evidence: str = "",
 ):
     """Passes an SSE chunk stream through byte-for-byte unchanged while
     accumulating the assistant's text content, firing agent_writeback() once
@@ -482,7 +483,7 @@ async def _wrap_agent_writeback_sse(
             chat_id,
             query, "".join(content_parts), scope, tenant_id, user_id, source_model,
             session_id or "", state.redis_client, state.agent_cache_collection,
-            path="openai", api_key_id=api_key_id,
+            path="openai", api_key_id=api_key_id, evidence=evidence,
         ))
 
 
@@ -1887,71 +1888,17 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
 
     # Native LLM? check model_endpoint permission — only if no template and no MoE mode
     # Supports "model_name" (legacy) and "model_name@node" (new, OpenWebUI format)
-    _native_endpoint: Optional[dict] = None
-    _user_conns_map: dict = {}
-    try:
-        _user_conns_map = json.loads(user_ctx.get("user_connections_json", "{}") or "{}")
-    except Exception:
-        pass
+    _native_endpoint = None
     if not _tmpl_override and request.model not in _MODEL_ID_TO_MODE:
-        # Two-pass: exact matches first, wildcards second — prevents *@AIHUB from shadowing
-        # specific entries like qwen2.5:7b-ctx128k@N04-RTX that appear later in the list.
-        _ep_entries = user_perms.get("model_endpoint", [])
-        for _wildcard_pass in (False, True):
-            for _ep_entry in _ep_entries:
-                _ep_model, _, _ep_node = _ep_entry.partition("@")
-                if _ep_node not in URL_MAP:
-                    continue
-                _is_wildcard = _ep_model == "*"
-                if _is_wildcard != _wildcard_pass:
-                    continue
-                if (_ep_model == _req_model_base or _is_wildcard) and \
-                   (_req_node_hint is None or _req_node_hint == _ep_node):
-                    _native_endpoint = {
-                        "url":      URL_MAP[_ep_node],
-                        "token":    TOKEN_MAP.get(_ep_node, "ollama"),
-                        "model":    _req_model_base,
-                        "node":     _ep_node,
-                        "api_type": API_TYPE_MAP.get(_ep_node, "ollama"),
-                        "timeout":  TIMEOUT_MAP.get(_ep_node, INFERENCE_DEFAULT_TIMEOUT),
-                    }
-                    break
+        _native_endpoint = resolve_native_endpoint(_req_model_base, _req_node_hint, user_ctx, user_perms)
+        if user_ctx.get("native_context_mode") in ("raw", "enriched"):
             if _native_endpoint:
-                break
-        # Fallback: user-owned private connections (lower priority than global URL_MAP)
-        if not _native_endpoint and _user_conns_map:
-            if _req_node_hint and _req_node_hint in _user_conns_map:
-                _uc = _user_conns_map[_req_node_hint]
-                _native_endpoint = {
-                    "url":        _uc["url"],
-                    "token":      _uc.get("api_key") or "ollama",
-                    "model":      _req_model_base,
-                    "node":       _req_node_hint,
-                    "api_type":   _uc.get("api_type", "openai"),
-                    "timeout":    _uc.get("timeout", INFERENCE_DEFAULT_TIMEOUT),
-                    "_user_conn": True,
-                }
-            elif not _req_node_hint:
-                # Bare model name: check models_cache of each user connection.
-                # models_cache stores rich dicts {id, tags, ...} — match on the 'id' field.
-                for _cname, _uc in _user_conns_map.items():
-                    _mc = _uc.get("models_cache", [])
-                    _mc_ids = {
-                        (m.get("id", "") if isinstance(m, dict) else str(m))
-                        for m in _mc
-                    }
-                    if _req_model_base in _mc_ids:
-                        _native_endpoint = {
-                            "url":        _uc["url"],
-                            "token":      _uc.get("api_key") or "ollama",
-                            "model":      _req_model_base,
-                            "node":       _cname,
-                            "api_type":   _uc.get("api_type", "openai"),
-                            "timeout":    _uc.get("timeout", INFERENCE_DEFAULT_TIMEOUT),
-                            "_user_conn": True,
-                        }
-                        break  # first matching connection wins
-
+                return await forward_native(raw_request, await raw_request.json(), _native_endpoint, user_ctx,
+                                            user_perms, chat_id, session_id)
+            if _req_node_hint:
+                return JSONResponse(status_code=403, content={"error": {
+                    "message": "Native model or node is not granted", "code": "model_not_authorized",
+                }})
 
     # Resolved template info for live monitoring (populated when dynamic routing fires).
     _resolved_tmpl_name: str = ""
@@ -2789,6 +2736,7 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                 }
                 _agent_hit_headers = dict(_moe_resp_headers or {})
                 _agent_hit_headers["X-MoE-Agent-Cache"] = "hit"
+                asyncio.create_task(_deregister_active_request(chat_id))
                 if request.stream:
                     return StreamingResponse(
                         _wrap_completion_as_sse(_agent_hit_completion, chat_id, request.model),
@@ -2939,7 +2887,7 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                     _tc_resp.body_iterator = _wrap_agent_writeback_sse(
                         _tc_resp.body_iterator, chat_id, _agent_turn.query, _agent_turn.scope,
                         _agent_tenant_id, user_id, _tc_model, session_id,
-                        api_key_id=api_key_id,
+                        api_key_id=api_key_id, evidence=_agent_turn.evidence,
                     )
                 else:
                     _tc_choice = (_tc_resp.get("choices") or [{}])[0]
@@ -2951,7 +2899,7 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                             _agent_turn.query, _tc_msg["content"], _agent_turn.scope,
                             _agent_tenant_id, user_id, _tc_model, session_id or "",
                             state.redis_client, state.agent_cache_collection, path="openai",
-                            api_key_id=api_key_id,
+                            api_key_id=api_key_id, evidence=_agent_turn.evidence,
                         ))
 
             # ── Live-monitoring deregistration (fixes pre-existing gap) ───────

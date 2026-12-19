@@ -86,6 +86,7 @@ async def _db_fallback_key_lookup(key_hash: str) -> Optional[dict]:
             "user_connections_json": "{}",
             "default_cc_profile_id": "",
             "key_cc_profile_id": "",
+            "native_context_mode": row.get("native_context_mode") or "",
             "dynamic_routing":  "1" if row.get("dynamic_routing") else "0",
             "local_only_routing": "1" if row.get("local_only_routing") else "0",
         }

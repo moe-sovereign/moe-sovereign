@@ -988,16 +988,23 @@ async function openUserDetail(uid, name, activeTab = 'tab-budget') {
   <!-- API Keys Tab -->
   <div class="tab-pane" id="tab-keys">
     <table class="table table-sm mb-2">
-      <thead class="table-light"><tr><th>Prefix</th><th>Label</th><th>Last used</th><th>Status</th><th></th></tr></thead>
+      <thead class="table-light"><tr><th>Prefix</th><th>Label</th><th>{{ t(request, 'portal.native_context') }}</th><th>Last used</th><th>Status</th><th></th></tr></thead>
       <tbody>
         ${keys.map(k=>`<tr>
           <td><code>${k.key_prefix}...</code></td>
           <td>${k.label||'—'}</td>
+          <td><select class="form-select form-select-sm" aria-label="{{ t(request, 'portal.native_context') }} · ${k.key_prefix}"
+                      data-url="/api/users/${encodeURIComponent(uid)}/keys/${encodeURIComponent(k.id)}/native-context"
+                      data-saved="${k.native_context_mode || ''}" onchange="saveNativeContext(this)">
+            ${k.native_context_mode ? '' : '<option value="" selected disabled>{{ t(request, "portal.native_legacy") }}</option>'}
+            <option value="raw"${k.native_context_mode === 'raw' ? ' selected' : ''}>{{ t(request, 'portal.native_raw') }}</option>
+            <option value="enriched"${k.native_context_mode === 'enriched' ? ' selected' : ''}>{{ t(request, 'portal.native_enriched') }}</option>
+          </select></td>
           <td><small class="text-muted">${k.last_used_at ? k.last_used_at.slice(0,16) : 'never'}</small></td>
           <td>${k.is_active ? '<span class="badge bg-success" style="font-size:.65rem">Active</span>' : '<span class="badge bg-danger" style="font-size:.65rem">Locked</span>'}</td>
           <td>${k.is_active ? `<button class="btn btn-xs btn-outline-danger" style="font-size:.7rem;padding:.1rem .4rem" onclick="revokeKey('${uid}','${k.id}')"><i class="bi bi-lock"></i></button>` : ''}</td>
         </tr>`).join('')}
-        ${keys.length===0 ? '<tr><td colspan="5" class="text-muted text-center small">No keys</td></tr>' : ''}
+        ${keys.length===0 ? '<tr><td colspan="6" class="text-muted text-center small">No keys</td></tr>' : ''}
       </tbody>
     </table>
     <div class="row g-2 align-items-end">
@@ -1315,6 +1322,8 @@ async function createKey(uid) {
     openUserDetail(uid, userName);
   }
 }
+
+{% include "native_context_script.html" %}
 
 async function revokeKey(uid, kid) {
   if (!confirm('Revoke API Key?')) return;

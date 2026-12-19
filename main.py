@@ -457,6 +457,12 @@ import state as _state_ref
 _state_ref.cache_collection = cache_collection
 _state_ref.route_collection = route_collection
 _state_ref.agent_cache_collection = agent_cache_collection
+if not _EDGE_MODE:
+    try:
+        _state_ref.question_collection = chroma_client.get_or_create_collection(
+            "moe_agent_questions", metadata={"hnsw:space": "cosine"}, embedding_function=None)
+    except Exception as _exc:  # optional index
+        logging.getLogger("MOE-SOVEREIGN").warning("question index unavailable: %s", type(_exc).__name__)
 
 # MODES, _MODEL_ID_TO_MODE imported from config.py
 from config import MODES, _MODEL_ID_TO_MODE
@@ -619,6 +625,7 @@ async def _kafka_consumer_loop() -> None:
                                 expert_domain=_source_expert,
                                 tenant_id=payload.get("tenant_id"),
                                 redis_client=state.redis_client,
+                                evidence=str(payload.get("evidence") or ""),
                             )
                     # Detect ontology gaps: terms not present in Neo4j.
                     # Skip when the request came from an ontology curator template —
@@ -719,6 +726,26 @@ from graph import (
     hypothesis_verifier_node, _route_after_strategy_review,
 )
 
+_entity_index_task = None  # keeps the background sync referenced
+
+
+def _start_entity_index(driver) -> None:
+    """Build and maintain the semantic entity index next to the graph."""
+    global _entity_index_task
+    from config import ENTITY_INDEX_ENABLED
+    from graph_rag import entity_index
+    if not ENTITY_INDEX_ENABLED or _entity_index_task:
+        return
+    try:
+        collection = chroma_client.get_or_create_collection(
+            entity_index.COLLECTION, metadata={"hnsw:space": "cosine"}, embedding_function=None)
+    except Exception as exc:  # the index is optional
+        logger.warning("entity index unavailable: %s", type(exc).__name__)
+        return
+    _state_ref.entity_collection = collection
+    _entity_index_task = asyncio.create_task(entity_index.sync_forever(driver, collection))
+
+
 async def _init_graph_rag() -> None:
     """Initialize the Neo4j GraphRAG Manager with retry logic.
 
@@ -735,6 +762,7 @@ async def _init_graph_rag() -> None:
             await mgr.setup()
             graph_manager = mgr
             import state as _state; _state.graph_manager = mgr
+            _start_entity_index(mgr.driver)
             if CORRECTION_MEMORY_ENABLED:
                 await _ensure_correction_schema(mgr.driver)
             # Initiale Ontologie-Entity-Anzahl setzen

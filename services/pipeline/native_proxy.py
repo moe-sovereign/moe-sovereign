@@ -1,0 +1,280 @@
+"""Authenticated native inference with a client-owned conversation and tool loop."""
+from __future__ import annotations
+
+import json
+import time
+from contextlib import AsyncExitStack
+
+import anyio
+import httpx
+from starlette.responses import JSONResponse, Response, StreamingResponse
+
+from config import API_TYPE_MAP, INFERENCE_DEFAULT_TIMEOUT, TIMEOUT_MAP, TOKEN_MAP, URL_MAP, rate_limits_to_list
+from services.routing import _resolve_template_selection
+from services.rate_limiter import throttle
+from services.inference import _audit_create, _audit_complete
+from metrics import PROM_NATIVE_UNKNOWN
+from services.pipeline.native_context import enrich_native_messages, has_reference, looks_unknown, recheck_payload
+from services.pipeline.native_writeback import NativeWriteback
+from services.pipeline.upstream_errors import map_native_upstream_error
+from services.sovereignty import EgressDenied, assert_egress_allowed, resolve_local_only
+from services.tracking import (
+    _register_active_request, _deregister_active_request, _log_usage_to_db, _increment_user_budget,
+    _record_stage,
+)
+
+def resolve_native_endpoint(model: str, node: str | None, user_ctx: dict, permissions: dict) -> dict | None:
+    """Exact grants precede wildcard grants. Private connections belong to this principal."""
+    grants = permissions.get("model_endpoint") or []
+    for candidate in (model, "*"):
+        for grant in grants:
+            allowed, _, host = grant.partition("@")
+            if allowed == candidate and host in URL_MAP and (node is None or node == host):
+                return {"model": model, "node": host, "url": URL_MAP[host], "token": TOKEN_MAP.get(host, "ollama"),
+                        "api_type": API_TYPE_MAP.get(host, "ollama"), "timeout": TIMEOUT_MAP.get(host, INFERENCE_DEFAULT_TIMEOUT)}
+    try:
+        connections = json.loads(user_ctx.get("user_connections_json") or "{}")
+    except (ValueError, TypeError):
+        return None
+    for host, connection in connections.items():
+        if node is not None:
+            if node != host:
+                continue
+        elif model not in [m.get("id") if isinstance(m, dict) else m for m in connection.get("models_cache", [])]:
+            continue
+        return {"model": model, "node": host, "url": connection["url"], "token": connection.get("api_key") or "ollama",
+                "api_type": connection.get("api_type", "openai"), "timeout": connection.get("timeout", INFERENCE_DEFAULT_TIMEOUT),
+                "rate_limit_config": connection.get("rate_limit_config") or {}, "_user_conn": True}
+    return None
+
+
+async def explicit_native_request(request, body: dict, user_ctx: dict, request_id: str, session_id, *, api: str):
+    """Only explicit native addresses opt the Messages and Responses facades out of template routing."""
+    model = body.get("model", "")
+    if user_ctx.get("native_context_mode") not in ("raw", "enriched") or not isinstance(model, str) or "@" not in model:
+        return None
+    if _resolve_template_selection(user_ctx.get("permissions_json", "{}"), model,
+                                   user_ctx.get("user_templates_json", "{}")).get("template"):
+        return None
+    permissions = json.loads(user_ctx.get("permissions_json") or "{}")
+    model_name, _, node = model.rpartition("@")
+    endpoint = resolve_native_endpoint(model_name, node, user_ctx, permissions)
+    if not endpoint:
+        return JSONResponse({"error": {"code": "model_not_authorized",
+                                      "message": "Native model or node is not granted"}}, status_code=403)
+    if api == "anthropic":
+        from services.cc_fastpath import requires_precision_pipeline
+        if requires_precision_pipeline(body):
+            return JSONResponse({"error": {"code": "precision_pipeline_required",
+                                          "message": "This request requires the MoE precision pipeline."}}, status_code=422)
+    return await forward_native(request, body, endpoint, user_ctx, permissions, request_id, session_id, api=api)
+
+
+def _shared_responses_state(body: dict) -> bool:
+    """Shared backend credentials may carry self-contained turns, never provider-owned state."""
+    if any(body.get(k) for k in ("store", "background", "conversation", "previous_response_id", "prompt")):
+        return True
+
+    def client_tool(tool):
+        if not isinstance(tool, dict):
+            return False
+        if tool.get("type") == "namespace":
+            return all(client_tool(child) for child in tool.get("tools") or [])
+        return tool.get("type") in ("function", "custom") or (
+            tool.get("type") == "tool_search" and tool.get("execution") == "client"
+        )
+
+    if not all(client_tool(t) for t in (body.get("tools") or [])):
+        return True
+    items = body.get("input")
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict) or item.get("type") == "item_reference":
+                return True
+            blocks = item.get("content") or item.get("output")
+            if isinstance(blocks, list) and any(isinstance(b, dict) and b.get("file_id") for b in blocks):
+                return True
+    return False
+
+
+async def _recheck_unknown(client, url: str, headers: dict, payload: dict, parsed: dict, usage: dict):
+    """Ask once more when a short non-streamed answer gives up although facts were attached.
+
+    Returns (raw bytes, parsed response) of the second answer, or None to keep the first one.
+    A streamed answer cannot be taken back once the client has seen it, so only the non-streaming
+    path retries; the streaming path just counts the case.
+    """
+    choice = (parsed.get("choices") or [{}])[0]
+    message = choice.get("message") or {}
+    answer = message.get("content") or ""
+    if message.get("tool_calls") or choice.get("finish_reason") != "stop" or not looks_unknown(answer):
+        return None
+    PROM_NATIVE_UNKNOWN.labels(action="retried").inc()
+    try:
+        r = await client.post(url, headers=headers, json=recheck_payload(payload, answer))
+        r.raise_for_status()
+        second = r.json()
+    except (httpx.HTTPError, ValueError):
+        PROM_NATIVE_UNKNOWN.labels(action="unchanged").inc()
+        return None
+    new = ((second.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    if not new.strip() or looks_unknown(new):
+        PROM_NATIVE_UNKNOWN.labels(action="unchanged").inc()
+        return None
+    PROM_NATIVE_UNKNOWN.labels(action="improved").inc()
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        usage[key] = int(usage.get(key) or 0) + int((second.get("usage") or {}).get(key) or 0)
+    return r.content, second
+
+
+async def forward_native(request, body: dict, endpoint: dict, user_ctx: dict, permissions: dict,
+                         request_id: str, session_id: str | None, *, api: str = "openai"):
+    mode = user_ctx["native_context_mode"]
+    user_id = user_ctx["user_id"]
+    key_id = user_ctx.get("key_id", "")
+    public_model = body["model"]
+    try:
+        assert_egress_allowed(endpoint["url"], resolve_local_only(permissions, user_ctx))
+    except EgressDenied as exc:
+        return JSONResponse({"error": {"code": "local_only_violation", "message": str(exc)}}, status_code=403)
+
+    # Same-wire forwarding preserves provider extensions, content blocks and tool IDs.
+    # An Anthropic-only node needs a Messages client for an unmodified conversation.
+    if api != "anthropic" and endpoint.get("api_type") == "anthropic":
+        return JSONResponse({"error": {"code": "native_protocol_mismatch",
+                                      "message": "Use the Messages API for an Anthropic-only native node."}},
+                            status_code=422)
+    if api == "responses" and not endpoint.get("_user_conn") and _shared_responses_state(body):
+        return JSONResponse({"error": {"code": "native_stateless_required",
+                                      "message": "Shared inference nodes require self-contained Responses input and client tools."}},
+                            status_code=422)
+    writeback = None
+    if mode == "enriched":
+        writeback = NativeWriteback.for_request(body, api, user_id)
+        # Stage trace feeds the live-monitoring diagram (agent branch); the
+        # request id is the chat_id registered below.
+        await _record_stage(request_id, "tool_entry", "started", "native_enriched")
+        body = await enrich_native_messages(body, model=endpoint["model"], user_id=user_id,
+                                            permissions=permissions, api=api, trace_id=request_id)
+        await _record_stage(request_id, "tool_model_call", "started", endpoint["model"])
+    facts_attached = mode == "enriched" and has_reference(body)
+    payload = {**body, "model": endpoint["model"]}
+    for field in ("no_cache", "max_agentic_rounds"):
+        payload.pop(field, None)
+    headers = {"Authorization": f"Bearer {endpoint['token']}"}
+    if api == "anthropic":
+        path = "/v1/messages"
+        headers["x-api-key"] = endpoint["token"]
+        headers["anthropic-version"] = request.headers.get("anthropic-version", "2023-06-01")
+        if "anthropic-beta" in request.headers:
+            headers["anthropic-beta"] = request.headers["anthropic-beta"]
+    elif api == "responses":
+        path = "/v1/responses"
+        if not endpoint.get("_user_conn"):
+            payload["store"] = False
+    else:
+        path = "/v1/chat/completions"
+        if payload.get("stream"):
+            # Request usage for key budgets. Suppress this extra event for clients
+            # that did not ask for it; the conversation payload stays untouched.
+            payload["stream_options"] = {**(payload.get("stream_options") or {}), "include_usage": True}
+    url = endpoint["url"].rstrip("/").removesuffix("/v1") + path
+    limits = rate_limits_to_list((endpoint.get("rate_limit_config") or {}).get("limits", []))
+    await throttle(endpoint["node"], stage="native_dispatch", limit=limits or None,
+                   key=f"user-conn:{user_id}:{endpoint['node']}" if limits else None)
+    started = time.monotonic()
+    stage = "native_" + mode
+    await _register_active_request(chat_id=request_id, user_id=user_id, model=public_model, moe_mode=stage,
+                                   req_type="native", backend_model=endpoint["model"], backend_host=endpoint["node"],
+                                   api_key_id=key_id, client_ip=request.client.host if request.client else "")
+    audit = _audit_create(session_id or "", request_id, endpoint["model"], url, stage, payload)
+    stack = AsyncExitStack()
+    usage = {}
+    status = "error"
+
+    finished = False
+
+    async def finish():
+        nonlocal finished
+        if finished:
+            return
+        finished = True
+        with anyio.CancelScope(shield=True):
+            await close_and_account()
+
+    async def close_and_account():
+        await stack.aclose()
+        if mode == "enriched":
+            await _record_stage(request_id, "tool_model_call", "done")
+        if facts_attached and payload.get("stream") and writeback and looks_unknown(writeback.answer()):
+            PROM_NATIVE_UNKNOWN.labels(action="streaming").inc()
+        if writeback:
+            writeback.store(chat_id=request_id, model=endpoint["model"], session_id=session_id or "",
+                            api_key_id=key_id)
+        prompt = usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0
+        completion = usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0
+        await _audit_complete(audit, {"usage": usage}, prompt, completion, "completed" if status == "ok" else status)
+        await _deregister_active_request(request_id)
+        await _log_usage_to_db(user_id=user_id, api_key_id=key_id, request_id=request_id, model=public_model,
+                               moe_mode=stage, prompt_tokens=prompt, completion_tokens=completion, status=status,
+                               session_id=session_id, latency_ms=round((time.monotonic() - started) * 1000))
+        if (prompt or completion) and not endpoint.get("_user_conn"):
+            await _increment_user_budget(user_id, prompt + completion, prompt_tokens=prompt, completion_tokens=completion)
+
+    async def stream(upstream):
+        nonlocal status
+        failed_event = False
+        try:
+            async for line in upstream.aiter_lines():
+                if line.startswith("data:") and line[5:].strip() != "[DONE]":
+                    try:
+                        event = json.loads(line[5:])
+                        if event.get("error") or event.get("type") in ("error", "response.failed"):
+                            failed_event = True
+                        elif writeback:
+                            writeback.feed_event(event)
+                        details = event.get("response") or event.get("message") or {}
+                        usage.update(event.get("usage") or details.get("usage") or {})
+                    except (ValueError, AttributeError, TypeError):
+                        pass
+                    else:
+                        if (api == "openai" and event.get("choices") == [] and event.get("usage")
+                                and not (body.get("stream_options") or {}).get("include_usage")):
+                            continue
+                yield line + "\n"
+            status = "error" if failed_event else "ok"
+        finally:
+            await finish()
+
+    stream_owns_cleanup = False
+    try:
+        client = await stack.enter_async_context(httpx.AsyncClient(
+            timeout=float(endpoint.get("timeout", INFERENCE_DEFAULT_TIMEOUT)), follow_redirects=False,
+        ))
+        upstream = await stack.enter_async_context(client.stream("POST", url, headers=headers, json=payload))
+        upstream.raise_for_status()
+        response_headers = {"X-MoE-Native-Context": mode}
+        if payload.get("stream"):
+            response = StreamingResponse(stream(upstream), media_type="text/event-stream",
+                                         headers={**response_headers, "X-Accel-Buffering": "no"}, background=finish)
+            stream_owns_cleanup = True
+            return response
+        data = await upstream.aread()
+        parsed = upstream.json()
+        usage.update(parsed.get("usage") or {})
+        if facts_attached and api == "openai":
+            retry = await _recheck_unknown(client, url, headers, payload, parsed, usage)
+            if retry is not None:
+                data, parsed = retry
+        if writeback:
+            writeback.feed_response(parsed)
+        status = "ok"
+        return Response(data, status_code=upstream.status_code, media_type="application/json", headers=response_headers)
+    except (httpx.HTTPError, json.JSONDecodeError) as exc:
+        mapped = map_native_upstream_error(exc, node=endpoint["node"], model=endpoint["model"])
+        if mapped is None:
+            raise
+        return JSONResponse(mapped.body(request_id), status_code=mapped.status_code)
+    finally:
+        if not stream_owns_cleanup:
+            await finish()

@@ -25,5 +25,20 @@ else
     echo "[moe-embed] ${MODEL} already present."
 fi
 
+# llama.cpp starts one thread per host core. Under a CPU quota these threads throttle each
+# other (measured: 21 s instead of 0.1 s per embedding), so pin them to the quota.
+THREADS="${MOE_EMBED_THREADS:-}"
+if [ -z "$THREADS" ] && [ -r /sys/fs/cgroup/cpu.max ]; then
+    read -r QUOTA PERIOD < /sys/fs/cgroup/cpu.max
+    [ "$QUOTA" != "max" ] && THREADS=$(( QUOTA / PERIOD > 0 ? QUOTA / PERIOD : 1 ))
+fi
+if [ -n "$THREADS" ]; then
+    # every pulled model: other services of the stack embed with their own model
+    for NAME in $(ollama list | awk 'NR>1 {print $1}'); do
+        printf 'FROM %s\nPARAMETER num_thread %s\n' "$NAME" "$THREADS" > /tmp/Modelfile
+        ollama create "$NAME" -f /tmp/Modelfile >/dev/null && echo "[moe-embed] ${NAME}: num_thread=${THREADS}"
+    done
+fi
+
 # Hand control back to the server process
 wait "$SERVER_PID"
