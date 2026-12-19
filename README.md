@@ -396,7 +396,7 @@ flowchart LR
 
 ## Ecosystem & Integrations
 
-- [openDesk Edu](https://github.com/opendesk-edu/opendesk-edu) —
+- openDesk Edu —
   Educational digital workplace for universities, with planned
   integration of MoE Sovereign as a self-hosted AI orchestration layer.
 

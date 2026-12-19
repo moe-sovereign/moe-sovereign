@@ -5,6 +5,43 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [Unreleased] - 2026-12-19
+
+### Added
+
+- **Web search chain** (`web_search.py`, `docs/reference/web-search.md`). Result cache, then SearXNG, then keyless
+  direct APIs (GitHub incl. latest release, arXiv, StackExchange, Wikipedia), then DuckDuckGo as the last resort,
+  with a per-backend circuit breaker in Valkey and the metric `moe_web_search_total{backend,result}`. Reason: all
+  general SearXNG engines were refused from a data-centre IP (0 of 30 test questions answered). After the change
+  30 of 30 were answered (2026-12-19, one instance, loose relevance check). Settings: `WEB_SEARCH_*`,
+  optional `GITHUB_TOKEN`. `langgraph-app` and `mcp-precision` map `host.docker.internal` to the host gateway.
+  Measurement script: `benchmarks/web_search_quality.py`.
+- **Native model requests per API key**: "Direct (1:1)" or "With cache and knowledge base" in the API-key table
+  (`docs/portal/keys.md`). The second mode attaches known facts as a reference and writes verified answers back.
+- **Fact expiry for one-value relations.** A newer `HAS_VERSION` value closes older extracted, unverified edges
+  (`valid_to`, `superseded_by`); an older value is stored as history. A pre-release (rc, alpha, beta, nightly)
+  never replaces a stable version. Facts of time-critical relations older than 30 days are marked
+  `may_be_outdated` and the reference text says so.
+- **Question index** (`services/question_cache.py`, collection `moe_agent_questions`). A re-worded question finds the
+  earlier one by embedding distance (`QUESTION_CACHE_MAX_DISTANCE`, default 0.30) and identifier checks; the judge
+  confirms the match in the background, after which the new wording is answered from the exact-match cache.
+  Switch: `QUESTION_CACHE_ENABLED`. Limit: a re-worded question hits from its second occurrence on.
+- **One re-ask on a give-up answer.** If facts were attached and the model still answers "unknown", the request is
+  repeated once with a pointer to the facts. Not-streamed responses only; streamed ones are counted in
+  `moe_native_unknown_answer_total`.
+- **Tenant-qualified entity names.** When another tenant owns a plain entity name, the new entity is stored as
+  `name @tenant` and shown without the suffix. No schema migration; a composite constraint is still open.
+- `benchmarks/opencode_knowledge`: benchmark of the knowledge loop (research, cache, graph, recall) through OpenCode.
+
+### Fixed
+
+- Short fact answers that name something ("loki is v3.7.11") are cached and extracted; a short reply without a
+  name, number or tool evidence skips the extraction call.
+- When the extraction model returns nothing twice for a plain "project X is at version Y" answer, one `HAS_VERSION`
+  fact is built from that answer. Ambiguous answers produce no fact.
+- `pg_dump` is streamed to disk, so backups no longer exhaust memory.
+- The MoE Admin startup log no longer contains the database password.
+
 ## [Unreleased] - 2026-12-15
 
 ### Added
