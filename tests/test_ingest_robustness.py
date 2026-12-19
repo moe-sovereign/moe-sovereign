@@ -223,3 +223,24 @@ async def test_short_fact_answer_with_a_name_is_cached_but_plain_chat_is_not(mon
     await ae.agent_writeback("latest grafana/loki release", fact, "s", "user:u", "u", "m", "sid", None, Coll())
     await ae.agent_writeback("wie gehts", "Gut, danke der Nachfrage, und dir so, mein Freund?", "s", "user:u", "u", "m", "sid", None, Coll())
     assert stored == [fact]
+
+
+# --- version fallback after an empty extraction -------------------------------------------------
+
+_VQ = "Welche ist die neueste stabile Release-Version des GitHub-Projekts prometheus/node_exporter?"
+
+
+def test_version_fallback_builds_one_fact_from_a_plain_version_answer():
+    from graph_rag.manager import version_fact_fallback
+    triples = version_fact_fallback(
+        _VQ, "Die neueste Version von prometheus/node_exporter ist v1.13.1, veröffentlicht am 19. November 2026.")
+    assert triples == [{"s": "prometheus/node_exporter", "s_type": "Tool", "r": "HAS_VERSION",
+                        "o": "v1.13.1", "o_type": "Concept"}]
+
+
+def test_version_fallback_refuses_ambiguous_answers():
+    from graph_rag.manager import version_fact_fallback
+    assert version_fact_fallback(_VQ, "Entweder v1.13.1 oder v1.12.0.") == []          # two versions
+    assert version_fact_fallback("Vergleiche a/bcd mit e/fgh", "Es ist v2.0.1") == []  # two projects
+    assert version_fact_fallback(_VQ, "Das weiß ich nicht.") == []                      # no version
+    assert version_fact_fallback(_VQ, "Veröffentlicht am 2026-11-19.") == []            # a date is no version

@@ -12,10 +12,12 @@ CONTAINER = "langgraph-orchestrator"
 _PRELUDE = r'''
 import json, os, sys
 P = json.loads(sys.stdin.read())
-def chroma():
+def chroma_collection(name):
     import chromadb
     c = chromadb.HttpClient(host=os.getenv("CHROMA_HOST", "chromadb-vector"), port=int(os.getenv("CHROMA_PORT", "8000")))
-    return c.get_collection("moe_agent_cache")
+    return c.get_collection(name)
+def chroma():
+    return chroma_collection("moe_agent_cache")
 def valkey():
     import redis
     return redis.from_url(os.getenv("REDIS_URL", "redis://terra_cache:6379"), decode_responses=True)
@@ -58,6 +60,14 @@ ids, keys = [], []
 for scope in P["scopes"]:
     ids += col.get(where={"scope": scope})["ids"]
     keys += list(r.scan_iter(f"moe:agent:qcache:{scope}:*"))
+qids = []
+try:  # question index: entries of this run's scopes or with exactly this run's wording
+    qcol = chroma_collection("moe_agent_questions")
+    got = qcol.get(include=["documents", "metadatas"])
+    qids = [i for i, doc, m in zip(got["ids"], got["documents"], got["metadatas"])
+            if (m or {}).get("scope") in P["scopes"] or any((doc or "").startswith(q[:200]) for q in P["questions"])]
+except Exception:
+    pass
 for k in r.scan_iter("moe:graph:cc:*"):
     v = (r.get(k) or "").lower()
     if any(t in v for t in P["terms"]):
@@ -71,10 +81,11 @@ with neo() as d, d.session() as s:
                                   "RETURN e.name AS n", t=P["terms"])]
     if P["apply"]:
         if ids: col.delete(ids=ids)
+        if qids: qcol.delete(ids=qids)
         if keys: r.delete(*keys)
         s.run(edges + "DELETE r", q=P["questions"], since=P["since_ms"]).consume()
         s.run("MATCH (e:Entity) WHERE e.name IN $n DETACH DELETE e", n=nodes).consume()
-print(json.dumps({"chroma": ids, "valkey": keys, "neo4j_nodes": nodes, "neo4j_relations": rels,
+print(json.dumps({"chroma": ids, "question_index": qids, "valkey": keys, "neo4j_nodes": nodes, "neo4j_relations": rels,
                   "deleted": P["apply"]}, ensure_ascii=False))
 '''
 
