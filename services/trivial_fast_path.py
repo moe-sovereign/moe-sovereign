@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping
 
+from services.legal_refs import mentions_statute
 from prompts import (
     _DATA_DETECT,
     _FILE_DETECT,
@@ -79,6 +80,8 @@ def is_trivial_fast_path_eligible(
         CURRENT_INFO_PATTERN,
         EXACT_OPERATION_PATTERN,
     )
+    if mentions_statute(query):
+        return False
     return not any(pattern.search(query) for pattern in blocked_patterns)
 
 
