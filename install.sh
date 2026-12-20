@@ -255,7 +255,7 @@ echo ""
 #   2. .env migration              (add new keys from .env.example; skip secrets)
 #   3. .env plausibility check     (self-heal blank non-secret keys; flag the rest)
 #   4. Re-apply volume ownership   (fixes container UID mismatches)
-#   5. docker/podman compose build + up
+#   5. docker/podman compose pull (CI images) + up   (MOE_LOCAL_BUILD=1: build)
 # Use an array so "docker compose" is two words regardless of IFS=$'\n\t'.
 _upd_rt=()
 if command -v docker &>/dev/null && docker info &>/dev/null 2>&1; then
@@ -500,7 +500,7 @@ if [[ -f "${MOE_ENV_FILE}" ]] && [[ ${#_upd_rt[@]} -gt 0 ]]; then
     echo "    1. git pull (with dirty-tree and diverge handling)"
     echo "    2. Migrate .env — add new keys from .env.example, preserve all existing values"
     echo "    3. Re-apply volume permissions"
-    echo "    4. ${_upd_rt[*]} build + up -d"
+    echo "    4. ${_upd_rt[*]} pull (prebuilt CI images) + up -d"
     echo "  =================================================================="
     echo ""
 
@@ -801,7 +801,7 @@ if [[ -f "${MOE_ENV_FILE}" ]] && [[ ${#_upd_rt[@]} -gt 0 ]]; then
     # ── STEP 5: Rebuild and restart containers ────────────────────────────────
     # (already running from INSTALL_DIR — cd'd there as soon as the update was
     # confirmed, see top of this block)
-    echo "  [5/5] Rebuilding containers..."
+    echo "  [5/5] Updating containers..."
     _upd_group=""; [[ "${_upd_rt[0]}" == "docker" ]] && _upd_group="docker"
     _upd_q="";    [[ "${_upd_rt[0]}" == "docker" ]] && _upd_q="--quiet"
     # Read active compose profiles from .env so optional services (caddy, neo4j,
@@ -888,16 +888,28 @@ if [[ -f "${MOE_ENV_FILE}" ]] && [[ ${#_upd_rt[@]} -gt 0 ]]; then
       _upd_compose_minor=$(docker compose version --short 2>/dev/null | cut -d. -f2 || echo "0")
       [[ "${_upd_compose_minor:-0}" -ge 37 ]] && export COMPOSE_BAKE=0
     fi
+    # Pull the CI-built images (docker-compose.prebuilt.yml); never compile here.
+    # MOE_LOCAL_BUILD=1 keeps the old local build for developers.
+    _upd_step="pull"
+    if [[ "${MOE_LOCAL_BUILD:-0}" == "1" ]]; then
+      _upd_step="build"
+    else
+      export COMPOSE_FILE="docker-compose.yml:docker-compose.prebuilt.yml"
+      echo "  [info] pulling prebuilt images (${MOE_IMAGE_REGISTRY:-ghcr.io/moe-sovereign}, tag ${MOE_IMAGE_TAG:-latest})"
+    fi
     if [[ -n "$_upd_group" ]] && ! id -Gn 2>/dev/null | tr ' ' '\n' | grep -qx "$_upd_group"; then
       if command -v sg &>/dev/null; then
-        sg "$_upd_group" -c "COMPOSE_BAKE=${COMPOSE_BAKE:-} ${_upd_rt[*]} ${_upd_profiles[*]} build ${_upd_q}"
+        sg "$_upd_group" -c "COMPOSE_BAKE=${COMPOSE_BAKE:-} ${_upd_rt[*]} ${_upd_profiles[*]} ${_upd_step} ${_upd_q}" \
+          || { echo "  [error] image ${_upd_step} failed — nothing was changed." >&2; exit 1; }
         sg "$_upd_group" -c "${_upd_rt[*]} ${_upd_profiles[*]} up -d"
       else
-        _sudo "${_upd_rt[@]}" "${_upd_profiles[@]}" build ${_upd_q}
+        _sudo "${_upd_rt[@]}" "${_upd_profiles[@]}" ${_upd_step} ${_upd_q} \
+          || { echo "  [error] image ${_upd_step} failed — nothing was changed." >&2; exit 1; }
         _sudo "${_upd_rt[@]}" "${_upd_profiles[@]}" up -d
       fi
     else
-      "${_upd_rt[@]}" "${_upd_profiles[@]}" build ${_upd_q}
+      "${_upd_rt[@]}" "${_upd_profiles[@]}" ${_upd_step} ${_upd_q} \
+        || { echo "  [error] image ${_upd_step} failed — nothing was changed." >&2; exit 1; }
       "${_upd_rt[@]}" "${_upd_profiles[@]}" up -d
     fi
     # Start MoE Codex if it was enabled during initial install
@@ -2826,23 +2838,23 @@ if [[ "$CONTAINER_RUNTIME" == "docker" ]] && [[ "${COMPOSE_BAKE:-}" != "0" ]]; t
   fi
 fi
 
-# MOE_PREBUILT_IMAGES=1: run the images built by CI (workflow build-images,
-# docker-compose.prebuilt.yml) instead of compiling them. If a pull fails the
-# service is still built locally by `up`, because the build: sections remain.
-if [[ "${MOE_PREBUILT_IMAGES:-0}" == "1" ]]; then
-  if [[ "$CONTAINER_RUNTIME" == "docker" ]]; then
-    export COMPOSE_FILE="docker-compose.yml:docker-compose.prebuilt.yml"
-    echo "  [info] MOE_PREBUILT_IMAGES=1 — pulling prebuilt images (${MOE_IMAGE_REGISTRY:-ghcr.io/moe-sovereign}, tag ${MOE_IMAGE_TAG:-latest})"
-    _compose "${_PROFILE_ARGS[@]}" pull ${_Q} langgraph-app moe-admin mcp-precision mcp-knowledge \
-      || echo "  [warn] prebuilt image pull failed — building locally instead"
-  else
-    echo "  [warn] MOE_PREBUILT_IMAGES is only supported with docker — building locally"
-    _compose "${_PROFILE_ARGS[@]}" pull ${_Q} 2>/dev/null || true
-    _compose "${_PROFILE_ARGS[@]}" build ${_Q}
-  fi
-else
+# Images come from CI (workflow build-images, docker-compose.prebuilt.yml); the
+# installer never compiles them. Developers can opt out with MOE_LOCAL_BUILD=1.
+# MOE_IMAGE_REGISTRY / MOE_IMAGE_TAG select registry and version (default: latest).
+if [[ "${MOE_LOCAL_BUILD:-0}" == "1" ]]; then
+  echo "  [info] MOE_LOCAL_BUILD=1 — building images locally"
   _compose "${_PROFILE_ARGS[@]}" pull ${_Q} 2>/dev/null || true
   _compose "${_PROFILE_ARGS[@]}" build ${_Q}
+else
+  export COMPOSE_FILE="docker-compose.yml:docker-compose.prebuilt.yml"
+  echo "  [info] pulling prebuilt images (${MOE_IMAGE_REGISTRY:-ghcr.io/moe-sovereign}, tag ${MOE_IMAGE_TAG:-latest})"
+  if ! _compose "${_PROFILE_ARGS[@]}" pull ${_Q}; then
+    echo "  [error] pulling the prebuilt images failed — nothing is built locally." >&2
+    echo "          Check network access and that the GHCR packages are public (or run" >&2
+    echo "          'docker login ghcr.io'). Pin a release with MOE_IMAGE_TAG=<version>." >&2
+    echo "          Developers can compile locally with MOE_LOCAL_BUILD=1." >&2
+    exit 1
+  fi
 fi
 _compose "${_PROFILE_ARGS[@]}" up -d
 

@@ -15,6 +15,11 @@ on:
       - "admin_ui/**"
       - "mcp_server/**"
       - "mcp_knowledge/**"
+      - "services/moe-embed/**"
+      - "services/rust_compile_sandbox/**"
+      - "services/rust_loom_sandbox/**"
+      - "docker/Dockerfile.sync"
+      - "Dockerfile.verifier"
       - "requirements.lock.txt"
       - "requirements.txt"
       - ".github/workflows/build-images.yml"
@@ -55,6 +60,21 @@ jobs:
           - name: moe-mcp-knowledge
             context: .
             dockerfile: mcp_knowledge/Dockerfile
+          - name: moe-embed
+            context: ./services/moe-embed
+            dockerfile: services/moe-embed/Dockerfile
+          - name: moe-docs-sync
+            context: .
+            dockerfile: docker/Dockerfile.sync
+          - name: moe-verifier
+            context: .
+            dockerfile: Dockerfile.verifier
+          - name: moe-rust-compile-sandbox
+            context: .
+            dockerfile: services/rust_compile_sandbox/Dockerfile
+          - name: moe-rust-loom-sandbox
+            context: .
+            dockerfile: services/rust_loom_sandbox/Dockerfile
     env:
       PUSH: ${{ github.event_name != 'pull_request' }}
     steps:

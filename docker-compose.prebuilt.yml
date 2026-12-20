@@ -1,14 +1,15 @@
-# Opt-in override: run the images that CI built (workflow build-images) instead
-# of compiling them locally. Use together with the base file:
+# Override used by install.sh by default: run the images that CI built
+# (workflow build-images) instead of compiling them locally. Use together with the base file:
 #
 #   docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml pull
 #   docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml up -d
 #
-# install.sh does this when MOE_PREBUILT_IMAGES=1 is set. Variables:
+# install.sh does this unless MOE_LOCAL_BUILD=1 is set (developers). Variables:
 #   MOE_IMAGE_REGISTRY  registry and owner (default ghcr.io/moe-sovereign)
 #   MOE_IMAGE_TAG       latest | sha-<short> | <version> (default latest);
 #                       pin a sha-/version tag for reproducible installs.
-# The build: sections of the base file stay, so a missing image still builds.
+# The build: sections of the base file stay for MOE_LOCAL_BUILD=1; with this
+# overlay install.sh only pulls and never compiles.
 services:
   langgraph-app:
     image: ${MOE_IMAGE_REGISTRY:-ghcr.io/moe-sovereign}/moe-orchestrator:${MOE_IMAGE_TAG:-latest}
@@ -24,4 +25,19 @@ services:
     pull_policy: missing
   mcp-knowledge:
     image: ${MOE_IMAGE_REGISTRY:-ghcr.io/moe-sovereign}/moe-mcp-knowledge:${MOE_IMAGE_TAG:-latest}
+    pull_policy: missing
+  moe-embed:
+    image: ${MOE_IMAGE_REGISTRY:-ghcr.io/moe-sovereign}/moe-embed:${MOE_IMAGE_TAG:-latest}
+    pull_policy: missing
+  moe-docs-sync:
+    image: ${MOE_IMAGE_REGISTRY:-ghcr.io/moe-sovereign}/moe-docs-sync:${MOE_IMAGE_TAG:-latest}
+    pull_policy: missing
+  moe-verifier:
+    image: ${MOE_IMAGE_REGISTRY:-ghcr.io/moe-sovereign}/moe-verifier:${MOE_IMAGE_TAG:-latest}
+    pull_policy: missing
+  rust-compile-sandbox:
+    image: ${MOE_IMAGE_REGISTRY:-ghcr.io/moe-sovereign}/moe-rust-compile-sandbox:${MOE_IMAGE_TAG:-latest}
+    pull_policy: missing
+  rust-loom-sandbox:
+    image: ${MOE_IMAGE_REGISTRY:-ghcr.io/moe-sovereign}/moe-rust-loom-sandbox:${MOE_IMAGE_TAG:-latest}
     pull_policy: missing
