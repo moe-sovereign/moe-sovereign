@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 import state
-from services.pipeline.native_proxy import forward_native, resolve_native_endpoint
+from services.pipeline.native_proxy import forward_native, resolve_native_endpoint, resolve_native_floating
 from services.pipeline.disconnect import ClientDisconnected, run_until_disconnect
 from services.research_threads import research_thread_id
 import starfleet_config as _starfleet
@@ -1890,7 +1890,9 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
     # Supports "model_name" (legacy) and "model_name@node" (new, OpenWebUI format)
     _native_endpoint = None
     if not _tmpl_override and request.model not in _MODEL_ID_TO_MODE:
-        _native_endpoint = resolve_native_endpoint(_req_model_base, _req_node_hint, user_ctx, user_perms)
+        _native_endpoint = await resolve_native_floating(
+            _req_model_base, _req_node_hint, user_ctx, user_perms, user_id=user_id
+        )
         if user_ctx.get("native_context_mode") in ("raw", "enriched"):
             if _native_endpoint:
                 return await forward_native(raw_request, await raw_request.json(), _native_endpoint, user_ctx,

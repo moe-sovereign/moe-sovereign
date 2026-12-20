@@ -23,29 +23,116 @@ from services.tracking import (
     _record_stage,
 )
 
-def resolve_native_endpoint(model: str, node: str | None, user_ctx: dict, permissions: dict) -> dict | None:
-    """Exact grants precede wildcard grants. Private connections belong to this principal."""
+def _native_candidates(model: str, node: str | None, user_ctx: dict, permissions: dict) -> list[dict]:
+    """Every endpoint that may serve ``model`` for this principal, in precedence order.
+
+    Exact grants precede wildcard grants; private connections belong to this principal and
+    follow the grants. With ``node`` set only that host can match (pinned address).
+    """
+    found: list[dict] = []
     grants = permissions.get("model_endpoint") or []
     for candidate in (model, "*"):
         for grant in grants:
             allowed, _, host = grant.partition("@")
             if allowed == candidate and host in URL_MAP and (node is None or node == host):
-                return {"model": model, "node": host, "url": URL_MAP[host], "token": TOKEN_MAP.get(host, "ollama"),
-                        "api_type": API_TYPE_MAP.get(host, "ollama"), "timeout": TIMEOUT_MAP.get(host, INFERENCE_DEFAULT_TIMEOUT)}
+                found.append({"model": model, "node": host, "url": URL_MAP[host], "token": TOKEN_MAP.get(host, "ollama"),
+                              "api_type": API_TYPE_MAP.get(host, "ollama"), "timeout": TIMEOUT_MAP.get(host, INFERENCE_DEFAULT_TIMEOUT)})
     try:
         connections = json.loads(user_ctx.get("user_connections_json") or "{}")
     except (ValueError, TypeError):
-        return None
+        return found
     for host, connection in connections.items():
         if node is not None:
             if node != host:
                 continue
         elif model not in [m.get("id") if isinstance(m, dict) else m for m in connection.get("models_cache", [])]:
             continue
-        return {"model": model, "node": host, "url": connection["url"], "token": connection.get("api_key") or "ollama",
-                "api_type": connection.get("api_type", "openai"), "timeout": connection.get("timeout", INFERENCE_DEFAULT_TIMEOUT),
-                "rate_limit_config": connection.get("rate_limit_config") or {}, "_user_conn": True}
-    return None
+        found.append({"model": model, "node": host, "url": connection["url"], "token": connection.get("api_key") or "ollama",
+                      "api_type": connection.get("api_type", "openai"), "timeout": connection.get("timeout", INFERENCE_DEFAULT_TIMEOUT),
+                      "rate_limit_config": connection.get("rate_limit_config") or {}, "_user_conn": True})
+    return found
+
+
+def resolve_native_endpoint(model: str, node: str | None, user_ctx: dict, permissions: dict) -> dict | None:
+    """First matching endpoint (static precedence). Floating requests use resolve_native_floating."""
+    candidates = _native_candidates(model, node, user_ctx, permissions)
+    return candidates[0] if candidates else None
+
+
+async def _conn_marked_down(user_id: str, name: str) -> bool:
+    """True when the admin health loop last saw this private connection fail.
+
+    Unknown state (no key, no Valkey) counts as healthy: a missing signal must not
+    remove the only endpoint.
+    """
+    import state
+    cli = getattr(state, "redis_client", None)
+    if cli is None or not user_id:
+        return False
+    try:
+        val = await cli.get(f"moe:conn_health:{user_id}:{name}")
+    except Exception:
+        return False
+    if isinstance(val, bytes):
+        val = val.decode()
+    return val == "0"
+
+
+async def resolve_native_floating(model: str, node: str | None, user_ctx: dict, permissions: dict,
+                                  user_id: str = "") -> dict | None:
+    """Pick the endpoint for a model that is reachable through several APIs.
+
+    A pinned ``model@node`` request, or a model with a single candidate, resolves exactly
+    like resolve_native_endpoint. With several candidates (``model`` without ``@node``):
+
+    1. drop candidates that are not allowed under local_only, whose live model list lacks
+       the model, or whose private connection the health loop marked down;
+    2. prefer admin inference hosts, chosen by _select_node (blocked/floating-disabled
+       hosts, warm model, lowest load, sticky session, sleeping hosts last);
+    3. otherwise rotate over the remaining private connections (Valkey round-robin);
+    4. if nothing survives, fall back to the static first candidate (liveness over strictness).
+    """
+    candidates = _native_candidates(model, node, user_ctx, permissions)
+    if node is not None or len(candidates) < 2:
+        return candidates[0] if candidates else None
+    from services.inference import _get_available_models, _select_node
+    import state
+    local_only = resolve_local_only(permissions, user_ctx)
+    usable: list[dict] = []
+    for cand in candidates:
+        try:
+            assert_egress_allowed(cand["url"], local_only)
+        except EgressDenied:
+            continue
+        if cand.get("_user_conn"):
+            if await _conn_marked_down(user_id, cand["node"]):
+                continue
+        else:
+            listed = await _get_available_models(cand["node"])
+            if listed is not None and model not in listed:
+                continue
+        usable.append(cand)
+    if not usable:
+        return candidates[0]
+    admin = [c for c in usable if not c.get("_user_conn")]
+    if admin:
+        picked = await _select_node(model, [c["node"] for c in admin], user_id=user_id)
+        name = picked.get("name") if isinstance(picked, dict) else ""
+        for cand in admin:
+            if cand["node"] == name:
+                return cand
+        return admin[0]
+    if len(usable) == 1:
+        return usable[0]
+    index = 0
+    cli = getattr(state, "redis_client", None)
+    if cli is not None:
+        try:
+            index = int(await cli.incr(f"moe:float_rr:{user_id}:{model}")) % len(usable)
+            await cli.expire(f"moe:float_rr:{user_id}:{model}", 86400)
+        except Exception:
+            index = 0
+    return usable[index]
 
 
 async def explicit_native_request(request, body: dict, user_ctx: dict, request_id: str, session_id, *, api: str):
