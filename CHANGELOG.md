@@ -9,6 +9,10 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Architecture documentation shows the Native Gateway.** README diagram and a new page `docs/system/native-gateway.md`
+  describe the layer between the API facade and a native model (endpoint resolution, guards, enrichment, re-check,
+  judge-approved write-back, accounting) and how it differs from the LangGraph pipeline.
+
 - **Uploaded documents are now read at request time.** `moe_knowledge_corpora` was write-only: `research_node` now queries
   it first (`services/corpus_search.py`, same default embedding function the ingest uses, so 384-dim vectors are
   compared with 384-dim vectors) and puts matching chunks with their source file in front of the web results.
