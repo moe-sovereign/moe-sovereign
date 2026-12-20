@@ -40,12 +40,24 @@ def _get_collection():
     return _collection
 
 
+def _where_filter() -> Optional[Dict[str, Any]]:
+    """Exclude record types that are training data, not documents (CORPUS_SEARCH_EXCLUDE_TYPES, default jsonl_record).
+
+    The filter also matters technically: on a large collection an unfiltered nearest-neighbour query did not return freshly
+    ingested chunks (observed with 19k chunks on Chroma 1.5.9, not with a 1.5k-chunk collection), while the filtered query did.
+    """
+    types = [t.strip() for t in os.getenv("CORPUS_SEARCH_EXCLUDE_TYPES", "jsonl_record").split(",") if t.strip()]
+    return {"type": {"$nin": types}} if types else None
+
+
 def _query_sync(query: str, n_results: int, max_distance: float) -> List[Dict[str, Any]]:
     col = _get_collection()
     if col is None or not query.strip():
         return []
     try:
-        res = col.query(query_texts=[query[:2000]], n_results=n_results)
+        where = _where_filter()
+        kwargs = {"where": where} if where else {}
+        res = col.query(query_texts=[query[:2000]], n_results=n_results, **kwargs)
     except Exception as exc:  # noqa: BLE001
         logger.debug("corpus search failed: %s", exc)
         return []

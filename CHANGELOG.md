@@ -14,7 +14,9 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   compared with 384-dim vectors) and puts matching chunks with their source file in front of the web results.
   Settings: `CORPUS_SEARCH_ENABLED` (1), `CORPUS_SEARCH_TOP_K` (5), `CORPUS_SEARCH_MAX_DISTANCE` (1.1),
   `CORPUS_SEARCH_TIMEOUT_S` (4), `CORPUS_SEARCH_COLD_START_S` (10, extra allowance until the first query succeeded; a
-  background warm-up at startup loads the collection and the embedding model), `CORPUS_SEARCH_MAX_CHARS` (6000). Limits: the lookup runs inside the research node (not
+  background warm-up at startup loads the collection and the embedding model), `CORPUS_SEARCH_MAX_CHARS` (6000), `CORPUS_SEARCH_EXCLUDE_TYPES` (`jsonl_record`: training data stays out of the
+  results). On a 19k-chunk collection an unfiltered query did not return freshly ingested chunks (a 1.5k-chunk collection did);
+  the filtered query does. Root cause in Chroma not found; a restart did not help. Limits: the lookup runs inside the research node (not
   as a separate MCP tool), chunks are global (the ingest stores no tenant), and the distance threshold is a first value
   that has not been tuned on a benchmark.
 - `docs/reference/api-clients.md`: the HTTP 202 hold of a non-streaming chat request and how to approve it,
