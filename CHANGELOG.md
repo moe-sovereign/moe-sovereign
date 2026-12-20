@@ -34,6 +34,14 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- **Security: anonymous access to the knowledge graph.** The core port is published on all interfaces and several
+  routes had no authentication. All `/graph/*` routes (including the Cypher reader and the full export, neither of
+  which applies a tenant filter, and `/graph/knowledge/import`) and the `/v1/admin/*` statistics
+  (`knowledge-stats`, `ontology-gaps`, `planner-patterns`, `tool-eval`, `token-timeline`) now require
+  `SYSTEM_API_KEY` or an admin key. `POST /v1/memory/ingest` needs any valid API key and stores what it learns under
+  the caller's tenant `user:<id>`; before, it queued tenant-less facts that every user could read. Anonymous callers
+  get 401. Clients that called these routes without a key must send one. Regression tests:
+  `tests/test_route_authentication.py` (needs the real FastAPI, see its header).
 - **`mcp` pinned back to 1.30.0** (`mcp_knowledge/requirements.txt`, `mcp_server/requirements.lock.txt`; direct range
   `>=1.30.0,<2.0.0`). Dependabot commit `5f7188ff` (a `filelock` group update) had raised `mcp` to 2.4.0, where
   `mcp.server.fastmcp` no longer exists; `mcp-knowledge` and `mcp-precision` crash-looped on a fresh install. Both
