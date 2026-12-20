@@ -159,6 +159,26 @@ than interpreting a configured guard as a hard availability guarantee.
 
 ---
 
+## Native Gateway (native models)
+
+**Native requests take a second path.** A request for a native model (`model` or `model@node`, no template) does not enter the pipeline: it passes through the Native Gateway (endpoint resolution, `local_only` and protocol guards, optional enrichment and judge-approved write-back for *enriched* keys) and is forwarded to one model. See [Native Gateway](system/native-gateway.md).
+
+```mermaid
+flowchart LR
+    IN([API request]) --> F{"MoE mode, template<br/>or native model?"}
+    F -->|"moe-*, moe-auto, template"| PIPE[LangGraph pipeline]
+    F -->|"model / model@node"| NG[Native Gateway<br/>resolve · guards · enrich]
+    NG --> LLM[Native model]
+    LLM --> WB[Write-back<br/>judge-approved]
+    WB --> OUT([Response])
+    PIPE --> OUT
+```
+
+The Augmented Tool Path below is a separate case: requests that carry a `tools` array and use an MoE profile. The Native
+Gateway handles native-model requests whatever they carry.
+
+---
+
 ## Augmented Tool Path (Agentic Clients)
 
 The LangGraph Pipeline above assumes MoE Sovereign owns the tool-calling

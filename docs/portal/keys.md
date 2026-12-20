@@ -191,5 +191,6 @@ provider conversations require a user-owned connection. On Messages, mandatory p
   accept are kept for seven days in the Valkey list `moe:ingest:dead` (newest
   500), and `moe_agent_ingest_total{stage,result}` shows where a fact was lost.
 
-Both modes apply the key's endpoint grants, budget and local-only policy.
+Both modes apply the key's endpoint grants, budget and local-only policy. The stages around the model call are
+described in [Native Gateway](../system/native-gateway.md).
 `X-MoE-Native-Context` on successful native responses identifies the mode.
