@@ -18,6 +18,9 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   (`moe:conn_health:<user>:<name>`, written by the health pass), admin hosts are chosen by the existing warm/load/sticky
   selection, and private connections rotate. If nothing qualifies the old first-match behaviour applies. A pinned
   `model@node` is unchanged. Not included: retry on another endpoint after a failed upstream call.
+- **Architecture documentation shows the Native Gateway.** README diagram and a new page `docs/system/native-gateway.md`
+  describe the layer between the API facade and a native model (endpoint resolution, guards, enrichment, re-check,
+  judge-approved write-back, accounting) and how it differs from the LangGraph pipeline.
 
 - **Uploaded documents are now read at request time.** `moe_knowledge_corpora` was write-only: `research_node` now queries
   it first (`services/corpus_search.py`, same default embedding function the ingest uses, so 384-dim vectors are

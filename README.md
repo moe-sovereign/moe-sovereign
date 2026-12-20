@@ -37,6 +37,17 @@ flowchart TD
         API["Any OpenAI Client"]
     end
 
+    Facade{"API facade<br/>MoE mode / template<br/>or native model?"}
+
+    subgraph Gateway["Native Gateway (no planner, no experts)"]
+        Resolve["Resolve endpoint<br/><i>grants, own connections,<br/>pinned or floating</i>"]
+        Guards["Guards<br/><i>local_only, protocol,<br/>rate limit</i>"]
+        Enrich["Enrich (enriched keys)<br/><i>graph facts + agent cache</i>"]
+        Writeback["Write-back (enriched keys)<br/><i>judge-approved, then cache + graph</i>"]
+        Resolve --> Guards --> Enrich
+    end
+    NativeLLM["Native model<br/><i>one Ollama / OpenAI / Messages endpoint</i>"]
+
     subgraph Orchestrator["MoE Orchestrator (LangGraph)"]
         Cache{"L0/L1 Cache<br/>Valkey + ChromaDB"}
         Planner["Planner<br/><i>phi4:14b</i>"]
@@ -62,7 +73,13 @@ flowchart TD
         PG[("PostgreSQL<br/>Users & Checkpoints")]
     end
 
-    Clients -->|"/v1/chat/completions<br/>/v1/messages<br/>/v1/responses"| Cache
+    Clients -->|"/v1/chat/completions<br/>/v1/messages<br/>/v1/responses"| Facade
+    Facade -->|"moe-*, moe-auto, template"| Cache
+    Facade -->|"model or model@node"| Resolve
+    Enrich --> NativeLLM
+    NativeLLM --> Writeback
+    Enrich -.->|"read"| Neo4j
+    Writeback -.->|"ingest"| Kafka
     Cache -->|Miss| Planner
     Cache -->|Hit| Response
     Planner --> E1
@@ -83,9 +100,20 @@ flowchart TD
     Judge -.->|"Retry on<br/>low score"| Planner
 
     style Orchestrator fill:#f0f4ff,stroke:#4a6fa5
+    style Gateway fill:#f3e8ff,stroke:#7b4fa5
     style Experts fill:#e8f5e9,stroke:#388e3c
     style Storage fill:#fff8e1,stroke:#f9a825
 ```
+
+### Two paths: pipeline and Native Gateway
+
+A `moe-*` model, a template or `moe-auto` runs the LangGraph pipeline described below. A request for a **native
+model** (`model` or `model@node`, no template) skips planner and experts and passes through the **Native Gateway**
+instead: it resolves the endpoint from the key's grants and the user's own connections, enforces `local_only`,
+protocol and rate limits, and, for keys in *enriched* mode, attaches the user's recorded graph facts and agent-cache
+hits before the call and stores the judge-approved answer afterwards. This gives a single model persistent knowledge
+without a full orchestration round; it does not make the model more capable. Details:
+[Native Gateway](docs/system/native-gateway.md).
 
 ### Pipeline Stages
 
