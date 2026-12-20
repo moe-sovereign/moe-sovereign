@@ -13,6 +13,9 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   and never compile; a failed pull aborts without changes. `MOE_IMAGE_TAG` pins a release, `MOE_LOCAL_BUILD=1` keeps the
   old local build for developers. The `build-images` workflow now also builds `moe-embed`, `moe-docs-sync`,
   `moe-verifier` and both Rust sandboxes, so every Compose service has a published image. `MOE_PREBUILT_IMAGES` is obsolete.
+- **Architecture documentation shows the Native Gateway.** README diagram and a new page `docs/system/native-gateway.md`
+  describe the layer between the API facade and a native model (endpoint resolution, guards, enrichment, re-check,
+  judge-approved write-back, accounting) and how it differs from the LangGraph pipeline.
 
 - **Uploaded documents are now read at request time.** `moe_knowledge_corpora` was write-only: `research_node` now queries
   it first (`services/corpus_search.py`, same default embedding function the ingest uses, so 384-dim vectors are

@@ -367,6 +367,11 @@ async def mcp_node(state_: AgentState):
     ) -> dict:
         tool = task.get("mcp_tool")
         args = dict(task.get("mcp_args") or {})
+        if tool == "legal_get_paragraph" and args.get("paragraph"):
+            from services.legal_refs import restore_paragraph_suffix
+            args["paragraph"] = restore_paragraph_suffix(
+                str(state_.get("input") or ""), str(args["paragraph"])
+            )
         desc = task.get("task", tool)
         safe_desc = (
             f"{tool} (sensitive input redacted)"
