@@ -2069,6 +2069,8 @@ async def sync_user_to_redis(user_id: str) -> None:
                     "user_id":                user_id,
                     "username":               user["username"],
                     "is_active":              "1",
+                    # "1" for admins, empty otherwise: callers test truthiness, so "0" would grant admin.
+                    "is_admin":               "1" if (user.get("is_admin") or user.get("role") == "admin") else "",
                     "permissions_json":       perms_json,
                     "user_templates_json":    user_templates_json,
                     "user_cc_profiles_json":   user_cc_profiles_json,

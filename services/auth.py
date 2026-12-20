@@ -314,11 +314,10 @@ async def require_admin_or_system(raw_request: Request) -> dict:
     see the 2026-09-11 review report. Requires either SYSTEM_API_KEY or a
     user API key whose account has is_admin set.
 
-    Note: is_admin is not currently populated on the Redis-cache or DB-fallback
-    user context (see admin_ui/database.py::sync_user_to_redis and
-    services/auth.py::_db_fallback_key_lookup), so in practice only
-    SYSTEM_API_KEY authenticates today. The is_admin branch is kept so a
-    future fix to populate it works here without touching call sites.
+    is_admin comes from admin_ui/database.py::sync_user_to_redis ("1" for admins,
+    empty otherwise). A key cached before that field existed is treated as a plain
+    user until its cache entry is rewritten (key or user change, or 24 h expiry);
+    the minimal fallback context used while Valkey is down never carries it.
     """
     raw_key = _extract_api_key(raw_request)
     if not raw_key:

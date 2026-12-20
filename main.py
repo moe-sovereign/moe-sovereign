@@ -335,7 +335,7 @@ from metrics import (
     PROM_TOKENS, PROM_REQUESTS, PROM_BUDGET_EXCEEDED, PROM_EXPERT_CALLS,
     PROM_CONFIDENCE, PROM_CACHE_HITS, PROM_CACHE_MISSES,
     PROM_RESPONSE_TIME, PROM_SELF_EVAL, PROM_FEEDBACK, PROM_COMPLEXITY,
-    PROM_CHROMA_DOCS, PROM_GRAPH_ENTITIES, PROM_GRAPH_RELATIONS,
+    PROM_CHROMA_DOCS, PROM_CHROMA_KNOWLEDGE_DOCS, PROM_GRAPH_ENTITIES, PROM_GRAPH_RELATIONS,
     PROM_GRAPH_DENSITY, PROM_SYNTHESIS_NODES, PROM_FLAGGED_RELS,
     PROM_SYNTHESIS_CREATED, PROM_LINTING_RUNS, PROM_LINTING_ORPHANS,
     PROM_LINTING_CONFLICTS, PROM_LINTING_DECAY, PROM_QUARANTINE_ADDED,
@@ -986,6 +986,13 @@ async def _gauge_updater_loop():
                 PROM_CHROMA_DOCS.set(cache_collection.count())
             except Exception as _e:
                 logger.debug("gauge: ChromaDB count failed: %s", _e)
+            # Uploaded/ingested documents live in their own collection, created by
+            # scripts/ingest_corpora_batch.py; it does not exist before the first ingest.
+            try:
+                PROM_CHROMA_KNOWLEDGE_DOCS.set(
+                    chroma_client.get_collection("moe_knowledge_corpora").count())
+            except Exception as _e:
+                logger.debug("gauge: knowledge corpora count unavailable: %s", _e)
             # Neo4j: entities, relations, synthesis nodes, flagged relations.
             # get_stats() does two full relationship scans — refresh only every 5th
             # cycle (~5 min) since graph size changes slowly; avoids hammering Neo4j.

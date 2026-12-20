@@ -9,6 +9,16 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Uploaded documents are now read at request time.** `moe_knowledge_corpora` was write-only: `research_node` now queries
+  it first (`services/corpus_search.py`, same default embedding function the ingest uses, so 384-dim vectors are
+  compared with 384-dim vectors) and puts matching chunks with their source file in front of the web results.
+  Settings: `CORPUS_SEARCH_ENABLED` (1), `CORPUS_SEARCH_TOP_K` (5), `CORPUS_SEARCH_MAX_DISTANCE` (1.1),
+  `CORPUS_SEARCH_TIMEOUT_S` (4), `CORPUS_SEARCH_MAX_CHARS` (6000). Limits: the lookup runs inside the research node (not
+  as a separate MCP tool), chunks are global (the ingest stores no tenant), and the distance threshold is a first value
+  that has not been tuned on a benchmark.
+- `docs/reference/api-clients.md`: the HTTP 202 hold of a non-streaming chat request and how to approve it,
+  that `/v1/context/search` searches a session and not the knowledge base, and the roles of user keys and `SYSTEM_API_KEY`.
+- Monitoring tile **Knowledge chunks** (`moe_chroma_knowledge_docs_total`, collection `moe_knowledge_corpora`).
 - **Optional bundled SearXNG** (compose profile `searxng`, `searxng/settings.yml`): service `moe-searxng` on the
   compose network (`SEARXNG_URL=http://moe-searxng:8080`) plus a loopback port (`SEARXNG_HOST_PORT`, default 8090).
   Bing, Mojeek and Mwmbl are enabled because the default general engines block data-centre IPs; availability depends on
@@ -34,6 +44,14 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- **Document upload never ingested on a fresh install.** `install.sh` did not create `SYSTEM_API_KEY`, so `moe-admin`
+  sent the header `Bearer ` (illegal) and the trigger answered 500, while the orchestrator rejects the ingestion route
+  without the key. The installer now generates `moe-sys-…` (kept on re-runs), `.env.example` documents it, and
+  moe-admin sends no header when it is unset and answers 503 with an explanation. Found on a new Ubuntu 24.04 host.
+- **Admin user keys were never admin.** `is_admin` was not written to the key cache, so only `SYSTEM_API_KEY` passed
+  `require_admin_or_system`. It is now written for admins (`"1"`, empty otherwise, because callers test truthiness).
+- **"ChromaDB Documents" tile showed the fact cache.** The tile now reads "Fact cache entries"; the ingested chunks have
+  their own tile. Entities created by the document ingest now carry `source: document`, so `knowledge-stats` attributes them.
 - **Security: anonymous access to the knowledge graph.** The core port is published on all interfaces and several
   routes had no authentication. All `/graph/*` routes (including the Cypher reader and the full export, neither of
   which applies a tenant filter, and `/graph/knowledge/import`) and the `/v1/admin/*` statistics

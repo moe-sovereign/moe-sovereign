@@ -3287,6 +3287,7 @@ async def api_monitoring(request: Request, _=Depends(require_login)):
         _prom_query(f'sum by (model, reason) (increase(moe_expert_failures_total{_W}))'),  # 26
         _prom_query(f'histogram_quantile(0.50, rate(moe_thompson_sample_bucket[1h]))'),  # 27
         _prom_query('moe_ontology_gaps_eligible_total'),  # 28
+        _prom_query('moe_chroma_knowledge_docs_total'),  # 29
     )
 
     def _extract_vec(data: dict) -> list:
@@ -3316,6 +3317,7 @@ async def api_monitoring(request: Request, _=Depends(require_login)):
         "confidence_dist":      _extract_vec(results[12]),
         "system": {
             "chroma_docs":         _scalar(results[13]),
+            "chroma_knowledge_docs": _scalar(results[29]),
             "graph_entities":      _scalar(results[14]),
             "graph_relations":     _scalar(results[15]),
             "ontology_entities":   _scalar(results[16]),
@@ -3956,7 +3958,7 @@ async def api_maintenance_ontology_status():
 async def api_maintenance_ontology_clear():
     """Proxy: delete failed/stale healer run entry from Redis."""
     try:
-        _headers = {"Authorization": f"Bearer {os.environ.get('SYSTEM_API_KEY', '')}"}
+        _headers = _system_headers()
         async with httpx.AsyncClient(timeout=10.0) as client:
             r = await client.delete(
                 f"{_maintenance.ORCH_URL.rstrip('/')}/v1/admin/ontology/status",
@@ -3975,7 +3977,7 @@ async def api_dedicated_healer_start(request: Request):
     except Exception:
         body = {}
     try:
-        _headers = {"Authorization": f"Bearer {os.environ.get('SYSTEM_API_KEY', '')}"}
+        _headers = _system_headers()
         async with httpx.AsyncClient(timeout=15.0) as client:
             r = await client.post(
                 f"{_maintenance.ORCH_URL.rstrip('/')}/v1/admin/ontology/dedicated/start",
@@ -3991,7 +3993,7 @@ async def api_dedicated_healer_start(request: Request):
 async def api_dedicated_healer_stop():
     """Proxy: stop the dedicated gap-healer loop."""
     try:
-        _headers = {"Authorization": f"Bearer {os.environ.get('SYSTEM_API_KEY', '')}"}
+        _headers = _system_headers()
         async with httpx.AsyncClient(timeout=15.0) as client:
             r = await client.post(
                 f"{_maintenance.ORCH_URL.rstrip('/')}/v1/admin/ontology/dedicated/stop",
@@ -4006,7 +4008,7 @@ async def api_dedicated_healer_stop():
 async def api_dedicated_healer_status():
     """Proxy: return current state of the dedicated healer loop."""
     try:
-        _headers = {"Authorization": f"Bearer {os.environ.get('SYSTEM_API_KEY', '')}"}
+        _headers = _system_headers()
         async with httpx.AsyncClient(timeout=10.0) as client:
             r = await client.get(
                 f"{_maintenance.ORCH_URL.rstrip('/')}/v1/admin/ontology/dedicated/status",
@@ -4021,7 +4023,7 @@ async def api_dedicated_healer_status():
 async def api_dedicated_healer_verify():
     """Proxy: verify that the dedicated healer PID is alive and has an active request."""
     try:
-        _headers = {"Authorization": f"Bearer {os.environ.get('SYSTEM_API_KEY', '')}"}
+        _headers = _system_headers()
         async with httpx.AsyncClient(timeout=10.0) as client:
             r = await client.get(
                 f"{_maintenance.ORCH_URL.rstrip('/')}/v1/admin/ontology/dedicated/verify",
@@ -4345,7 +4347,7 @@ def _run_rlsf_local_loop() -> None:
         r = httpx.post(
             f"{_maintenance.ORCH_URL.rstrip('/')}/v1/admin/rlsf/trigger",
             json={"batch_size": batch_size},
-            headers={"Authorization": f"Bearer {os.environ.get('SYSTEM_API_KEY', '')}"},
+            headers=_system_headers(),
             timeout=15.0
         )
         r.raise_for_status()
@@ -4428,7 +4430,7 @@ def _run_system_backup() -> None:
         r = httpx.post(
             f"{_maintenance.ORCH_URL.rstrip('/')}/v1/admin/backup/run",
             json={"filename": bundle_filename},
-            headers={"Authorization": f"Bearer {os.environ.get('SYSTEM_API_KEY', '')}"},
+            headers=_system_headers(),
             timeout=600.0,
         )
         r.raise_for_status()
@@ -5609,6 +5611,17 @@ async def api_upload_knowledge_documents(files: list[UploadFile] = File(...)):
     return {"ok": True, "uploaded": uploaded_records, "count": len(uploaded_records), "errors": errors}
 
 
+def _system_headers() -> dict:
+    """Authorization header for calls to the orchestrator's system routes.
+
+    An empty SYSTEM_API_KEY used to produce "Bearer " (an illegal header value), which
+    surfaced as an unreadable 500. Without a key no header is sent and the orchestrator
+    answers 401, which the callers report as such.
+    """
+    key = os.environ.get("SYSTEM_API_KEY", "").strip()
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
 @app.post("/api/knowledge/documents/trigger-cron", dependencies=[Depends(require_login)])
 async def api_trigger_cron_ingestion():
     """Proxy to the orchestrator's document-ingestion trigger.
@@ -5620,8 +5633,12 @@ async def api_trigger_cron_ingestion():
     the previous implementation never checked the subprocess result. The
     orchestrator has both; delegate to it instead (see routes/admin_knowledge_ingest.py).
     """
+    if not os.environ.get("SYSTEM_API_KEY", "").strip():
+        return JSONResponse(status_code=503, content={
+            "error": "SYSTEM_API_KEY is not set in the moe-admin container; the orchestrator "
+                     "rejects the ingestion trigger without it. Set it in .env and recreate the services."})
     try:
-        _headers = {"Authorization": f"Bearer {os.environ.get('SYSTEM_API_KEY', '')}"}
+        _headers = _system_headers()
         async with httpx.AsyncClient(timeout=15.0) as client:
             r = await client.post(f"{ORCHESTRATOR_URL}/v1/admin/knowledge/documents/ingest", headers=_headers)
             r.raise_for_status()

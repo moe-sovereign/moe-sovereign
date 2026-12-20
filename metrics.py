@@ -60,7 +60,8 @@ PROM_COMPLEXITY      = Counter('moe_complexity_routing_total', 'Request complexi
 # Knowledge graph
 # ---------------------------------------------------------------------------
 
-PROM_CHROMA_DOCS          = Gauge('moe_chroma_documents_total',          'Documents in ChromaDB cache')
+PROM_CHROMA_DOCS          = Gauge('moe_chroma_documents_total',          'Entries in the ChromaDB fact cache (moe_fact_cache)')
+PROM_CHROMA_KNOWLEDGE_DOCS = Gauge('moe_chroma_knowledge_docs_total',    'Chunks in the ChromaDB knowledge corpora (moe_knowledge_corpora)')
 PROM_GRAPH_ENTITIES       = Gauge('moe_graph_entities_total',            'Entities in Neo4j')
 PROM_GRAPH_RELATIONS      = Gauge('moe_graph_relations_total',           'Relations in Neo4j')
 PROM_GRAPH_DENSITY        = Gauge('moe_graph_density_ratio',             'Relations per entity (graph connectivity measure)')
