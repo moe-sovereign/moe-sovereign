@@ -40,6 +40,12 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Dockerfiles now import `FastMCP` at build time, and `lockfile-check` also installs `mcp_knowledge/requirements.txt` and
   runs that import, so such a bump fails in the pull request. This also fixes the long-failing
   `test_mcp_lock_is_exact_and_covers_direct_requirements`.
+- **`install.sh` without a terminal** no longer hangs at the admin password. `ADMIN_PASSWORD` (min 10 characters) and
+  `ADMIN_USER` from the environment are now honoured; they were reset before they were read. Without a terminal an
+  update keeps the existing password and a fresh install stops with a clear message instead of looping forever.
+- **Monitoring stack missing after a fresh install.** The installer passed only `--profile neo4j|caddy|authentik`;
+  an explicit `--profile` makes compose ignore `COMPOSE_PROFILES` from `.env`, so `monitoring` and `ollama` never
+  started. The flags now come from the `COMPOSE_PROFILES` value written to `.env`, as in the update path.
 - `services/quality_gate.py` called `run_dspy_teleprompter_gate`, which no longer exists, so a trace with assertion
   tiers raised `NameError`. It now uses `check_trace_assertion_tiers`.
 

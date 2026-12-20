@@ -1576,6 +1576,9 @@ echo "  after installation."
 echo ""
 
 # Pre-initialize variables that will be set by prompt_input (prevents nounset errors)
+# Keep values given in the environment (unattended installs) before the reset below.
+_ADMIN_USER_PRESET="${ADMIN_USER:-}"
+_ADMIN_PASSWORD_PRESET="${ADMIN_PASSWORD:-}"
 ADMIN_USER=""
 ADMIN_PASSWORD=""
 DOMAIN=""
@@ -1723,7 +1726,7 @@ GEN_AUTHENTIK_SECRET="${EXISTING_AUTHENTIK_SECRET:-$(openssl rand -hex 32)}"
 GEN_AUTHENTIK_PG_PASS="${EXISTING_AUTHENTIK_PG_PASS:-$(openssl rand -hex 16)}"
 
 echo "  --- Admin Account ---"
-prompt_input ADMIN_USER "Admin username" "${EXISTING_ADMIN_USER:-admin}"
+prompt_input ADMIN_USER "Admin username" "${_ADMIN_USER_PRESET:-${EXISTING_ADMIN_USER:-admin}}"
 
 # Prompt for admin password with confirmation and basic strength check.
 # On updates: pressing ENTER keeps the existing password (no re-confirmation needed).
@@ -1731,6 +1734,29 @@ prompt_input ADMIN_USER "Admin username" "${EXISTING_ADMIN_USER:-admin}"
 prompt_password() {
   local varname="$1"
   local existing="${2:-}"
+
+  # Unattended: a password given as ADMIN_PASSWORD wins and needs no prompt.
+  if [[ -n "${_ADMIN_PASSWORD_PRESET:-}" ]]; then
+    if [[ ${#_ADMIN_PASSWORD_PRESET} -lt 10 ]]; then
+      echo "  [!] ADMIN_PASSWORD from the environment must be at least 10 characters." >&2
+      exit 1
+    fi
+    printf -v "${varname}" '%s' "${_ADMIN_PASSWORD_PRESET}"
+    echo "  Admin password taken from ADMIN_PASSWORD ✓"
+    return
+  fi
+
+  # No terminal: nothing to ask. Keep the existing password on an update;
+  # a fresh install cannot continue (the prompt loop below would never end).
+  if [[ "$HAS_TTY" != "1" ]]; then
+    if [[ -n "$existing" ]]; then
+      printf -v "${varname}" '%s' "${existing}"
+      echo "  Keeping the existing admin password (no terminal) ✓"
+      return
+    fi
+    echo "  [!] Admin password requires a terminal or the ADMIN_PASSWORD environment variable (min 10 chars)." >&2
+    exit 1
+  fi
 
   if [[ -n "$existing" ]]; then
     # Update path — keep existing unless user types a replacement
@@ -2763,10 +2789,16 @@ fi
 
 # Build explicit --profile flags: podman-compose does not auto-read COMPOSE_PROFILES
 # from .env; docker compose does. Passing --profile explicitly works for both.
+# Any explicit --profile makes compose ignore COMPOSE_PROFILES from .env, so the
+# flags must carry the complete list. Read it from the .env that was just written
+# (the same value the update path uses) instead of repeating a subset here, which
+# used to drop "monitoring" and "ollama" on a fresh install.
 _PROFILE_ARGS=()
-[[ "$INSTALL_NEO4J"     == "true" ]] && _PROFILE_ARGS+=(--profile neo4j)
-[[ "$INSTALL_CADDY"     == "true" ]] && _PROFILE_ARGS+=(--profile caddy)
-[[ "$INSTALL_AUTHENTIK" == "true" ]] && _PROFILE_ARGS+=(--profile authentik)
+_prof_val="$(grep -E '^COMPOSE_PROFILES=' "${MOE_ENV_FILE}" 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d '"' | tr -d "'")"
+IFS=',' read -ra _prof_arr <<< "${_prof_val}"
+for _p in "${_prof_arr[@]}"; do
+  [[ -n "$_p" ]] && _PROFILE_ARGS+=(--profile "$_p")
+done
 
 # Docker Compose >= v2.37 defaults to the BuildKit bake backend, which requires
 # explicit --allow=network.host when any build block carries "network: host".
