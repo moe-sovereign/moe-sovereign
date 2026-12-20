@@ -603,8 +603,8 @@ set the field explicitly.
 | `POST` | `/v1/feedback` | Submit rating (1–5) for a response |
 | `GET` | `/v1/provider-status` | Rate-limit status for Claude Code |
 | `GET` | `/metrics` | Prometheus metrics scrape |
-| `GET` | `/graph/stats` | Neo4j entity/relation counts |
-| `GET` | `/graph/search?q=term` | Semantic search in knowledge graph |
+| `GET` | `/graph/stats` | Neo4j entity/relation counts (system or admin key) |
+| `GET` | `/graph/search?q=term` | Semantic search in knowledge graph (system or admin key) |
 | `GET` | `/v1/admin/ontology-gaps` | Unknown terms found in queries |
 | `GET` | `/v1/admin/planner-patterns` | Learned expert-combination patterns |
 

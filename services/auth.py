@@ -334,6 +334,24 @@ async def require_admin_or_system(raw_request: Request) -> dict:
     return user_ctx
 
 
+async def require_user_or_system(raw_request: Request) -> dict:
+    """FastAPI dependency: any valid API key (user or SYSTEM_API_KEY), else 401.
+
+    Returns {"user_id": str, "is_system": bool}. Use it for routes that write on
+    behalf of a user; the user id becomes the tenant of what is written.
+    """
+    raw_key = _extract_api_key(raw_request)
+    if not raw_key:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    sys_key = os.environ.get("SYSTEM_API_KEY", "").strip()
+    if sys_key and raw_key == sys_key:
+        return {"user_id": "system", "is_system": True}
+    user_ctx = await _validate_api_key(raw_key)
+    if not user_ctx or "error" in user_ctx:
+        raise HTTPException(status_code=401, detail=(user_ctx or {}).get("error", "Unauthorized"))
+    return {"user_id": user_ctx.get("user_id", ""), "is_system": False}
+
+
 def _extract_session_id(request: Request) -> Optional[str]:
     """Extract or derive a session ID for semantic memory continuity.
 

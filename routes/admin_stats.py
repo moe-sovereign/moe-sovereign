@@ -6,17 +6,17 @@ import json
 import os
 from typing import Optional
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 
 import state
 from config import NEO4J_URI, NEO4J_USER, NEO4J_PASS
-from services.auth import _extract_api_key, _validate_api_key
+from services.auth import _extract_api_key, _validate_api_key, require_admin_or_system
 
 router = APIRouter()
 
 
-@router.get("/v1/admin/knowledge-stats")
+@router.get("/v1/admin/knowledge-stats", dependencies=[Depends(require_admin_or_system)])
 async def get_knowledge_stats():
     """Aggregate Neo4j counters for the stats dashboard."""
     try:
@@ -70,7 +70,7 @@ async def get_knowledge_stats():
     return stats
 
 
-@router.get("/v1/admin/ontology-gaps")
+@router.get("/v1/admin/ontology-gaps", dependencies=[Depends(require_admin_or_system)])
 async def get_ontology_gaps(limit: int = 30):
     """Shows most frequent terms from answers not in the ontology."""
     if state.redis_client is None:
@@ -84,7 +84,7 @@ async def get_ontology_gaps(limit: int = 30):
         return {"error": str(e)}
 
 
-@router.get("/v1/admin/planner-patterns")
+@router.get("/v1/admin/planner-patterns", dependencies=[Depends(require_admin_or_system)])
 async def get_planner_patterns(limit: int = 20):
     """Shows proven planner patterns based on positive user feedback."""
     if state.redis_client is None:
@@ -100,7 +100,7 @@ async def get_planner_patterns(limit: int = 20):
         return {"error": str(e)}
 
 
-@router.get("/v1/admin/tool-eval")
+@router.get("/v1/admin/tool-eval", dependencies=[Depends(require_admin_or_system)])
 async def get_tool_eval_log(limit: int = 50):
     """Returns the last N records from tool_eval.jsonl as parsed JSON objects."""
     path = "/app/logs/tool_eval.jsonl"
@@ -303,7 +303,7 @@ LIMIT %s
 """
 
 
-@router.get("/v1/admin/token-timeline")
+@router.get("/v1/admin/token-timeline", dependencies=[Depends(require_admin_or_system)])
 async def token_timeline(
     window: str = "7d",
     user_id: Optional[str] = None,
