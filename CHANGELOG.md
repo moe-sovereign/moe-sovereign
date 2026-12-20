@@ -9,6 +9,16 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Model lists of private API connections refresh themselves.** The 5-minute health pass now re-probes a connection when its
+  model count differs from `models_cache` or the cache is older than `MODELS_CACHE_MAX_AGE_S` (default 21600, 0 = count
+  check only), keeps user-set tags, and syncs the user context. An unreachable provider keeps its old list. Before, the list
+  changed only through the manual "refresh models" action.
+- **Floating routing for a model offered through several endpoints.** A request for `model` (no `@node`) is no longer sent to
+  the first grant: candidates are filtered by `local_only`, the live model list and the connection health flag
+  (`moe:conn_health:<user>:<name>`, written by the health pass), admin hosts are chosen by the existing warm/load/sticky
+  selection, and private connections rotate. If nothing qualifies the old first-match behaviour applies. A pinned
+  `model@node` is unchanged. Not included: retry on another endpoint after a failed upstream call.
+
 - **Uploaded documents are now read at request time.** `moe_knowledge_corpora` was write-only: `research_node` now queries
   it first (`services/corpus_search.py`, same default embedding function the ingest uses, so 384-dim vectors are
   compared with 384-dim vectors) and puts matching chunks with their source file in front of the web results.

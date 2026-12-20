@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
@@ -141,6 +142,38 @@ def _chat_url(conn: dict) -> str:
 
 
 # ─── 1. Health check ─────────────────────────────────────────────────────────
+
+
+def models_cache_needs_refresh(conn: dict, health: dict, now: float, max_age_s: int) -> bool:
+    """True when a healthy connection's cached model list is probably outdated.
+
+    A different model count is a certain change; the age limit catches swaps that
+    leave the count unchanged (max_age_s <= 0 disables it). An unreachable provider
+    keeps its old list: an outage never empties the cache.
+    """
+    if not health.get("ok"):
+        return False
+    raw = conn.get("models_cache") or "[]"
+    try:
+        cached = json.loads(raw) if isinstance(raw, str) else list(raw)
+    except (ValueError, TypeError):
+        cached = []
+    count = health.get("model_count")
+    if isinstance(count, int) and count != len(cached):
+        return True
+    if max_age_s <= 0:
+        return False
+    updated = conn.get("updated_at")
+    try:
+        if isinstance(updated, (int, float)):
+            ts = float(updated)
+        elif hasattr(updated, "timestamp"):
+            ts = updated.timestamp()
+        else:
+            ts = datetime.fromisoformat(str(updated)).timestamp()
+    except Exception:
+        return True
+    return now - ts >= max_age_s
 
 
 async def probe_health(

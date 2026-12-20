@@ -8613,30 +8613,7 @@ async def user_api_refresh_connection_models(
         raise HTTPException(status_code=404, detail="Connection not found")
     result = await _probe_connection(conn)
     if result["ok"]:
-        # Build lookup from existing cache to preserve user-set tags
-        old_cache = _safe_json(conn.get("models_cache", "[]"), [])
-        old_tags: dict[str, list] = {
-            m["id"]: m.get("tags", [])
-            for m in old_cache
-            if isinstance(m, dict) and m.get("id")
-        }
-        # Fetch global model_metadata tags to auto-suggest for models with no existing tags
-        meta_tags: dict[str, list] = {}
-        try:
-            for row in await db.list_all_model_metadata():
-                meta_tags[row["model_id"]] = list(row.get("tags") or [])
-        except Exception:
-            pass
-
-        for m in result["models"]:
-            mid = m.get("id", "")
-            if mid in old_tags and old_tags[mid]:
-                m["tags"] = old_tags[mid]          # keep user-set tags
-            else:
-                base = mid.split(":")[0] if ":" in mid else mid
-                m["tags"] = meta_tags.get(mid) or meta_tags.get(base) or []
-
-        await db.update_connection_models_cache(conn_id, user_id, result["models"])
+        await _store_refreshed_models(conn, result["models"])
         await db.sync_user_to_redis(user_id)
     return result
 
@@ -8652,6 +8629,9 @@ import endpoint_monitor
 ENDPOINT_HEALTH_INTERVAL_S = int(os.getenv("ENDPOINT_HEALTH_INTERVAL_S", "300"))
 ENDPOINT_PROBE_TIMEOUT_S = float(os.getenv("ENDPOINT_PROBE_TIMEOUT_S", "30"))
 ENDPOINT_MONITOR_RETENTION_DAYS = int(os.getenv("ENDPOINT_MONITOR_RETENTION_DAYS", "14"))
+# Max age of a connection's models_cache before it is re-probed even when the model
+# count is unchanged (0 disables the age check; a count change always refreshes).
+MODELS_CACHE_MAX_AGE_S = int(os.getenv("MODELS_CACHE_MAX_AGE_S", "21600"))
 
 
 def _connection_safe_entry(c: dict) -> dict:
@@ -8661,6 +8641,62 @@ def _connection_safe_entry(c: dict) -> dict:
     entry["models_cache"] = _safe_json(c.get("models_cache", "[]"), [])
     entry["rate_limit_config"] = _safe_json(c.get("rate_limit_config") or "{}", {})
     return entry
+
+
+async def _store_refreshed_models(conn: dict, models: list) -> None:
+    """Persist a freshly probed model list, keeping user-set tags.
+
+    Models that survive keep their tags; new models get suggestions from
+    model_metadata (empty when none exist). Does not sync Redis - the caller
+    does that once per user.
+    """
+    old_cache = _safe_json(conn.get("models_cache", "[]"), [])
+    old_tags: dict[str, list] = {
+        m["id"]: m.get("tags", [])
+        for m in old_cache
+        if isinstance(m, dict) and m.get("id")
+    }
+    meta_tags: dict[str, list] = {}
+    try:
+        for row in await db.list_all_model_metadata():
+            meta_tags[row["model_id"]] = list(row.get("tags") or [])
+    except Exception:
+        pass
+    for m in models:
+        mid = m.get("id", "")
+        if mid in old_tags and old_tags[mid]:
+            m["tags"] = old_tags[mid]
+        else:
+            base = mid.split(":")[0] if ":" in mid else mid
+            m["tags"] = meta_tags.get(mid) or meta_tags.get(base) or []
+    await db.update_connection_models_cache(conn["id"], conn["user_id"], models)
+
+
+async def _auto_refresh_model_lists(conns: list, results: list) -> int:
+    """Refresh stale models_cache entries after a health pass; returns how many changed."""
+    by_id = {c["id"]: c for c in conns}
+    now = _time_mod.time()
+    touched_users: set[str] = set()
+    refreshed = 0
+    for r in results:
+        conn = by_id.get(r.get("conn_id"))
+        if not conn or not endpoint_monitor.models_cache_needs_refresh(conn, r, now, MODELS_CACHE_MAX_AGE_S):
+            continue
+        try:
+            probe = await _probe_connection(conn)
+            if not probe.get("ok") or not probe.get("models"):
+                continue
+            await _store_refreshed_models(conn, probe["models"])
+            touched_users.add(conn["user_id"])
+            refreshed += 1
+        except Exception as exc:
+            logger.warning("endpoint-monitor: model list refresh failed for %s: %s", conn.get("name"), exc)
+    for uid in touched_users:
+        try:
+            await db.sync_user_to_redis(uid)
+        except Exception as exc:
+            logger.warning("endpoint-monitor: Redis sync after model refresh failed: %s", exc)
+    return refreshed
 
 
 async def _run_health_checks(conns: list) -> list:
@@ -8680,6 +8716,14 @@ async def _run_health_checks(conns: list) -> list:
         except Exception as exc:
             logger.warning("endpoint-monitor: failed to persist health check for %s: %s",
                            c.get("name"), exc)
+        try:
+            # Read by the orchestrator's floating routing; unknown state counts as healthy there.
+            _r = await db._get_redis()
+            await _r.set(f"moe:conn_health:{c['user_id']}:{c.get('name', '')}",
+                         "1" if result.get("ok") else "0",
+                         ex=max(3 * ENDPOINT_HEALTH_INTERVAL_S, 900))
+        except Exception as exc:
+            logger.debug("endpoint-monitor: health flag not written for %s: %s", c.get("name"), exc)
         return {"conn_id": c["id"], "name": c.get("name", ""), **result}
 
     return list(await asyncio.gather(*(_one(c) for c in conns)))
@@ -8695,6 +8739,9 @@ async def _endpoint_health_poll_loop() -> None:
         try:
             conns = [c for c in await db.admin_list_all_connections() if c.get("is_active")]
             results = await _run_health_checks(conns)
+            _n_ref = await _auto_refresh_model_lists(conns, results)
+            if _n_ref:
+                logger.info("endpoint-monitor: refreshed model lists of %d connection(s)", _n_ref)
             down = [r["name"] for r in results if not r["ok"]]
             if down:
                 logger.warning("endpoint-monitor: %d/%d endpoints unhealthy: %s",
