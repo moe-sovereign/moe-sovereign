@@ -63,3 +63,25 @@ def test_research_node_unchanged_without_hits_or_on_cache_hit():
          patch("services.corpus_search.search_corpus", AsyncMock(return_value=[])):
         assert asyncio.run(r.research_node({"input": "q"}))["web_research"] == "WEB"
         assert asyncio.run(r.research_node({"input": "q", "cache_hit": True}))["web_research"] == "WEB"
+
+
+def test_first_call_gets_cold_start_allowance(monkeypatch):
+    monkeypatch.setattr(cs, "_warm", False)
+    seen = {}
+
+    async def fake_wait_for(coro, timeout):
+        seen["t"] = timeout
+        return await coro
+
+    with patch.object(cs, "_get_collection", return_value=_Col()), patch.object(cs.asyncio, "wait_for", fake_wait_for):
+        asyncio.run(cs.search_corpus("x"))
+        first = seen["t"]
+        asyncio.run(cs.search_corpus("x"))
+    assert first > seen["t"] and cs._warm is True
+
+
+def test_warm_up_queries_once():
+    col = _Col()
+    with patch.object(cs, "_get_collection", return_value=col):
+        asyncio.run(cs.warm_up())
+    assert col.kw is not None

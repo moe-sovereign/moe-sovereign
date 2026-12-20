@@ -15,6 +15,7 @@ logger = logging.getLogger("MOE-SOVEREIGN")
 
 COLLECTION_NAME = "moe_knowledge_corpora"
 _collection: Optional[Any] = None
+_warm = False  # True after the first successful query (collection open, embedding model loaded)
 
 
 def corpus_enabled() -> bool:
@@ -48,6 +49,8 @@ def _query_sync(query: str, n_results: int, max_distance: float) -> List[Dict[st
     except Exception as exc:  # noqa: BLE001
         logger.debug("corpus search failed: %s", exc)
         return []
+    global _warm
+    _warm = True
     docs = (res.get("documents") or [[]])[0]
     metas = (res.get("metadatas") or [[]])[0]
     dists = (res.get("distances") or [[]])[0]
@@ -67,6 +70,8 @@ async def search_corpus(query: str, n_results: int = 0, max_distance: float = 0.
     n = n_results or int(os.getenv("CORPUS_SEARCH_TOP_K", "5"))
     dist = max_distance or float(os.getenv("CORPUS_SEARCH_MAX_DISTANCE", "1.1"))
     cap = timeout_s or float(os.getenv("CORPUS_SEARCH_TIMEOUT_S", "4"))
+    if not _warm:  # first call opens the collection and loads the ONNX model (~3 s on CPU)
+        cap += float(os.getenv("CORPUS_SEARCH_COLD_START_S", "10"))
     try:
         return await asyncio.wait_for(asyncio.to_thread(_query_sync, query, n, dist), cap)
     except asyncio.TimeoutError:
@@ -87,3 +92,9 @@ def render_corpus_block(hits: List[Dict[str, Any]], max_chars: int = 0) -> str:
         parts.append(part[:budget])
         used += len(part)
     return "[Local knowledge base (uploaded documents)]:\n" + "\n\n".join(parts)
+
+
+async def warm_up() -> None:
+    """Open the collection and load the embedding model once at startup so the first request is not slow."""
+    if corpus_enabled():
+        await asyncio.to_thread(_query_sync, "warm up", 1, 0.0)
