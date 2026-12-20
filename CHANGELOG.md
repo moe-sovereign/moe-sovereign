@@ -9,6 +9,12 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Optional bundled SearXNG** (compose profile `searxng`, `searxng/settings.yml`): service `moe-searxng` on the
+  compose network (`SEARXNG_URL=http://moe-searxng:8080`) plus a loopback port (`SEARXNG_HOST_PORT`, default 8090).
+  Bing, Mojeek and Mwmbl are enabled because the default general engines block data-centre IPs; availability depends on
+  the host's egress IP. Off by default; without it the search chain uses the direct APIs and DuckDuckGo. Smoke-tested
+  by starting the service alone and querying `/search?format=json` (63 results from bing and mwmbl); not tested inside
+  the full stack.
 - **Prebuilt container images**: workflow `build-images` builds the orchestrator, admin UI, `mcp-precision` and
   `mcp-knowledge` images (linux/amd64) and pushes them to GHCR on every push to `main` and on `v*` tags; pull requests
   that touch a build context build without pushing. `docker-compose.prebuilt.yml` points the services at those images
