@@ -85,3 +85,13 @@ def test_warm_up_queries_once():
     with patch.object(cs, "_get_collection", return_value=col):
         asyncio.run(cs.warm_up())
     assert col.kw is not None
+
+
+def test_training_records_are_excluded_by_filter(monkeypatch):
+    col = _Col()
+    with patch.object(cs, "_get_collection", return_value=col):
+        asyncio.run(cs.search_corpus("x"))
+        assert col.kw["where"] == {"type": {"$nin": ["jsonl_record"]}}
+        monkeypatch.setenv("CORPUS_SEARCH_EXCLUDE_TYPES", "")
+        asyncio.run(cs.search_corpus("x"))
+        assert "where" not in col.kw
