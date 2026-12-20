@@ -1,0 +1,101 @@
+name: build-images
+
+# Builds the deployable container images once in CI so a fresh host can pull
+# them instead of compiling every service locally (see docs/admin/prebuilt-images.md).
+#   - pull requests that touch an image build context: build only (no push),
+#     so a broken dependency set fails here and not on the first install;
+#   - pushes to main and version tags: build and push to GHCR;
+#   - workflow_dispatch: manual rebuild of the current ref.
+# Images are linux/amd64 only.
+
+on:
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - "admin_ui/**"
+      - "mcp_server/**"
+      - "mcp_knowledge/**"
+      - "requirements.lock.txt"
+      - "requirements.txt"
+      - ".github/workflows/build-images.yml"
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-images-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: moe-orchestrator
+            context: .
+            dockerfile: Dockerfile
+          - name: moe-admin
+            context: ./admin_ui
+            dockerfile: admin_ui/Dockerfile
+          - name: moe-mcp-precision
+            context: .
+            dockerfile: mcp_server/Dockerfile
+          - name: moe-mcp-knowledge
+            context: .
+            dockerfile: mcp_knowledge/Dockerfile
+    env:
+      PUSH: ${{ github.event_name != 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: env.PUSH == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image name (lower case)
+        id: img
+        run: echo "ref=${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/${{ matrix.name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.img.outputs.ref }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,format=short
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build${{ env.PUSH == 'true' && ' and push' || '' }}
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            GIT_REVISION=${{ github.sha }}
+          provenance: ${{ env.PUSH == 'true' }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}

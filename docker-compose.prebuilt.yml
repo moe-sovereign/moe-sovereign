@@ -1,0 +1,27 @@
+# Opt-in override: run the images that CI built (workflow build-images) instead
+# of compiling them locally. Use together with the base file:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml pull
+#   docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml up -d
+#
+# install.sh does this when MOE_PREBUILT_IMAGES=1 is set. Variables:
+#   MOE_IMAGE_REGISTRY  registry and owner (default ghcr.io/moe-sovereign)
+#   MOE_IMAGE_TAG       latest | sha-<short> | <version> (default latest);
+#                       pin a sha-/version tag for reproducible installs.
+# The build: sections of the base file stay, so a missing image still builds.
+services:
+  langgraph-app:
+    image: ${MOE_IMAGE_REGISTRY:-ghcr.io/moe-sovereign}/moe-orchestrator:${MOE_IMAGE_TAG:-latest}
+    pull_policy: missing
+  moe-maintenance:
+    image: ${MOE_IMAGE_REGISTRY:-ghcr.io/moe-sovereign}/moe-orchestrator:${MOE_IMAGE_TAG:-latest}
+    pull_policy: missing
+  moe-admin:
+    image: ${MOE_IMAGE_REGISTRY:-ghcr.io/moe-sovereign}/moe-admin:${MOE_IMAGE_TAG:-latest}
+    pull_policy: missing
+  mcp-precision:
+    image: ${MOE_IMAGE_REGISTRY:-ghcr.io/moe-sovereign}/moe-mcp-precision:${MOE_IMAGE_TAG:-latest}
+    pull_policy: missing
+  mcp-knowledge:
+    image: ${MOE_IMAGE_REGISTRY:-ghcr.io/moe-sovereign}/moe-mcp-knowledge:${MOE_IMAGE_TAG:-latest}
+    pull_policy: missing

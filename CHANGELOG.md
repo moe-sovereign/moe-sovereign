@@ -9,6 +9,11 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Prebuilt container images**: workflow `build-images` builds the orchestrator, admin UI, `mcp-precision` and
+  `mcp-knowledge` images (linux/amd64) and pushes them to GHCR on every push to `main` and on `v*` tags; pull requests
+  that touch a build context build without pushing. `docker-compose.prebuilt.yml` points the services at those images
+  and `MOE_PREBUILT_IMAGES=1 ./install.sh` pulls them instead of compiling (falls back to a local build if the pull
+  fails). Details and limits: `docs/admin/prebuilt-images.md`.
 - **Joint v1 answer verifier endpoint** (`routes/verify.py`, `services/verifier_contract.py`, JSON schemas in
   `schemas/joint_v1/`): `POST /v1/verify` returns a verification envelope for a question and an answer; it needs an
   API key like every other `/v1` route. `scripts/verifier_server.py` serves the scoring model and reports a model
@@ -23,6 +28,12 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- **`mcp` pinned back to 1.30.0** (`mcp_knowledge/requirements.txt`, `mcp_server/requirements.lock.txt`; direct range
+  `>=1.30.0,<2.0.0`). Dependabot commit `5f7188ff` (a `filelock` group update) had raised `mcp` to 2.4.0, where
+  `mcp.server.fastmcp` no longer exists; `mcp-knowledge` and `mcp-precision` crash-looped on a fresh install. Both
+  Dockerfiles now import `FastMCP` at build time, and `lockfile-check` also installs `mcp_knowledge/requirements.txt` and
+  runs that import, so such a bump fails in the pull request. This also fixes the long-failing
+  `test_mcp_lock_is_exact_and_covers_direct_requirements`.
 - `services/quality_gate.py` called `run_dspy_teleprompter_gate`, which no longer exists, so a trace with assertion
   tiers raised `NameError`. It now uses `check_trace_assertion_tiers`.
 
