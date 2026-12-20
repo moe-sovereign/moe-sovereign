@@ -1651,6 +1651,7 @@ prompt_input() {
 # Strategy: read existing secrets from .env (or backup) and only generate
 # new values for fields that are still missing.
 EXISTING_ADMIN_SECRET=""
+EXISTING_SYSTEM_API_KEY=""
 EXISTING_REDIS_PASS=""
 EXISTING_NEO4J_PASS=""
 EXISTING_GRAFANA_PASS=""
@@ -1683,6 +1684,7 @@ if [[ -f "${MOE_ENV_FILE}" ]]; then
     grep -E "^${key}=" "${MOE_ENV_FILE}" 2>/dev/null | head -1 | cut -d= -f2-
   }
   EXISTING_ADMIN_SECRET=$(read_env ADMIN_SECRET_KEY)
+  EXISTING_SYSTEM_API_KEY=$(read_env SYSTEM_API_KEY)
   EXISTING_REDIS_PASS=$(read_env REDIS_PASSWORD)
   EXISTING_NEO4J_PASS=$(read_env NEO4J_PASS)
   EXISTING_GRAFANA_PASS=$(read_env GF_SECURITY_ADMIN_PASSWORD)
@@ -1707,6 +1709,9 @@ fi
 
 # Generate new secrets only where none exist yet
 GEN_ADMIN_SECRET="${EXISTING_ADMIN_SECRET:-$(openssl rand -hex 32)}"
+# Service-to-service key: moe-admin and the maintenance jobs call the orchestrator's
+# /v1/admin/* and /graph/* routes with it. Without it the upload -> ingest trigger fails.
+GEN_SYSTEM_API_KEY="${EXISTING_SYSTEM_API_KEY:-moe-sys-$(openssl rand -hex 32)}"
 GEN_REDIS_PASS="${EXISTING_REDIS_PASS:-$(openssl rand -hex 16)}"
 GEN_NEO4J_PASS="${EXISTING_NEO4J_PASS:-$(openssl rand -hex 16)}"
 GEN_GRAFANA_PASS="${EXISTING_GRAFANA_PASS:-$(openssl rand -hex 12)}"
@@ -2455,6 +2460,7 @@ fi
   printf 'ADMIN_USER=%s\n'               "${ADMIN_USER}"
   printf 'ADMIN_PASSWORD=%s\n'           "${ADMIN_PASSWORD}"
   printf 'ADMIN_SECRET_KEY=%s\n'         "${GEN_ADMIN_SECRET}"
+  printf 'SYSTEM_API_KEY=%s\n'            "${GEN_SYSTEM_API_KEY}"
   echo ""
   echo "# --- Infrastructure Passwords ---"
   printf 'REDIS_PASSWORD=%s\n'           "${GEN_REDIS_PASS}"

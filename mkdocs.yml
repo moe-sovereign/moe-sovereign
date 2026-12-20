@@ -178,6 +178,7 @@ nav:
     - Self-Correction Journal: self_correction/journal.md
   - Reference:
     - Authentication: reference/auth.md
+    - API Client Notes: reference/api-clients.md
     - Runtime Entry Points (generated): generated/runtime-entrypoints.md
     - Import & Export (incl. Knowledge Bundles): reference/import-export.md
     - Expert Categories: reference/expert-categories.md

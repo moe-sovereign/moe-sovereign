@@ -335,7 +335,7 @@ from metrics import (
     PROM_TOKENS, PROM_REQUESTS, PROM_BUDGET_EXCEEDED, PROM_EXPERT_CALLS,
     PROM_CONFIDENCE, PROM_CACHE_HITS, PROM_CACHE_MISSES,
     PROM_RESPONSE_TIME, PROM_SELF_EVAL, PROM_FEEDBACK, PROM_COMPLEXITY,
-    PROM_CHROMA_DOCS, PROM_GRAPH_ENTITIES, PROM_GRAPH_RELATIONS,
+    PROM_CHROMA_DOCS, PROM_CHROMA_KNOWLEDGE_DOCS, PROM_GRAPH_ENTITIES, PROM_GRAPH_RELATIONS,
     PROM_GRAPH_DENSITY, PROM_SYNTHESIS_NODES, PROM_FLAGGED_RELS,
     PROM_SYNTHESIS_CREATED, PROM_LINTING_RUNS, PROM_LINTING_ORPHANS,
     PROM_LINTING_CONFLICTS, PROM_LINTING_DECAY, PROM_QUARANTINE_ADDED,
@@ -986,6 +986,13 @@ async def _gauge_updater_loop():
                 PROM_CHROMA_DOCS.set(cache_collection.count())
             except Exception as _e:
                 logger.debug("gauge: ChromaDB count failed: %s", _e)
+            # Uploaded/ingested documents live in their own collection, created by
+            # scripts/ingest_corpora_batch.py; it does not exist before the first ingest.
+            try:
+                PROM_CHROMA_KNOWLEDGE_DOCS.set(
+                    chroma_client.get_collection("moe_knowledge_corpora").count())
+            except Exception as _e:
+                logger.debug("gauge: knowledge corpora count unavailable: %s", _e)
             # Neo4j: entities, relations, synthesis nodes, flagged relations.
             # get_stats() does two full relationship scans — refresh only every 5th
             # cycle (~5 min) since graph size changes slowly; avoids hammering Neo4j.
@@ -1223,6 +1230,11 @@ async def lifespan(app_: FastAPI):
     global app_graph
     state.redis_client = aioredis.from_url(REDIS_URL, decode_responses=True)  # expose to route modules via state.*
     logger.info("✅ Valkey client initialized")
+    try:  # open the document corpus and load its embedding model in the background (first query costs ~3 s on CPU)
+        from services.corpus_search import warm_up as _corpus_warm_up
+        asyncio.create_task(_corpus_warm_up())
+    except Exception as e:  # noqa: BLE001
+        logger.debug("corpus warm-up not started: %s", e)
     # Shared httpx client (connection-pooled, reused by background loops instead
     # of creating a fresh AsyncClient each cycle). Closed in the finally block.
     state.http_client = httpx.AsyncClient(timeout=10.0)

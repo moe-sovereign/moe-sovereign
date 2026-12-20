@@ -33,6 +33,7 @@
 {# ── System-Gauges ── #}
 <div class="row g-3 mb-4" id="gauges-row">
   {% set gauges = [
+    ("chroma_knowledge_docs", t(request, 'metric.chromadb_knowledge_docs'), "bi-journal-text", "primary"),
     ("chroma_docs",       t(request, 'metric.chromadb_docs'),     "bi-database",      "primary"),
     ("graph_entities",    t(request, 'metric.neo4j_entities'),    "bi-diagram-2",     "success"),
     ("graph_relations",   t(request, 'metric.neo4j_relations'),   "bi-bezier2",       "info"),
@@ -528,6 +529,7 @@ async function loadMetrics() {
     // Gauges
     const sys = d.system || {};
     document.getElementById('gauge-chroma_docs').textContent      = fmt(sys.chroma_docs);
+    document.getElementById('gauge-chroma_knowledge_docs').textContent = fmt(sys.chroma_knowledge_docs);
     document.getElementById('gauge-graph_entities').textContent   = fmt(sys.graph_entities);
     document.getElementById('gauge-graph_relations').textContent  = fmt(sys.graph_relations);
     document.getElementById('gauge-ontology_entities').textContent= fmt(sys.ontology_entities);
