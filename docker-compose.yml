@@ -1061,6 +1061,41 @@ services:
     networks:
       - default
 
+  # Optional self-hosted web search (profile "searxng"). The orchestrator works without it:
+  # the search chain falls back to keyless direct APIs and DuckDuckGo. Enable with
+  #   COMPOSE_PROFILES=...,searxng   SEARXNG_SECRET=<random>   SEARXNG_URL=http://moe-searxng:8080
+  moe-searxng:
+    image: ${SEARXNG_IMAGE:-searxng/searxng:latest}
+    container_name: moe-searxng
+    profiles: [searxng]
+    restart: unless-stopped
+    environment:
+      # Set a random value when the profile is on. Not `:?` — compose interpolates every service,
+      # so a required variable would break installs that do not use this profile. Left empty,
+      # SearXNG still starts (verified), but without a deployment-specific key.
+      SEARXNG_SECRET: ${SEARXNG_SECRET:-}
+      SEARXNG_BASE_URL: http://moe-searxng:8080/
+      SEARXNG_LIMITER: "false"
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+    ports:
+      - "127.0.0.1:${SEARXNG_HOST_PORT:-8090}:8080"   # loopback only; containers use http://moe-searxng:8080
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - default
+
 volumes:
   caddy_data:
   caddy_config:
