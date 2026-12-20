@@ -18,6 +18,10 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   (`moe:conn_health:<user>:<name>`, written by the health pass), admin hosts are chosen by the existing warm/load/sticky
   selection, and private connections rotate. If nothing qualifies the old first-match behaviour applies. A pinned
   `model@node` is unchanged. Not included: retry on another endpoint after a failed upstream call.
+- **`install.sh` installs only CI-built images.** Fresh install and update now pull from GHCR via `docker-compose.prebuilt.yml`
+  and never compile; a failed pull aborts without changes. `MOE_IMAGE_TAG` pins a release, `MOE_LOCAL_BUILD=1` keeps the
+  old local build for developers. The `build-images` workflow now also builds `moe-embed`, `moe-docs-sync`,
+  `moe-verifier` and both Rust sandboxes, so every Compose service has a published image. `MOE_PREBUILT_IMAGES` is obsolete.
 - **Architecture documentation shows the Native Gateway.** README diagram and a new page `docs/system/native-gateway.md`
   describe the layer between the API facade and a native model (endpoint resolution, guards, enrichment, re-check,
   judge-approved write-back, accounting) and how it differs from the LangGraph pipeline.
