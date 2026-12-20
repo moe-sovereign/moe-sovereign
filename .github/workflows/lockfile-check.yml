@@ -12,12 +12,14 @@ on:
       - "requirements.txt"
       - "mcp_server/requirements.lock.txt"
       - "mcp_server/requirements.txt"
+      - "mcp_knowledge/requirements.txt"
       - ".github/workflows/lockfile-check.yml"
   push:
     branches: [main]
     paths:
       - "requirements.lock.txt"
       - "mcp_server/requirements.lock.txt"
+      - "mcp_knowledge/requirements.txt"
 
 permissions:
   contents: read
@@ -30,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lockfile: [requirements.lock.txt, mcp_server/requirements.lock.txt]
+        lockfile: [requirements.lock.txt, mcp_server/requirements.lock.txt, mcp_knowledge/requirements.txt]
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned lockfile
@@ -40,3 +42,8 @@ jobs:
         run: pip install --root-user-action=ignore --prefix=/install -r "${{ matrix.lockfile }}"
       - name: pip check
         run: PYTHONPATH=/install/lib/python3.11/site-packages python -m pip check
+      # Both MCP servers import FastMCP from the 1.x API; mcp 2.x renamed it and
+      # a Dependabot bump to 2.x made both containers crash-loop on a fresh host.
+      - name: FastMCP 1.x API is importable
+        if: contains(matrix.lockfile, 'mcp_')
+        run: PYTHONPATH=/install/lib/python3.11/site-packages python -c "from mcp.server.fastmcp import FastMCP"

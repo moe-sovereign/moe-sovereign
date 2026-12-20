@@ -2788,8 +2788,24 @@ if [[ "$CONTAINER_RUNTIME" == "docker" ]] && [[ "${COMPOSE_BAKE:-}" != "0" ]]; t
   fi
 fi
 
-_compose "${_PROFILE_ARGS[@]}" pull ${_Q} 2>/dev/null || true
-_compose "${_PROFILE_ARGS[@]}" build ${_Q}
+# MOE_PREBUILT_IMAGES=1: run the images built by CI (workflow build-images,
+# docker-compose.prebuilt.yml) instead of compiling them. If a pull fails the
+# service is still built locally by `up`, because the build: sections remain.
+if [[ "${MOE_PREBUILT_IMAGES:-0}" == "1" ]]; then
+  if [[ "$CONTAINER_RUNTIME" == "docker" ]]; then
+    export COMPOSE_FILE="docker-compose.yml:docker-compose.prebuilt.yml"
+    echo "  [info] MOE_PREBUILT_IMAGES=1 — pulling prebuilt images (${MOE_IMAGE_REGISTRY:-ghcr.io/moe-sovereign}, tag ${MOE_IMAGE_TAG:-latest})"
+    _compose "${_PROFILE_ARGS[@]}" pull ${_Q} langgraph-app moe-admin mcp-precision mcp-knowledge \
+      || echo "  [warn] prebuilt image pull failed — building locally instead"
+  else
+    echo "  [warn] MOE_PREBUILT_IMAGES is only supported with docker — building locally"
+    _compose "${_PROFILE_ARGS[@]}" pull ${_Q} 2>/dev/null || true
+    _compose "${_PROFILE_ARGS[@]}" build ${_Q}
+  fi
+else
+  _compose "${_PROFILE_ARGS[@]}" pull ${_Q} 2>/dev/null || true
+  _compose "${_PROFILE_ARGS[@]}" build ${_Q}
+fi
 _compose "${_PROFILE_ARGS[@]}" up -d
 
 if [[ "${INSTALL_CODEX:-false}" == "true" ]]; then

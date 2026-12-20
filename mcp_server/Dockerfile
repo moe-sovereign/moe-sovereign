@@ -11,6 +11,7 @@ RUN apt-get update \
 
 COPY mcp_server/requirements.lock.txt .
 RUN pip install --no-cache-dir -r requirements.lock.txt \
+ && python -c "from mcp.server.fastmcp import FastMCP" \
  && python -m pip check
 
 COPY mcp_server/server.py .
