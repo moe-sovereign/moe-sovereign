@@ -41,3 +41,18 @@ def test_preflight_blocks_statute_question():
         "Was besagt Artikel 1 Absatz 1 des Grundgesetzes?", "trivial", **kw)
     assert is_moe_auto_preflight_eligible(
         "Nenne die Hauptstadt von Australien in einem Satz.", "trivial", **kw)
+
+
+@pytest.mark.parametrize("q", [
+    "Was besagt Artikel 1 Absatz 1 des Grundgesetzes?",
+    "Welche Höchststrafe sieht § 242 StGB vor?",
+    "Wie lang ist die Frist nach § 195 BGB?",
+])
+def test_statute_questions_are_never_trivial(q):
+    from complexity_estimator import estimate_complexity
+    assert estimate_complexity(q) in ("moderate", "complex")
+
+
+def test_plain_trivial_question_stays_trivial():
+    from complexity_estimator import estimate_complexity
+    assert estimate_complexity("Nenne die Hauptstadt von Australien in einem Satz.") == "trivial"
