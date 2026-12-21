@@ -169,8 +169,8 @@ flowchart LR
     F -->|"moe-*, moe-auto, template"| PIPE[LangGraph pipeline]
     F -->|"model / model@node"| NG[Native Gateway<br/>resolve · guards · enrich]
     NG --> LLM[Native model]
-    LLM --> WB[Write-back<br/>judge-approved]
-    WB --> OUT([Response])
+    LLM -->|answer, streamed| OUT([Response to the client])
+    LLM -.->|copy of the final answer| WB[Write-back<br/>judge-approved]
     PIPE --> OUT
 ```
 

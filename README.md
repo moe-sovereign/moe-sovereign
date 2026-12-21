@@ -77,7 +77,9 @@ flowchart TD
     Facade -->|"moe-*, moe-auto, template"| Cache
     Facade -->|"model or model@node"| Resolve
     Enrich --> NativeLLM
-    NativeLLM --> Writeback
+    Guards -->|"rejected: 403 / 422"| Clients
+    NativeLLM -->|"answer, streamed as it arrives"| Clients
+    NativeLLM -.->|"copy of the final answer"| Writeback
     Enrich -.->|"read"| Neo4j
     Writeback -.->|"ingest"| Kafka
     Cache -->|Miss| Planner
@@ -94,6 +96,7 @@ flowchart TD
     GapCheck -->|"COMPLETE"| Response["Response"]
     GapCheck -->|"NEEDS_MORE_INFO"| Replan
     Replan -->|"inject gap context"| Planner
+    Response -->|"answer / SSE stream"| Clients
     Response -->|Ingest| Kafka
     Kafka --> Neo4j
     Response -->|Cache Write| Chroma

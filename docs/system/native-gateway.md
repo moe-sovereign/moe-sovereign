@@ -14,6 +14,7 @@ knowledge the user already has, and can store the finished answer.
 flowchart TD
     C["Client<br/>/v1/chat/completions · /v1/messages · /v1/responses"] --> F{"Facade<br/>MoE mode, template<br/>or native model?"}
     F -->|"moe-*, moe-auto, template"| P["LangGraph pipeline<br/>planner · experts · tools · judge"]
+    P --> OUT
     F -->|"model or model@node"| R
 
     subgraph NG["Native Gateway"]
@@ -22,6 +23,7 @@ flowchart TD
         E{"3. Key mode"}
         EN["Enrich<br/>graph facts of the user's tenants<br/>agent-cache hit for the same question"]
         R --> G --> E
+        G -->|"rejected: 403 / 422"| OUT
         E -->|"direct"| M
         E -->|"enriched"| EN --> M
     end
@@ -29,17 +31,20 @@ flowchart TD
     M["4. Native model<br/>Ollama · OpenAI-compatible · Messages API"]
     M --> RC{"5. Facts attached and<br/>answer says 'unknown'?"}
     RC -->|"yes, not streamed"| M2["one repeat with a hint"]
-    RC -->|"no"| W
-    M2 --> W
-    W["6. Write-back (enriched only)<br/>judge approval, then agent cache<br/>and knowledge graph via Kafka"]
-    W --> A["7. Accounting<br/>usage log · key budget · audit · error mapping"]
-    A --> OUT([Response + X-MoE-Native-Context])
+    RC -->|"no"| BACK
+    M2 --> BACK
+    BACK["Answer returns through the gateway<br/>(streamed events pass unchanged)"] --> OUT([Response to the client<br/>header X-MoE-Native-Context])
+    BACK -.->|"final answer"| W["6. Write-back (enriched only)<br/>judge approval, then agent cache<br/>and knowledge graph via Kafka"]
+    BACK -.-> A["7. Accounting<br/>usage log · key budget · audit · error mapping"]
 
     EN -.reads.-> KG[("Neo4j graph · Valkey/Chroma agent cache")]
     W -.writes.-> KG
 ```
 
 ## What each step does
+
+The answer goes back to the client as soon as the model produces it (a stream is passed through event by event).
+Steps 6 and 7 run beside it, on a copy of the final answer, and never delay the response.
 
 1. **Resolve endpoint.** The key's `model_endpoint` grants (exact model before `*`) and the user's own API
    connections whose model list contains the model are candidates. `model@node` pins one host. Without `@node` today
