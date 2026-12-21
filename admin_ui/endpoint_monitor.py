@@ -187,7 +187,10 @@ async def probe_health(
     """GET the provider's model list. Returns status/latency/model_count.
 
     Never raises; transport failures are classified (timeout/connect_error).
+    MCP model connections are checked with initialize + tools/list (no CLI run).
     """
+    if conn.get("api_type") == "mcp":
+        return await _probe_mcp_health(conn, api_key, timeout_s=timeout_s, clock=clock)
     url = _models_url(conn)
     headers = _auth_headers(conn, api_key)
     started = clock()
@@ -229,6 +232,26 @@ async def probe_health(
     finally:
         if own_client:
             await client.aclose()
+
+
+async def _probe_mcp_health(conn: dict, api_key: str, *, timeout_s: float,
+                            clock: Callable[[], float]) -> dict:
+    try:
+        import mcp_model_client  # admin image: flat module layout
+    except ImportError:  # repository layout (tests)
+        from admin_ui import mcp_model_client
+    started = clock()
+    try:
+        async with mcp_model_client.McpSession(conn["url"], api_key, timeout=timeout_s) as session:
+            mcp_model_client.resolve_contract(await session.list_tools())
+        return {"ok": True, "status_code": 200, "latency_ms": int((clock() - started) * 1000),
+                "model_count": None, "error_class": "ok", "error": ""}
+    except mcp_model_client.McpModelError as exc:
+        error_class = {"mcp_unauthorized": ERR_AUTH, "mcp_timeout": ERR_TIMEOUT,
+                       "mcp_unreachable": ERR_CONNECT}.get(exc.code) or (
+            classify_status(exc.status) if exc.status else ERR_OTHER)
+        return {"ok": False, "status_code": exc.status, "latency_ms": int((clock() - started) * 1000),
+                "model_count": None, "error_class": error_class, "error": _redact(str(exc), api_key)}
 
 
 # ─── 2. Free-model selection and prompt probe ────────────────────────────────

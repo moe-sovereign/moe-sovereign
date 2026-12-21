@@ -1,0 +1,303 @@
+"""Native model@server requests served by MCP model endpoints (agent harness bridge)."""
+import copy
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from routes import models as models_route
+from services import mcp_model_client, mcp_model_registry
+from services.pipeline import chat, mcp_native, native_context, native_proxy
+
+SERVERS = {"mcp-claude-agent": {
+    "url": "http://host.docker.internal:8792/claude/mcp", "token": "bridge-token", "display_name": "Claude Agent",
+    "mcp_harness": "", "mcp_ask_tool": "", "mcp_models_tool": "", "timeout": 600.0,
+    "models": ["claude-sonnet-5-5", "sonnet"],
+}}
+MODEL = "claude-sonnet-5-5@mcp-claude-agent"
+BODY = {"model": MODEL, "messages": [
+    {"role": "system", "content": "Be brief."},
+    {"role": "user", "content": "Which project uses Birch?"},
+], "tools": [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}]}
+
+
+def request(body):
+    return SimpleNamespace(headers={"authorization": "Bearer test"}, client=SimpleNamespace(host="127.0.0.1"),
+                           json=AsyncMock(return_value=body))
+
+
+def key(mode=None, perms=None, conns=None, **extra):
+    ctx = {"key_id": "k", "user_id": "u", "permissions_json": json.dumps(perms or {"model_endpoint": ["*@mcp-claude-agent"]}),
+           "user_connections_json": json.dumps(conns or {}), **extra}
+    if mode:
+        ctx["native_context_mode"] = mode
+    return ctx
+
+
+class FakeJSON:
+    """starlette is stubbed in the test environment; keep status, body and headers inspectable."""
+
+    def __init__(self, content, status_code=200, headers=None):
+        self.status_code = status_code
+        self.body = json.dumps(content).encode()
+        self.headers = {k.lower(): v for k, v in (headers or {}).items()}
+
+
+class FakeStream:
+    def __init__(self, body_iterator, media_type=None, headers=None):
+        self.body_iterator = body_iterator
+        self.status_code = 200
+        self.headers = {k.lower(): v for k, v in (headers or {}).items()}
+
+
+@pytest.fixture
+def registry(monkeypatch):
+    monkeypatch.setattr(mcp_model_registry, "_snapshot", copy.deepcopy(SERVERS))
+    monkeypatch.setattr(mcp_model_registry, "refresh", AsyncMock(return_value=SERVERS))
+    for module in (mcp_native, native_proxy):
+        monkeypatch.setattr(module, "JSONResponse", FakeJSON)
+    monkeypatch.setattr(mcp_native, "StreamingResponse", FakeStream)
+
+
+@pytest.fixture
+def harness(monkeypatch, registry):
+    """Fake bridge: records prompts, answers from a queue (str or exception)."""
+    calls = []
+    answers = []
+
+    async def ask(url, token, *, model, prompt, timeout, cfg=None):
+        calls.append({"url": url, "token": token, "model": model, "prompt": prompt, "timeout": timeout})
+        answer = answers.pop(0) if answers else "Birch belongs to Project Alpha."
+        if isinstance(answer, Exception):
+            raise answer
+        return {"result": answer, "usage": {"input_tokens": 40, "output_tokens": 7}}
+
+    monkeypatch.setattr(mcp_native.mcp_model_client, "ask", ask)
+    for name in ("_register_active_request", "_deregister_active_request", "_log_usage_to_db",
+                 "_increment_user_budget", "_audit_complete", "throttle", "_record_stage"):
+        monkeypatch.setattr(mcp_native, name, AsyncMock())
+    monkeypatch.setattr(mcp_native, "_audit_create", MagicMock())
+    return SimpleNamespace(calls=calls, answers=answers)
+
+
+async def drain(response):
+    return [chunk async for chunk in response.body_iterator]
+
+
+# ── prompt flattening ───────────────────────────────────────────────────────
+
+def test_openai_conversation_becomes_one_prompt_with_last_turn_last():
+    body = {"messages": [
+        {"role": "system", "content": "S"}, {"role": "user", "content": "first"},
+        {"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "grep", "arguments": "{}"}}]},
+        {"role": "tool", "content": "found"}, {"role": "user", "content": [
+            {"type": "text", "text": "second"}, {"type": "image_url", "image_url": {"url": "data:..."}}]},
+    ]}
+    prompt = mcp_native.conversation_to_prompt(body, "openai")
+    assert prompt.startswith(mcp_native.PROMPT_INSTRUCTION)
+    assert "<system>\nS\n</system>" in prompt
+    assert "[tool call grep: {}]" in prompt and "[tool result] found" in prompt
+    assert prompt.endswith("[user]\nsecond\n[image omitted]")
+
+
+def test_anthropic_and_responses_conversations():
+    anthropic = {"system": [{"type": "text", "text": "Sys"}], "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "q1"}]},
+        {"role": "assistant", "content": [{"type": "thinking", "thinking": "hidden"},
+                                          {"type": "tool_use", "name": "ls", "input": {"p": "."}}]},
+        {"role": "user", "content": [{"type": "tool_result", "content": [{"type": "text", "text": "a.txt"}]}]},
+    ]}
+    prompt = mcp_native.conversation_to_prompt(anthropic, "anthropic")
+    assert "hidden" not in prompt
+    assert '[tool call ls: {"p": "."}]' in prompt and prompt.endswith("[tool result] a.txt")
+    responses = {"instructions": "I", "input": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        {"type": "function_call", "name": "f", "arguments": "{}"},
+        {"type": "function_call_output", "output": "42"},
+    ]}
+    prompt = mcp_native.conversation_to_prompt(responses, "responses")
+    assert "<system>\nI\n</system>" in prompt and prompt.endswith("[tool result] 42")
+    assert mcp_native.conversation_to_prompt({"input": "just text"}, "responses").endswith("[user]\njust text")
+
+
+def test_prompt_limit_drops_oldest_turns_and_never_cuts_the_question():
+    old = [{"role": "user", "content": f"old-{i} " + "x" * 400} for i in range(10)]
+    body = {"messages": [*old, {"role": "user", "content": "the question"}]}
+    prompt = mcp_native.conversation_to_prompt(body, "openai", max_chars=1500)
+    assert len(prompt) <= 1500
+    assert "[earlier turns omitted]" in prompt and "old-0" not in prompt and "old-9" in prompt
+    assert prompt.endswith("the question")
+    with pytest.raises(mcp_native.PromptTooLarge):
+        mcp_native.conversation_to_prompt({"messages": [{"role": "user", "content": "y" * 2000}]}, "openai",
+                                          max_chars=1000)
+
+
+def test_usage_normalisation_and_estimate():
+    assert mcp_native.normalize_usage({"input_tokens": 5, "cache_read_input_tokens": 100, "output_tokens": 3},
+                                      "p", "a") == (105, 3)
+    assert mcp_native.normalize_usage({"prompt_tokens": 9, "completion_tokens": 2}, "p", "a") == (9, 2)
+    assert mcp_native.normalize_usage({}, "p" * 400, "a" * 40) == (100, 10)
+
+
+# ── endpoint resolution, permissions, local_only ────────────────────────────
+
+def test_admin_server_grants(registry):
+    perms = {"model_endpoint": ["*@mcp-claude-agent"]}
+    pinned = native_proxy.resolve_native_endpoint("opus", "mcp-claude-agent", key(), perms)
+    assert pinned["api_type"] == "mcp" and pinned["model"] == "opus" and pinned["token"] == "bridge-token"
+    # A floating request only matches models the server lists.
+    assert native_proxy.resolve_native_endpoint("opus", None, key(), perms) is None
+    assert native_proxy.resolve_native_endpoint("sonnet", None, key(), perms)["node"] == "mcp-claude-agent"
+    assert native_proxy.resolve_native_endpoint("opus", "mcp-claude-agent", key(),
+                                                {"model_endpoint": ["sonnet@mcp-claude-agent"]}) is None
+
+
+def test_private_mcp_connection_requires_feature_or_admin(registry):
+    conns = {"my-codex": {"url": "http://host.docker.internal:8792/codex/mcp", "api_type": "mcp", "api_key": "t",
+                          "models_cache": [{"id": "gpt-6"}]}}
+    no_feature = {"model_endpoint": []}
+    assert native_proxy.resolve_native_endpoint("gpt-6", "my-codex", key(conns=conns), no_feature) is None
+    with_feature = {"feature": ["mcp_connections"]}
+    endpoint = native_proxy.resolve_native_endpoint("gpt-6", "my-codex", key(conns=conns), with_feature)
+    assert endpoint["api_type"] == "mcp" and endpoint["_user_conn"] is True
+    admin = native_proxy.resolve_native_endpoint("gpt-6", "my-codex", key(conns=conns, is_admin="1"), no_feature)
+    assert admin is not None
+
+
+def test_mcp_endpoint_never_satisfies_local_only(registry):
+    endpoint = native_proxy.resolve_native_endpoint("sonnet", "mcp-claude-agent", key(),
+                                                    {"model_endpoint": ["*@mcp-claude-agent"]})
+    assert native_proxy.egress_allowed(endpoint, local_only=False)
+    assert not native_proxy.egress_allowed(endpoint, local_only=True)
+
+
+@pytest.mark.asyncio
+async def test_local_only_key_is_rejected_before_any_harness_call(harness):
+    perms = {"model_endpoint": ["*@mcp-claude-agent"], "moe_mode": ["moe-auto:local-only"]}
+    endpoint = native_proxy.resolve_native_endpoint("sonnet", "mcp-claude-agent", key(), perms)
+    result = await native_proxy.forward_native(request(BODY), copy.deepcopy(BODY), endpoint, key("enriched", perms),
+                                               perms, "rid", None)
+    assert result.status_code == 403 and b"local_only_violation" in result.body
+    assert harness.calls == []
+
+
+# ── dispatch and wire formats ───────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_chat_route_reaches_mcp_without_native_policy_and_returns_openai_json(monkeypatch, harness):
+    body = copy.deepcopy(BODY)
+    monkeypatch.setattr(chat, "_validate_api_key", AsyncMock(return_value=key()))
+    monkeypatch.setattr(chat, "_check_ip_rate_limit", AsyncMock(return_value=True))
+    monkeypatch.setattr(chat, "_read_expert_templates", lambda: [])
+    monkeypatch.setattr(chat.state, "redis_client", None)
+    monkeypatch.setattr(chat, "_resolve_user_experts", MagicMock(side_effect=AssertionError("template executed")))
+    result = await chat.chat_completions(request(body), chat.ChatCompletionRequest(**body))
+    data = json.loads(result.body)
+    assert data["object"] == "chat.completion" and data["model"] == MODEL
+    assert data["choices"][0]["message"]["content"] == "Birch belongs to Project Alpha."
+    assert data["usage"] == {"prompt_tokens": 40, "completion_tokens": 7, "total_tokens": 47}
+    assert result.headers["x-moe-native-context"] == "raw"
+    assert result.headers["x-moe-mcp-tools"] == "ignored"
+    call = harness.calls[0]
+    assert call["model"] == "claude-sonnet-5-5" and call["token"] == "bridge-token"
+    assert call["prompt"].endswith("[user]\nWhich project uses Birch?")
+
+
+@pytest.mark.asyncio
+async def test_enriched_mode_attaches_knowledge_and_writes_back(monkeypatch, harness):
+    monkeypatch.setattr(native_context, "_graph_evidence", AsyncMock(return_value="Birch belongs to Project Alpha"))
+    monkeypatch.setattr(native_context, "agent_cache_lookup", AsyncMock(return_value=""))
+    stored = []
+    monkeypatch.setattr("services.pipeline.native_writeback.NATIVE_ENRICHED_WRITEBACK", True)
+    monkeypatch.setattr(mcp_native.NativeWriteback, "store",
+                        lambda self, **kw: stored.append((self.query, self.answer())))
+    perms = {"model_endpoint": ["*@mcp-claude-agent"], "graph_tenant": ["team:alpha"]}
+    endpoint = native_proxy.resolve_native_endpoint("sonnet", "mcp-claude-agent", key(), perms)
+    result = await native_proxy.forward_native(request(BODY), copy.deepcopy(BODY), endpoint,
+                                               key("enriched", perms), perms, "rid", None)
+    assert result.status_code == 200
+    assert native_context.REFERENCE_HEADING in harness.calls[0]["prompt"]
+    assert "Birch belongs to Project Alpha" in harness.calls[0]["prompt"]
+    # The question is stored without the attached evidence; the answer is the harness text.
+    assert stored == [("Which project uses Birch?", "Birch belongs to Project Alpha.")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["openai", "anthropic", "responses"])
+async def test_streaming_wire_formats_with_keepalive(monkeypatch, harness, api):
+    monkeypatch.setattr(mcp_native, "KEEPALIVE_S", 0.01)
+    slow = mcp_native.mcp_model_client.ask
+
+    async def delayed(*a, **kw):
+        import asyncio
+        await asyncio.sleep(0.05)
+        return await slow(*a, **kw)
+    monkeypatch.setattr(mcp_native.mcp_model_client, "ask", delayed)
+    body = {"model": MODEL, "stream": True, "stream_options": {"include_usage": True}}
+    if api == "responses":
+        body["input"] = "Which project uses Birch?"
+    else:
+        body["messages"] = [{"role": "user", "content": "Which project uses Birch?"}]
+    endpoint = mcp_model_registry.endpoint_for("mcp-claude-agent", "sonnet")
+    result = await native_proxy.forward_native(request(body), body, endpoint, key("raw"), {}, "rid", None, api=api)
+    chunks = await drain(result)
+    wire = "".join(chunks)
+    assert any(c.startswith(": keep-alive") or c.startswith("event: ping") for c in chunks)
+    assert "Birch belongs to Project Alpha." in wire
+    if api == "openai":
+        assert wire.rstrip().endswith("data: [DONE]") and '"total_tokens": 47' in wire
+    elif api == "anthropic":
+        assert "event: message_start" in wire and wire.rstrip().endswith('{"type": "message_stop"}')
+    else:
+        assert "event: response.completed" in wire and '"output_text"' in wire
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_harness_failures_become_structured_errors(harness, stream):
+    harness.answers.append(mcp_model_client.McpModelError("mcp_timeout", "slow"))
+    body = {**copy.deepcopy(BODY), "stream": stream}
+    endpoint = mcp_model_registry.endpoint_for("mcp-claude-agent", "sonnet")
+    result = await native_proxy.forward_native(request(body), body, endpoint, key("raw"), {}, "rid", None)
+    if stream:
+        wire = "".join(await drain(result))
+        assert '"code": "mcp_timeout"' in wire and "data: [DONE]" in wire
+    else:
+        assert result.status_code == 504
+        error = json.loads(result.body)["error"]
+        assert error["code"] == "mcp_timeout" and "bridge-token" not in result.body.decode()
+    mcp_native._log_usage_to_db.assert_awaited()
+    assert mcp_native._log_usage_to_db.await_args.kwargs["status"] == "timeout"
+
+
+@pytest.mark.asyncio
+async def test_oversized_question_is_rejected_without_harness_call(monkeypatch, harness):
+    monkeypatch.setattr(mcp_native, "MCP_NATIVE_MAX_PROMPT_CHARS", 500)
+    monkeypatch.setattr(mcp_native.conversation_to_prompt, "__defaults__", (500,))
+    body = {"model": MODEL, "messages": [{"role": "user", "content": "z" * 1000}]}
+    endpoint = mcp_model_registry.endpoint_for("mcp-claude-agent", "sonnet")
+    result = await native_proxy.forward_native(request(body), body, endpoint, key("raw"), {}, "rid", None)
+    assert result.status_code == 413 and harness.calls == []
+
+
+@pytest.mark.asyncio
+async def test_messages_and_responses_facades_reach_mcp_for_legacy_keys(harness):
+    body = {"model": MODEL, "max_tokens": 100, "messages": [{"role": "user", "content": "Hi"}]}
+    result = await native_proxy.explicit_native_request(request(body), body, key(), "rid", None, api="anthropic")
+    assert json.loads(result.body)["type"] == "message"
+    # A non-MCP node keeps the old behaviour: legacy keys are not intercepted.
+    other = {**body, "model": "qwen@RTX"}
+    assert await native_proxy.explicit_native_request(request(other), other, key(), "rid", None, api="anthropic") is None
+
+
+# ── model listing ───────────────────────────────────────────────────────────
+
+def test_model_listing_follows_grants_and_feature(registry):
+    conns = {"my-codex": {"api_type": "mcp", "models_cache": [{"id": "gpt-6"}]}}
+    ids = lambda ctx, perms: [m["id"] for m in models_route._mcp_model_entries(ctx, perms, 1)]
+    assert ids(key(conns=conns), {"model_endpoint": ["*@mcp-claude-agent"]}) == [
+        "claude-sonnet-5-5@mcp-claude-agent", "sonnet@mcp-claude-agent"]
+    assert ids(key(conns=conns), {"model_endpoint": ["opus@mcp-claude-agent"]}) == ["opus@mcp-claude-agent"]
+    assert ids(key(conns=conns), {"feature": ["mcp_connections"]}) == ["gpt-6@my-codex"]
+    assert ids(key(conns=conns), {}) == []

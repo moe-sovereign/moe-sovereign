@@ -289,5 +289,21 @@
   "em.toast.error": "Error",
   "em.lbl.no_limit": "No limit",
   "em.confirm.rl": "Start rate limit test for {name}? Configured: {limits}. The test sends tiny prompts at the configured pace and, if safe, a burst just above the per-minute limit — daily quotas are never exceeded.",
-  "em.confirm.test_all_free": "Test free models of all endpoints with a mini prompt? This consumes a small amount of the free models' quota."
+  "em.confirm.test_all_free": "Test free models of all endpoints with a mini prompt? This consumes a small amount of the free models' quota.",
+  "mcp.servers_title": "TRANSLATE: MCP model servers (agent harnesses)",
+  "mcp.servers_help": "TRANSLATE: MCP endpoints that expose a text-model tool (e.g. the harness bridge: /claude/mcp, /codex/mcp). Grant access per user with model_endpoint permissions such as *@name. Requests are always read-only and leave the system to the provider behind the harness, so local_only keys cannot use them.",
+  "mcp.add": "TRANSLATE: Add MCP server",
+  "mcp.name": "TRANSLATE: Name",
+  "mcp.display_name": "TRANSLATE: Display name",
+  "mcp.status": "TRANSLATE: Status",
+  "mcp.actions": "TRANSLATE: Actions",
+  "mcp.token": "TRANSLATE: Bearer token",
+  "mcp.token_hint": "TRANSLATE: A token is stored. Leave empty to keep it.",
+  "mcp.ask_tool": "TRANSLATE: Ask tool (optional)",
+  "mcp.timeout": "TRANSLATE: Timeout (s)",
+  "mcp.none": "TRANSLATE: No MCP model servers configured.",
+  "mcp.disabled": "TRANSLATE: disabled",
+  "mcp.confirm_delete": "TRANSLATE: Delete MCP server \"{name}\"? All model_endpoint permissions for it are revoked.",
+  "portal.conn_type_mcp": "TRANSLATE: MCP (agent harness)",
+  "portal.conn_type_mcp_hint": "TRANSLATE: MCP: Streamable-HTTP URL of one harness endpoint (e.g. …/codex/mcp), API key = bridge bearer token. Text only, read-only; client tools are not relayed."
 }

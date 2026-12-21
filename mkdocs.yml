@@ -135,6 +135,7 @@ nav:
     - System Documentation: system/overview.md
     - Pipeline Details: system/pipeline.md
     - Native Gateway: system/native-gateway.md
+    - MCP Model Endpoints: system/mcp-harness-models.md
     - Adaptive Deliberation: system/deliberation.md
     - Debate Analysis: system/debate-analysis.md
     - Data Flow: system/dataflow.md

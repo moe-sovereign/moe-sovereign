@@ -3259,7 +3259,13 @@ const CSRF_TOKEN = "{{ csrf_token }}";
                 <select id="conn-api-type" class="form-select">
                   <option value="openai">{{ t(request, 'portal.conn_type_openai') }}</option>
                   <option value="ollama">{{ t(request, 'portal.conn_type_ollama') }}</option>
+                  {% if can_mcp_connections %}
+                  <option value="mcp">{{ t(request, 'portal.conn_type_mcp') }}</option>
+                  {% endif %}
                 </select>
+                {% if can_mcp_connections %}
+                <div class="form-text">{{ t(request, 'portal.conn_type_mcp_hint') }}</div>
+                {% endif %}
               </div>
               <div class="mb-3">
                 <label class="form-label fw-semibold">{{ t(request, 'portal.conn_url_lbl') }}</label>

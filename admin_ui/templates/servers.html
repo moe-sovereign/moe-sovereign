@@ -131,6 +131,67 @@
   </div>
   {% endfor %}
 </div>
+
+<section class="mt-4" aria-labelledby="mcp-servers-heading">
+  <div class="d-flex align-items-center justify-content-between mb-2">
+    <h6 class="mb-0 fw-bold" id="mcp-servers-heading">
+      <i class="bi bi-diagram-3 me-2 text-primary"></i>{{ t(request, 'mcp.servers_title') }}
+    </h6>
+    <button class="btn btn-sm btn-outline-primary" type="button" onclick="mcpEdit(null)">
+      <i class="bi bi-plus-lg me-1"></i>{{ t(request, 'mcp.add') }}
+    </button>
+  </div>
+  <p class="text-muted small mb-2">{{ t(request, 'mcp.servers_help') }}</p>
+  <div class="table-responsive">
+    <table class="table table-sm align-middle" id="mcp-table">
+      <thead><tr>
+        <th>{{ t(request, 'mcp.name') }}</th><th>URL</th><th>{{ t(request, 'lbl.models') }}</th>
+        <th>{{ t(request, 'mcp.status') }}</th><th class="text-end">{{ t(request, 'mcp.actions') }}</th>
+      </tr></thead>
+      <tbody><tr><td colspan="5" class="text-muted small">{{ t(request, 'lbl.loading') }}</td></tr></tbody>
+    </table>
+  </div>
+  <form id="mcp-form" class="card card-body d-none" onsubmit="mcpSave(event)">
+    <div class="row g-2">
+      <div class="col-md-3">
+        <label class="form-label small fw-semibold" for="mcp-name">{{ t(request, 'mcp.name') }}</label>
+        <input class="form-control form-control-sm font-monospace" id="mcp-name" required pattern="[A-Za-z0-9_\-]{1,40}" placeholder="mcp-claude-agent">
+      </div>
+      <div class="col-md-3">
+        <label class="form-label small fw-semibold" for="mcp-display">{{ t(request, 'mcp.display_name') }}</label>
+        <input class="form-control form-control-sm" id="mcp-display" placeholder="Claude Agent">
+      </div>
+      <div class="col-md-6">
+        <label class="form-label small fw-semibold" for="mcp-url">URL</label>
+        <input class="form-control form-control-sm font-monospace" id="mcp-url" type="url" required placeholder="http://host.docker.internal:8792/claude/mcp">
+      </div>
+      <div class="col-md-4">
+        <label class="form-label small fw-semibold" for="mcp-token">{{ t(request, 'mcp.token') }}</label>
+        <input class="form-control form-control-sm font-monospace" id="mcp-token" type="password" autocomplete="off">
+        <div class="form-text" id="mcp-token-hint">{{ t(request, 'mcp.token_hint') }}</div>
+      </div>
+      <div class="col-md-3">
+        <label class="form-label small fw-semibold" for="mcp-ask">{{ t(request, 'mcp.ask_tool') }}</label>
+        <input class="form-control form-control-sm font-monospace" id="mcp-ask" placeholder="auto (*_ask)">
+      </div>
+      <div class="col-md-3">
+        <label class="form-label small fw-semibold" for="mcp-timeout">{{ t(request, 'mcp.timeout') }}</label>
+        <input class="form-control form-control-sm" id="mcp-timeout" type="number" min="30" max="3600" value="600">
+      </div>
+      <div class="col-md-2 d-flex align-items-end">
+        <div class="form-check form-switch">
+          <input class="form-check-input" type="checkbox" role="switch" id="mcp-enabled" checked>
+          <label class="form-check-label small" for="mcp-enabled">{{ t(request, 'lbl.node_active') }}</label>
+        </div>
+      </div>
+    </div>
+    <div class="alert alert-danger small mt-2 mb-0 d-none" id="mcp-error" role="alert"></div>
+    <div class="d-flex gap-2 mt-2">
+      <button class="btn btn-sm btn-primary" type="submit">{{ t(request, 'btn.save') }}</button>
+      <button class="btn btn-sm btn-secondary" type="button" onclick="mcpCancel()">{{ t(request, 'btn.cancel') }}</button>
+    </div>
+  </form>
+</section>
 {% endblock %}
 
 {% block scripts %}
@@ -435,7 +496,106 @@ async function generateDashboard() {
   }
 }
 
+// ── MCP model servers ──────────────────────────────────────────────────────
+const _tmcp = {
+  edit: {{ t(request, 'btn.edit') | tojson }}, del: {{ t(request, 'btn.delete') | tojson }},
+  refresh: {{ t(request, 'btn.refresh') | tojson }}, none: {{ t(request, 'mcp.none') | tojson }},
+  confirmDelete: {{ t(request, 'mcp.confirm_delete') | tojson }}, disabled: {{ t(request, 'mcp.disabled') | tojson }},
+};
+let _mcpServers = [], _mcpEditing = null;
+
+async function mcpLoad() {
+  const tbody = document.querySelector('#mcp-table tbody');
+  try {
+    const r = await fetch('/api/mcp-model-servers');
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    _mcpServers = await r.json();
+  } catch (e) {
+    tbody.innerHTML = `<tr><td colspan="5" class="text-danger small">${escHtml(_tservers.error + ': ' + e.message)}</td></tr>`;
+    return;
+  }
+  if (!_mcpServers.length) {
+    tbody.innerHTML = `<tr><td colspan="5" class="text-muted small">${escHtml(_tmcp.none)}</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = '';
+  _mcpServers.forEach(s => {
+    const status = !s.enabled ? `<span class="badge bg-secondary">${escHtml(_tmcp.disabled)}</span>`
+      : s.last_probe_error ? `<span class="badge bg-danger" title="${escHtml(s.last_probe_error)}">error</span>`
+      : s.last_probe_at ? '<span class="badge bg-success">ok</span>' : '<span class="badge bg-secondary">–</span>';
+    const models = (s.models_cache || []).map(m => `<code>${escHtml(m)}</code>`).join(' ') || '–';
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td><span class="fw-semibold font-monospace">${escHtml(s.name)}</span><br><span class="small text-muted">${escHtml(s.display_name || '')}</span></td>
+      <td class="small font-monospace text-break">${escHtml(s.url)}</td>
+      <td class="small">${models}</td><td>${status}</td>
+      <td class="text-end text-nowrap">
+        <button type="button" class="btn btn-sm btn-outline-secondary" data-act="refresh" aria-label="${escHtml(_tmcp.refresh + ' ' + s.name)}"><i class="bi bi-arrow-clockwise"></i></button>
+        <button type="button" class="btn btn-sm btn-outline-primary" data-act="edit" aria-label="${escHtml(_tmcp.edit + ' ' + s.name)}"><i class="bi bi-pencil"></i></button>
+        <button type="button" class="btn btn-sm btn-outline-danger" data-act="delete" aria-label="${escHtml(_tmcp.del + ' ' + s.name)}"><i class="bi bi-trash"></i></button>
+      </td>`;
+    tr.querySelector('[data-act=refresh]').onclick = () => mcpRefresh(s.name);
+    tr.querySelector('[data-act=edit]').onclick = () => mcpEdit(s);
+    tr.querySelector('[data-act=delete]').onclick = () => mcpDelete(s.name);
+    tbody.appendChild(tr);
+  });
+}
+
+function mcpEdit(s) {
+  _mcpEditing = s ? s.name : null;
+  const f = id => document.getElementById(id);
+  f('mcp-name').value = s ? s.name : ''; f('mcp-name').disabled = !!s;
+  f('mcp-display').value = s ? (s.display_name || '') : '';
+  f('mcp-url').value = s ? s.url : '';
+  f('mcp-token').value = '';
+  f('mcp-token-hint').classList.toggle('d-none', !s || !s.has_token);
+  f('mcp-ask').value = s ? (s.mcp_ask_tool || '') : '';
+  f('mcp-timeout').value = s ? (s.timeout_s || 600) : 600;
+  f('mcp-enabled').checked = s ? !!s.enabled : true;
+  f('mcp-error').classList.add('d-none');
+  f('mcp-form').classList.remove('d-none');
+  (s ? f('mcp-url') : f('mcp-name')).focus();
+}
+
+function mcpCancel() { document.getElementById('mcp-form').classList.add('d-none'); }
+
+async function mcpSave(ev) {
+  ev.preventDefault();
+  const f = id => document.getElementById(id);
+  const body = {
+    name: f('mcp-name').value.trim(), display_name: f('mcp-display').value.trim(), url: f('mcp-url').value.trim(),
+    mcp_ask_tool: f('mcp-ask').value.trim(), timeout_s: parseInt(f('mcp-timeout').value, 10) || 600,
+    enabled: f('mcp-enabled').checked,
+  };
+  const token = f('mcp-token').value;
+  if (token || !_mcpEditing) body.token = token;   // empty on edit keeps the stored token
+  const url = _mcpEditing ? `/api/mcp-model-servers/${encodeURIComponent(_mcpEditing)}` : '/api/mcp-model-servers';
+  const r = await fetch(url, {method: _mcpEditing ? 'PUT' : 'POST', headers: {'Content-Type': 'application/json'},
+                              body: JSON.stringify(body)});
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || (d.probe && !d.probe.ok)) {
+    f('mcp-error').textContent = d.detail || (d.probe && d.probe.error) || `HTTP ${r.status}`;
+    f('mcp-error').classList.remove('d-none');
+    if (r.ok) mcpLoad();
+    return;
+  }
+  mcpCancel(); mcpLoad();
+}
+
+async function mcpRefresh(name) {
+  const r = await fetch(`/api/mcp-model-servers/${encodeURIComponent(name)}/refresh`, {method: 'POST'});
+  if (!r.ok) alert(_tservers.error + `: HTTP ${r.status}`);
+  mcpLoad();
+}
+
+async function mcpDelete(name) {
+  if (!confirm(_tmcp.confirmDelete.replace('{name}', name))) return;
+  const r = await fetch(`/api/mcp-model-servers/${encodeURIComponent(name)}`, {method: 'DELETE'});
+  if (!r.ok) alert(_tservers.error + `: HTTP ${r.status}`);
+  mcpLoad();
+}
+
 document.addEventListener('DOMContentLoaded', () => {
+  mcpLoad();
   loadAll();
   loadRoutingState();
   // Mark inactive nodes with orange border on initial load

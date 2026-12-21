@@ -1379,5 +1379,21 @@
   "em.toast.error": "Erreur",
   "em.lbl.no_limit": "Aucune limite",
   "em.confirm.rl": "Lancer le test de limite pour {name} ? Configuré : {limits}. Le test envoie de mini-prompts au rythme configuré et, si sûr, un burst juste au-dessus de la limite par minute — les quotas journaliers ne sont jamais dépassés.",
-  "em.confirm.test_all_free": "Tester les modèles gratuits de tous les points d'API avec un mini-prompt ? Cela consomme un peu du quota des modèles gratuits."
+  "em.confirm.test_all_free": "Tester les modèles gratuits de tous les points d'API avec un mini-prompt ? Cela consomme un peu du quota des modèles gratuits.",
+  "mcp.servers_title": "Serveurs de modèles MCP (agent harnesses)",
+  "mcp.servers_help": "Points de terminaison MCP exposant un outil de modèle texte (p. ex. le pont harness : /claude/mcp, /codex/mcp). Autorisez l'accès par utilisateur via des permissions model_endpoint comme *@nom. Les requêtes sont toujours en lecture seule et partent vers le fournisseur derrière le harness ; les clés local_only ne peuvent donc pas les utiliser.",
+  "mcp.add": "Ajouter un serveur MCP",
+  "mcp.name": "Nom",
+  "mcp.display_name": "Nom affiché",
+  "mcp.status": "Statut",
+  "mcp.actions": "Actions",
+  "mcp.token": "Jeton Bearer",
+  "mcp.token_hint": "Un jeton est enregistré. Laisser vide pour le conserver.",
+  "mcp.ask_tool": "Outil ask (facultatif)",
+  "mcp.timeout": "Délai (s)",
+  "mcp.none": "Aucun serveur de modèles MCP configuré.",
+  "mcp.disabled": "désactivé",
+  "mcp.confirm_delete": "Supprimer le serveur MCP « {name} » ? Toutes ses permissions model_endpoint seront révoquées.",
+  "portal.conn_type_mcp": "MCP (agent harness)",
+  "portal.conn_type_mcp_hint": "MCP : URL Streamable-HTTP d'un point de terminaison harness (p. ex. …/codex/mcp), clé API = jeton Bearer du pont. Texte uniquement, lecture seule ; les outils du client ne sont pas relayés."
 }

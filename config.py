@@ -94,6 +94,10 @@ API_TYPE_MAP = {s["name"]: s.get("api_type", "ollama") for s in INFERENCE_SERVER
 # bytes, i.e. it must cover model load + prompt prefill on slow GPUs (Maxwell/M10).
 INFERENCE_DEFAULT_TIMEOUT: float = float(os.getenv("INFERENCE_DEFAULT_TIMEOUT", "300"))
 TIMEOUT_MAP  = {s["name"]: float(s.get("timeout", INFERENCE_DEFAULT_TIMEOUT)) for s in INFERENCE_SERVERS_LIST}
+# Upper bound for the flattened prompt sent to an MCP model endpoint (agent
+# harness bridge). The CLIs receive the prompt as one argv string, which Linux
+# caps at 128 KiB; older turns are dropped first (services/pipeline/mcp_native.py).
+MCP_NATIVE_MAX_PROMPT_CHARS: int = int(os.getenv("MCP_NATIVE_MAX_PROMPT_CHARS", "100000"))
 
 
 # "N requests per <amount> <unit>" — the unit and its multiplier are both

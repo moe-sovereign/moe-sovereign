@@ -927,6 +927,7 @@ async function openUserDetail(uid, name, activeTab = 'tab-budget') {
             for (const p of featurePerms) granted[p.resource_id] = p.id;
             const features = [
               {id:'connections', label:'API Connections', desc:'Create &amp; manage own API connections', icon:'bi-plug-fill'},
+              {id:'mcp_connections', label:'MCP Model Connections', desc:'Own MCP connections to agent harnesses (subscription models, cloud egress)', icon:'bi-diagram-3-fill'},
               {id:'templates',   label:'Expert Templates', desc:'Create &amp; manage own expert templates', icon:'bi-collection-fill'},
               {id:'cc_profiles', label:'CC Profiles', desc:'Create &amp; manage own CC profiles', icon:'bi-person-badge-fill'},
             ];
