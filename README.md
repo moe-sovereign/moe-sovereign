@@ -423,6 +423,13 @@ flowchart LR
 | **Continue.dev** | `/v1/chat/completions` or `/v1/responses` | Add in `.continue/config.json` |
 | **Open WebUI** | `/v1/chat/completions` | Add as OpenAI-compatible connection |
 
+**Subscription CLIs as models (optional, off by default).** An operator can register an agent harness bridge
+(Claude Code, Codex, Grok Build, Antigravity) as an MCP model server. Its models then appear as `model@mcp-<server>`,
+use the same native context policy, API permissions and Live Monitoring as other endpoints, and never satisfy
+`local_only`. Using a vendor subscription this way may violate the vendor's terms; read
+[MCP model endpoints](https://docs.moe-sovereign.org/system/mcp-harness-models/#subscription-terms-and-operator-responsibility)
+before enabling it.
+
 ---
 
 ## Ecosystem & Integrations
@@ -479,6 +486,7 @@ Full documentation: **[docs.moe-sovereign.org](https://docs.moe-sovereign.org)**
 | [Architecture](https://docs.moe-sovereign.org/system/architecture/) | System design, data flow, pipeline |
 | [Expert Templates](https://docs.moe-sovereign.org/guide/templating-guide/) | Template design and LLM routing |
 | [Agent Profiles](https://docs.moe-sovereign.org/guide/agent-profiles/) | Claude Code, OpenCode, Aider, Continue.dev |
+| [MCP Model Endpoints](https://docs.moe-sovereign.org/system/mcp-harness-models/) | Agent harness bridge, monitoring, subscription-terms disclaimer |
 | [GPU Monitoring](https://docs.moe-sovereign.org/deployment/gpu-monitoring/) | Node-exporter + Grafana for inference nodes |
 | [Import / Export](https://docs.moe-sovereign.org/reference/import-export/) | Templates, profiles, and knowledge bundles |
 | [Deployment](https://docs.moe-sovereign.org/deployment/) | LXC, Docker, Podman, Kubernetes, OpenShift |
@@ -575,6 +583,12 @@ MoE Sovereign is a research and productivity tool. AI-generated output may be in
 **Medical** and **legal** expert outputs do not constitute professional advice.
 All AI output should be verified independently.
 See [PRIVACY.md](docs/PRIVACY.md) for data handling details.
+
+**Third-party subscriptions.** The optional MCP model endpoints can route requests through CLIs that run under a
+consumer or prosumer subscription (Anthropic, Google, OpenAI, xAI). These providers' terms restrict automated,
+shared or indirect use of such plans, and may suspend accounts for it. MoE Sovereign makes no statement that any
+such use is permitted. You are responsible for checking the current terms and for the consequences; see
+[the details and sources](docs/system/mcp-harness-models.md#subscription-terms-and-operator-responsibility).
 
 ---
 

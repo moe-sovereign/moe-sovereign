@@ -1,8 +1,17 @@
 # MCP model endpoints (agent harness bridge)
 
 Status: **implemented, Phase 1 (text only)**. Validated with unit and contract
-tests on 2026-12-21. End-to-end validation against real subscription CLIs is
-still pending.
+tests on 2026-12-21. On 2026-12-23 one end-to-end call (Claude model,
+Chat Completions, API key with the `mcp_connections` feature) and the model
+listing of four harness servers (47 models) were checked against a live
+installation. Only that one call was exercised; Codex, Grok and Antigravity
+models have been probed (`tools/list`, model listing) but not chatted with
+through MoE Sovereign.
+
+> **Read [Subscription terms and operator responsibility](#subscription-terms-and-operator-responsibility)
+> before enabling this feature.** Routing requests through consumer
+> subscriptions can violate the provider's terms and can get the subscription
+> suspended.
 
 ## Purpose
 
@@ -56,6 +65,18 @@ when the connection is created or changed, when the user's keys are projected
 to Valkey, and again by the orchestrator on every request. Revoking the feature
 disables existing MCP connections without deleting them.
 
+## Visibility and monitoring
+
+An MCP model call is registered exactly like an API request. It appears as an
+active request in Live Monitoring (admin) and in "my requests" (user portal)
+while it runs, then in the process history. `moe_mode` is `native_raw` or
+`native_enriched`, `backend_host` is the MCP server name (for example
+`mcp-claude-agent`), and usage is written to the usage log under the calling
+key. Requests that a client sends straight to a local harness proxy (for
+example an OpenCode provider that points at `127.0.0.1:8791`) never reach MoE
+Sovereign and therefore are not shown. Point the client at MoE Sovereign and
+select a `model@mcp-<server>` model to make the call visible.
+
 ## Security properties
 
 - **local_only:** an MCP model endpoint never satisfies `local_only`, even when
@@ -80,8 +101,54 @@ disables existing MCP connections without deleting them.
 - Streaming is emitted after the harness turn (keep-alives meanwhile).
 - No harness session reuse: each request is one stateless CLI turn, so long
   conversations cost a full prompt per turn.
-- Subscription terms of the providers may restrict indirect use; the operator
-  is responsible for checking them.
+- Subscription terms of the providers may restrict indirect use; see the
+  next section.
+
+## Subscription terms and operator responsibility
+
+**This is not legal advice, and it is not an endorsement of any particular use.**
+MoE Sovereign does not obtain, store or share subscription credentials; the
+harness bridge runs each vendor's own CLI under the login of the host user.
+But the feature turns a consumer or prosumer subscription into a model that
+other clients (and, on an admin-registered server, other MoE users) can call
+through an API. Subscription terms are written for people using the vendor's
+own apps, and several vendors have restricted exactly this pattern. The
+operator alone decides whether a given setup is permitted, and carries the
+consequences, which can include suspension of the subscription or account.
+Vendors change these terms; the table reflects what could be read on
+**2026-12-23**, not a guarantee of what applies today.
+
+| Vendor / product | What the terms say (short quotes, see source) | Consequence for this feature |
+|---|---|---|
+| **Anthropic**: Claude Free, Pro, Max, Ultra | The [Claude Code legal page](https://code.claude.com/docs/en/legal-and-compliance) limits OAuth login to "ordinary use of Claude Code and other native Anthropic applications". Third-party developers may not "route requests through Free, Pro, Max, or Ultra plan credentials on behalf of their users", and products should use API-key authentication. An end user signing in to the *unmodified* Claude Code binary with their own plan is not prevented. The [Consumer Terms](https://www.anthropic.com/legal/consumer-terms) (effective 2025-10-08, section 3) forbid access "through automated or non-human means, whether through a bot, script, or otherwise" unless via an API key or where Anthropic explicitly permits it; section 2 forbids sharing account credentials. Headless mode (`claude -p`) is not addressed on either page. | No explicit permission found for exposing a plan as a model for other clients. Highest risk when several users or applications share one plan. Use an API key (Commercial Terms) for anything beyond your own interactive use. Team and Enterprise plans are under the Commercial Terms; check your agreement. |
+| **Google**: Antigravity | The [Antigravity Additional Terms](https://antigravity.google/terms), section 6 (page shows no date), prohibit using "entitlements or credentials (such as OAuth tokens)" in third-party software outside the official runtime, modifying the runtime, "repurposing the Antigravity harness to act as a raw model proxy for an external agent loop", and "sharing, pooling, or reselling individual entitlements across multiple users". Permitted: running the unmodified harness through supported interfaces, "calling it as a tool or subagent from another harness", and using the CLI "in headless mode". Violations "may result in suspension of your Antigravity access with an appeal path". The terms say this has no impact on the broader Google account. The [Gemini API terms](https://aistudio.google.com/docs/terms) (effective 2026-03-23) have no clause on consumer subscriptions. | Calling the CLI headless as a tool is permitted in principle. Offering it as a general model to clients whose own agent loop drives it, which is what `model@mcp-agy-agent` does, comes close to the "raw model proxy" prohibition. Google forum replies (not binding) read it more strictly. Never share one entitlement across users. For direct Gemini access use a Gemini API key. |
+| **OpenAI**: ChatGPT Plus/Pro, Codex | The [Terms of Use](https://openai.com/policies/eu-terms-of-use/) (EU, updated 2026-01-16) prohibit "Automatically or programmatically extracting data or Output" and sharing account credentials. The [Sign in with ChatGPT terms](https://openai.com/policies/sign-in-with-chatgpt-terms/) (effective 2026-11-04) apply to third-party apps that use that login. They prohibit "Pooling, transferring, reselling, gifting, or sharing ChatGPT plan usage or Authentication Tokens" and "Using one user's subscription to fulfill another user's requests", and require that requests "originate from the user's local runtime or a remote runtime only that user controls". The Codex authentication page (read as a summary only) names API keys as the recommended default for automation and CI. | A single user running Codex under their own login for their own requests is closest to what OpenAI describes. Serving several users from one plan is prohibited. Whether a bridge counts as "programmatic extraction" is not settled by the text; get written confirmation from OpenAI before relying on it. |
+| **xAI**: Grok, SuperGrok | **Not verified.** The consumer terms could not be retrieved (HTTP 403). A search excerpt of the [SpaceXSI Acceptable Use Policy](https://x.ai/legal/acceptable-use-policy) lists access "through unauthorized automated or non-human means, whether through a bot, script, or otherwise" as a violation that can lead to suspension. No terms specific to a Grok CLI or coding-agent subscription were found. | Treat as restrictive until you have read the current terms at [x.ai/legal](https://x.ai/legal). |
+
+**Not covered.** Other subscription clients with a vendor binding (for example
+GitHub Copilot, Z.ai GLM Coding Plan, Kimi Code, Qwen Code, Cursor) have not been
+reviewed and no harness bridge for them ships with MoE Sovereign. Z.ai
+documents ([devpack](https://docs.z.ai/devpack)) that its coding plan works only in a list of supported tools; assume
+similar limits elsewhere until you have checked.
+
+**Recommended practice**
+
+- Use only subscriptions you hold yourself, only for your own work, and never
+  to serve other people. Do not grant `*@mcp-<server>` on an admin-registered
+  server to other users: they would share one subscription, which the Anthropic,
+  Google and OpenAI terms quoted above prohibit in some form (xAI not verified).
+- Prefer private MCP connections (feature `mcp_connections`, one connection
+  per person with that person's own login) over a shared admin server.
+- For teams, products or unattended automation use API keys or a commercial
+  agreement. They are billed per use. Anthropic and OpenAI name API keys as the
+  route for automation; Google points to a Gemini API key for direct access.
+- Expect usage limits sized for individual use: every MoE request is a full CLI
+  turn, long conversations resend the whole prompt, and enriched requests add
+  context. A burst can exhaust a plan quickly.
+- Prompts and enriched knowledge leave MoE Sovereign for the vendor. An MCP
+  endpoint never satisfies `local_only`; assess data protection separately.
+- Keep the feature disabled (do not register the server, or revoke
+  `mcp_connections`) where you cannot accept the risk.
 
 ## Planned (not implemented)
 
