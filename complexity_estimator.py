@@ -203,7 +203,7 @@ _TRIVIAL_MARKERS = re.compile(
 )
 
 
-def estimate_complexity(query: str) -> ComplexityLevel:
+def _estimate_complexity_base(query: str) -> ComplexityLevel:
     """Returns the estimated complexity of a query without an LLM call.
 
     Combines five keyword heuristics with an AIC signal (zlib compressibility
@@ -303,6 +303,22 @@ def estimate_complexity(query: str) -> ComplexityLevel:
 
     # Default: moderate
     return "moderate"
+
+
+def estimate_complexity(query: str) -> ComplexityLevel:
+    """Estimated complexity of a query, with a floor for statute questions.
+
+    A short question that cites a norm ("Art. 1 GG", "§ 242 StGB") is lexically trivial but
+    needs the exact wording from a source: "trivial" would switch research off and allow one
+    expert only, so the answer came from model memory or timed out. Such queries are raised
+    to at least "moderate"; longer or multi-step ones keep their higher class.
+    """
+    level = _estimate_complexity_base(query)
+    if level == "trivial":
+        from services.legal_refs import mentions_statute
+        if mentions_statute(query):
+            return "moderate"
+    return level
 
 
 def complexity_routing_hint(level: ComplexityLevel) -> dict:

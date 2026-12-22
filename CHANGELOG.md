@@ -9,6 +9,8 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Statute questions are never classified "trivial".** `estimate_complexity` raises a question that cites a norm ("Art. 1 GG", "§ 242 StGB") to at least "moderate", so research stays on and the planner may use the `legal_*` tools. Before, a short GG question got a one-expert, no-research template, chose a research task without source and ended in a trust block (benchmark 20.12., one run).
+
 - **Model lists of private API connections refresh themselves.** The 5-minute health pass now re-probes a connection when its
   model count differs from `models_cache` or the cache is older than `MODELS_CACHE_MAX_AGE_S` (default 21600, 0 = count
   check only), keeps user-set tags, and syncs the user context. An unreachable provider keeps its old list. Before, the list
