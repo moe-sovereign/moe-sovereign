@@ -1,5 +1,6 @@
 """routes/models.py — GET /v1/models model-listing endpoint."""
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -120,22 +121,42 @@ _node_loaded_ctx_cache: dict = {}
 _NODE_LOADED_CTX_TTL = 30.0  # seconds — a reload may change the allocation
 
 
+# Failed listings are remembered too: an unreachable node must not cost a timeout per request.
+_node_listing_failed: dict = {}
+
+
+async def _node_asleep(node: str) -> bool:
+    """True when power management already knows that the node's host is not serving."""
+    from services import host_wake
+    import state as _state
+    state_name = await host_wake.node_state(getattr(_state, "redis_client", None), node)
+    return state_name in host_wake.ASLEEP_STATES
+
+
 async def _node_model_ids(node: str) -> list:
     """List the model IDs a configured node serves (60s cached)."""
     now = time.monotonic()
     cached = _node_listing_cache.get(node)
     if cached and (now - cached[0]) < _NODE_LISTING_TTL:
         return cached[1]
+    failed = _node_listing_failed.get(node)
+    if (failed and (now - failed) < _NODE_LISTING_TTL) or await _node_asleep(node):
+        raise ConnectionError(f"node '{node}' is not serving")
     base = URL_MAP[node].rstrip("/").removesuffix("/v1")
     headers = {"Authorization": f"Bearer {TOKEN_MAP.get(node, 'ollama')}"}
     api_type = {s["name"]: s.get("api_type", "ollama") for s in INFERENCE_SERVERS_LIST}.get(node, "ollama")
-    async with httpx.AsyncClient(timeout=5) as client:
-        if api_type == "ollama":
-            r = await client.get(f"{base}/api/tags", headers=headers)
-            models = [m["name"] for m in (r.json().get("models") or [])] if r.status_code == 200 else []
-        else:
-            r = await client.get(f"{base}/v1/models", headers=headers)
-            models = [m["id"] for m in (r.json().get("data") or [])] if r.status_code == 200 else []
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            if api_type == "ollama":
+                r = await client.get(f"{base}/api/tags", headers=headers)
+                models = [m["name"] for m in (r.json().get("models") or [])] if r.status_code == 200 else []
+            else:
+                r = await client.get(f"{base}/v1/models", headers=headers)
+                models = [m["id"] for m in (r.json().get("data") or [])] if r.status_code == 200 else []
+    except Exception:
+        _node_listing_failed[node] = now
+        raise
+    _node_listing_failed.pop(node, None)
     _node_listing_cache[node] = (now, models)
     return models
 
@@ -158,6 +179,8 @@ async def _node_loaded_ctx(node: str) -> dict:
     if cached and (now - cached[0]) < _NODE_LOADED_CTX_TTL:
         return cached[1]
     loaded: dict = {}
+    if await _node_asleep(node):
+        return loaded
     try:
         base = URL_MAP[node].rstrip("/").removesuffix("/v1")
         async with httpx.AsyncClient(timeout=3) as client:
@@ -175,6 +198,24 @@ async def _node_loaded_ctx(node: str) -> dict:
         logger.debug("loaded-context lookup failed for node %s: %s", node, exc)
     _node_loaded_ctx_cache[node] = (now, loaded)
     return loaded
+
+
+async def _warm_node_caches(entries: list, mcp_servers: dict) -> None:
+    """Query all granted nodes concurrently; the listing loop then reads the caches."""
+    wildcard: dict = {}
+    for entry in entries:
+        model_n, _, node = entry.partition("@")
+        if model_n and node in URL_MAP and node not in mcp_servers:
+            wildcard[node] = wildcard.get(node, False) or model_n == "*"
+
+    async def warm(node: str, listing: bool) -> None:
+        if await _node_hidden(node):
+            return
+        if listing:
+            await _node_model_ids(node)
+        await _node_loaded_ctx(node)
+
+    await asyncio.gather(*(warm(n, w) for n, w in wildcard.items()), return_exceptions=True)
 
 
 def _endpoint_allowed(allowed_endpoints: list, model_n: str, node: str) -> bool:
@@ -441,6 +482,7 @@ async def list_models(raw_request: Request):
     _mcp_servers = mcp_model_registry.snapshot()
     if allowed_endpoints:
         seen: set = set()
+        await _warm_node_caches(allowed_endpoints, _mcp_servers)
         for entry in allowed_endpoints:
             model_n, _, node = entry.partition("@")
             if not model_n or node in _mcp_servers:
