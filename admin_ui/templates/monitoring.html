@@ -530,9 +530,15 @@ async function loadMetrics() {
     const sys = d.system || {};
     document.getElementById('gauge-chroma_docs').textContent      = fmt(sys.chroma_docs);
     document.getElementById('gauge-chroma_knowledge_docs').textContent = fmt(sys.chroma_knowledge_docs);
-    document.getElementById('gauge-graph_entities').textContent   = fmt(sys.graph_entities);
-    document.getElementById('gauge-graph_relations').textContent  = fmt(sys.graph_relations);
-    document.getElementById('gauge-ontology_entities').textContent= fmt(sys.ontology_entities);
+    // GraphRAG getrennt (Neo4j nicht erreichbar): '–' statt eines irrefuehrenden 0
+    const grOff = sys.graphrag_enabled === 0;
+    const grTip = grOff ? 'GraphRAG deaktiviert: Neo4j nicht erreichbar' : '';
+    ['graph_entities','graph_relations','ontology_entities'].forEach(k => {
+      document.getElementById('gauge-' + k).title = grTip;
+    });
+    document.getElementById('gauge-graph_entities').textContent   = grOff ? '–' : fmt(sys.graph_entities);
+    document.getElementById('gauge-graph_relations').textContent  = grOff ? '–' : fmt(sys.graph_relations);
+    document.getElementById('gauge-ontology_entities').textContent= grOff ? '–' : fmt(sys.ontology_entities);
     document.getElementById('gauge-planner_patterns').textContent = fmt(sys.planner_patterns);
     // Headline number is gaps actually eligible for classification (score
     // >= MIN_GAP_SCORE) — the total (sys.ontology_gaps) is dominated by

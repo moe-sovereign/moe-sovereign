@@ -3317,6 +3317,7 @@ async def api_monitoring(request: Request, _=Depends(require_login)):
         _prom_query(f'histogram_quantile(0.50, rate(moe_thompson_sample_bucket[1h]))'),  # 27
         _prom_query('moe_ontology_gaps_eligible_total'),  # 28
         _prom_query('moe_chroma_knowledge_docs_total'),  # 29
+        _prom_query('moe_graphrag_enabled'),  # 30
     )
 
     def _extract_vec(data: dict) -> list:
@@ -3353,6 +3354,8 @@ async def api_monitoring(request: Request, _=Depends(require_login)):
             "planner_patterns":    _scalar(results[17]),
             "ontology_gaps":       _scalar(results[18]),
             "ontology_gaps_eligible": _scalar(results[28]),
+            # None = Orchestrator exportiert die Metrik nicht (aelterer Stand)
+            "graphrag_enabled":    (float(results[30]["result"][0]["value"][1]) if results[30].get("result") else None),
         },
         "self_eval_buckets":    _extract_vec(results[19]),
         "feedback_buckets":     _extract_vec(results[20]),

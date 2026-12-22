@@ -335,7 +335,7 @@ from metrics import (
     PROM_TOKENS, PROM_REQUESTS, PROM_BUDGET_EXCEEDED, PROM_EXPERT_CALLS,
     PROM_CONFIDENCE, PROM_CACHE_HITS, PROM_CACHE_MISSES,
     PROM_RESPONSE_TIME, PROM_SELF_EVAL, PROM_FEEDBACK, PROM_COMPLEXITY,
-    PROM_CHROMA_DOCS, PROM_CHROMA_KNOWLEDGE_DOCS, PROM_GRAPH_ENTITIES, PROM_GRAPH_RELATIONS,
+    PROM_CHROMA_DOCS, PROM_CHROMA_KNOWLEDGE_DOCS, PROM_GRAPH_ENTITIES, PROM_GRAPH_RELATIONS, PROM_GRAPHRAG_ENABLED,
     PROM_GRAPH_DENSITY, PROM_SYNTHESIS_NODES, PROM_FLAGGED_RELS,
     PROM_SYNTHESIS_CREATED, PROM_LINTING_RUNS, PROM_LINTING_ORPHANS,
     PROM_LINTING_CONFLICTS, PROM_LINTING_DECAY, PROM_QUARANTINE_ADDED,
@@ -752,37 +752,70 @@ def _start_entity_index(driver) -> None:
     _entity_index_task = asyncio.create_task(entity_index.sync_forever(driver, collection))
 
 
+async def _connect_graph_rag() -> None:
+    """One connection attempt; raises on failure, sets state + gauges on success."""
+    global graph_manager
+    mgr = GraphRAGManager(NEO4J_URI, NEO4J_USER, NEO4J_PASS)
+    try:
+        await mgr.setup()
+        if CORRECTION_MEMORY_ENABLED:
+            await _ensure_correction_schema(mgr.driver)
+    except BaseException:
+        await mgr.close()  # sonst bleibt pro Fehlversuch ein Treiber offen
+        raise
+    graph_manager = mgr
+    import state as _state; _state.graph_manager = mgr
+    _start_entity_index(mgr.driver)
+    PROM_GRAPHRAG_ENABLED.set(1)
+    # Initiale Ontologie-Entity-Anzahl setzen
+    try:
+        from graph_rag.ontology import _ENTITIES
+        PROM_ONTOLOGY_ENTS.set(len(_ENTITIES))
+    except Exception:
+        pass
+
+
+async def _graph_rag_reconnect_loop(interval: float = 60.0) -> None:
+    """Keep trying after the startup retries are exhausted.
+
+    Without this, a Neo4j that comes up later than the orchestrator (staged
+    start, Neo4j restart, slow disk) leaves GraphRAG disabled until the
+    orchestrator itself is restarted.
+    """
+    attempt = 0
+    while True:
+        await asyncio.sleep(interval)
+        attempt += 1
+        try:
+            await _connect_graph_rag()
+            logger.info("✅ GraphRAG connected after background retry #%d", attempt)
+            return
+        except Exception as e:
+            logger.warning("⚠️ Neo4j still unreachable (background retry #%d): %s", attempt, e)
+
+
 async def _init_graph_rag() -> None:
     """Initialize the Neo4j GraphRAG Manager with retry logic.
 
     Skipped immediately when NEO4J_URI or NEO4J_PASS is empty — this is the
     intended state for lightweight deployments that don't include Neo4j.
+    After the startup retries are exhausted a background task keeps trying,
+    so the startup itself is never blocked longer than before.
     """
-    # state.graph_manager lives in state.py
+    PROM_GRAPHRAG_ENABLED.set(0)
     if not NEO4J_URI or not NEO4J_PASS:
         logger.info("ℹ️ Neo4j not configured (NEO4J_URI/NEO4J_PASS empty) — GraphRAG disabled")
         return
     for attempt in range(6):
         try:
-            mgr = GraphRAGManager(NEO4J_URI, NEO4J_USER, NEO4J_PASS)
-            await mgr.setup()
-            graph_manager = mgr
-            import state as _state; _state.graph_manager = mgr
-            _start_entity_index(mgr.driver)
-            if CORRECTION_MEMORY_ENABLED:
-                await _ensure_correction_schema(mgr.driver)
-            # Initiale Ontologie-Entity-Anzahl setzen
-            try:
-                from graph_rag.ontology import _ENTITIES
-                PROM_ONTOLOGY_ENTS.set(len(_ENTITIES))
-            except Exception:
-                pass
+            await _connect_graph_rag()
             return
         except Exception as e:
             wait = 10 * (attempt + 1)
             logger.warning(f"⚠️ Neo4j unreachable (attempt {attempt+1}/6): {e} — retry in {wait}s")
             await asyncio.sleep(wait)
-    logger.error("❌ Neo4j unreachable after 6 attempts — GraphRAG disabled")
+    logger.error("❌ Neo4j unreachable after 6 attempts — GraphRAG disabled, retrying in background every 60s")
+    state._graph_rag_reconnect_task = asyncio.create_task(_graph_rag_reconnect_loop())
 
 
 async def _load_mcp_tool_descriptions():
@@ -1008,7 +1041,7 @@ async def _gauge_updater_loop():
                     if _ents > 0:
                         PROM_GRAPH_DENSITY.set(round(_rels / _ents, 4))
                 except Exception as _e:
-                    logger.debug("gauge: Neo4j stats failed: %s", _e)
+                    logger.warning("gauge: Neo4j stats failed: %s", _e)
             # Valkey: planner patterns, ontology gaps, active request count
             if state.redis_client is not None:
                 try:
@@ -1369,6 +1402,9 @@ async def lifespan(app_: FastAPI):
     if state.kafka_producer is not None:
         await state.kafka_producer.stop()
         logger.info("🔌 Kafka Producer stopped")
+    _reconnect = getattr(state, "_graph_rag_reconnect_task", None)
+    if _reconnect is not None:
+        _reconnect.cancel()
     if state.graph_manager is not None:
         await state.graph_manager.close()
         logger.info("🔌 Neo4j connection closed")
