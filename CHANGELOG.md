@@ -18,9 +18,10 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **MCP model calls appear in Live Monitoring.** They are registered like API requests: active in MoE Admin and in the
   user portal, then in the process history (`moe_mode` `native_raw` / `native_enriched`, `backend_host` = server name).
 - **Disclaimer for subscription models.** README and `docs/system/mcp-harness-models.md` now state that routing
-  requests through Anthropic, Google, OpenAI or xAI subscriptions can violate the vendors' terms, summarise what the
-  terms say (read on 2026-12-23, with sources; xAI could only be checked through a search excerpt), and list
-  recommended practice. Not legal advice.
+  requests through subscriptions (Anthropic, Google, OpenAI, xAI, GitHub Copilot, Z.ai, Kimi, Qwen, Cursor / Grok Build)
+  can violate the vendors' terms, summarise what the terms say (read on 2026-12-23, with sources; xAI and the Alibaba
+  Coding Plan could not be verified), point out that cache and knowledge-base write-back stores and re-serves vendor
+  output, and list recommended practice. Not legal advice.
 - **Power management starts collapsed.** The section under Configuration in MoE Admin is closed by default.
 
 ### Fixed

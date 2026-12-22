@@ -585,8 +585,9 @@ All AI output should be verified independently.
 See [PRIVACY.md](docs/PRIVACY.md) for data handling details.
 
 **Third-party subscriptions.** The optional MCP model endpoints can route requests through CLIs that run under a
-consumer or prosumer subscription (Anthropic, Google, OpenAI, xAI). These providers' terms restrict automated,
-shared or indirect use of such plans, and may suspend accounts for it. MoE Sovereign makes no statement that any
+consumer or prosumer subscription (for example Anthropic, Google, OpenAI, xAI, GitHub, Z.ai). These providers' terms restrict
+automated, shared or indirect use of such plans, and may suspend accounts for it. Storing and re-serving their output through
+the knowledge base and cache goes further than relaying a single answer. MoE Sovereign makes no statement that any
 such use is permitted. You are responsible for checking the current terms and for the consequences; see
 [the details and sources](docs/system/mcp-harness-models.md#subscription-terms-and-operator-responsibility).
 
