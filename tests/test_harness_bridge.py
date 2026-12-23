@@ -76,6 +76,17 @@ def test_status_reports_profile_presence_without_reading_credentials(tmp_path, m
     assert "do-not-leak" not in str(result)
 
 
+def test_antigravity_login_is_detected_at_its_current_location(tmp_path, monkeypatch):
+    token = tmp_path / ".gemini" / "antigravity-cli" / "antigravity-oauth-token-unified"
+    token.parent.mkdir(parents=True)
+    monkeypatch.setattr(harnesses, "PROFILE_HOME", str(tmp_path))
+    monkeypatch.setattr(harnesses, "_find_bin", lambda name: "/nonexistent/" + name)
+    assert harnesses.status()["agy"]["profile_present"] is False
+    token.write_text("secret-token")
+    result = harnesses.status()
+    assert result["agy"]["profile_present"] is True and "secret-token" not in str(result)
+
+
 @pytest.mark.parametrize("bad", ["", "   "])
 def test_empty_prompt_is_rejected_without_spawning(bad, monkeypatch):
     monkeypatch.setattr(harnesses, "_spawn", lambda *a, **k: pytest.fail("spawned"))

@@ -365,13 +365,15 @@ def status() -> dict:
         except Exception:  # noqa: BLE001
             ver = "bin nicht gefunden"
         out[h] = {"bin": b, "version": ver}
+    home = Path(PROFILE_HOME)
     checks = {
-        "claude": Path(PROFILE_HOME) / ".claude" / ".credentials.json",
-        "codex": Path(PROFILE_HOME) / ".codex" / "auth.json",
-        "grok": Path(PROFILE_HOME) / ".grok" / "auth.json",
-        "agy": Path(PROFILE_HOME) / ".antigravitycli",
+        "claude": [home / ".claude" / ".credentials.json"],
+        "codex": [home / ".codex" / "auth.json"],
+        "grok": [home / ".grok" / "auth.json"],
+        # Antigravity 1.6 keeps its OAuth token under ~/.gemini/antigravity-cli; older builds used ~/.antigravitycli.
+        "agy": [home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token-unified", home / ".antigravitycli"],
     }
-    for h, f in checks.items():
-        ok = f.exists() and (not f.is_file() or f.stat().st_size > 0)
-        out[h]["profile_present"] = ok
+    for h, candidates in checks.items():
+        # Presence only: the file's content is never read.
+        out[h]["profile_present"] = any(f.exists() and (not f.is_file() or f.stat().st_size > 0) for f in candidates)
     return out
