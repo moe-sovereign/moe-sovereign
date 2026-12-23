@@ -22,6 +22,13 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   can violate the vendors' terms, summarise what the terms say (read on 2026-12-23, with sources; xAI and the Alibaba
   Coding Plan could not be verified), point out that cache and knowledge-base write-back stores and re-serves vendor
   output, and list recommended practice. Not legal advice.
+- **Provenance and write-back mode for MCP answers.** Cache entries written from an MCP model answer carry
+  `origin=mcp:<server>`, graph edges `source_model=<model>@<server>`. New setting `MCP_WRITEBACK_MODE`
+  (`full` default, `no-serve`, `off`) controls whether such answers are stored and whether they may be served from the
+  cache later. `export_knowledge_bundle` (federation, community bundle) leaves MCP-derived relations and syntheses out
+  (`exclude_mcp`, default on; `scripts/moe_knowledge_bundle.py` backups keep them), and
+  `export_distillation_dataset.py` skips records of MCP models. Existing entries written before this change carry no
+  marker.
 - **Power management starts collapsed.** The section under Configuration in MoE Admin is closed by default.
 
 ### Fixed

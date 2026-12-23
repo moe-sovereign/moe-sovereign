@@ -146,10 +146,22 @@ extraction of data (Cursor / Grok Build, Anthropic) or training of competing
 models on output (OpenAI, Z.ai). Storing and re-serving vendor output, building
 a persistent knowledge graph from it, or feeding it into fine-tuning datasets
 goes further than a single relayed answer, and none of the terms read above
-addresses it explicitly. The MCP path does not write `conversation_log`, the
-source of `scripts/export_distillation_dataset.py`, but the cache and knowledge
-base can feed other dataset generators; keep subscription-derived records out of
-training data.
+addresses it explicitly. Three measures keep this under control:
+
+- **Provenance.** Every cache entry written from an MCP answer carries
+  `origin=mcp:<server>` in its metadata, and the knowledge-graph edges carry
+  `source_model=<model>@<server>`, so such records can be found, excluded or
+  deleted.
+- **Write-back mode** `MCP_WRITEBACK_MODE`: `full` (default: store, and a judge
+  may release the entry for serving), `no-serve` (store and mark, never serve
+  from the cache) or `off` (store nothing). An unknown value means `no-serve`.
+- **Exports.** `export_knowledge_bundle` (federation and the community bundle)
+  leaves out relations and syntheses whose `source_model` names an MCP endpoint
+  (`exclude_mcp=True`, the default; the full-state backup script passes
+  `False`), and `export_distillation_dataset.py` skips conversation-log records
+  of MCP models. The MCP path itself does not write `conversation_log`. Other
+  dataset generators do not read the cache or graph, but check that again before
+  adding one that does.
 
 **Recommended practice**
 
@@ -167,9 +179,9 @@ training data.
   context. A burst can exhaust a plan quickly.
 - Prompts and enriched knowledge leave MoE Sovereign for the vendor. An MCP
   endpoint never satisfies `local_only`; assess data protection separately.
-- Use `native_context_mode=raw` (no enrichment, no write-back) on keys that call
-  subscription models if you cannot accept the storage and re-serving of vendor
-  output, and exclude records that came from MCP model endpoints from any
+- Set `MCP_WRITEBACK_MODE=no-serve` or `off` if you cannot accept the storage and
+  re-serving of vendor output (or use `native_context_mode=raw`, which
+  also drops the enrichment), and keep records with an MCP origin out of any
   training or distillation data.
 - Keep the feature disabled (do not register the server, or revoke
   `mcp_connections`) where you cannot accept the risk.
