@@ -36,6 +36,14 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **AI research on subscription terms.** New page `docs/system/mcp-subscription-terms-research.md` (captured 2026-12-23,
   not legal advice): findings per vendor, limits of the research, dated sources. Linked from the README disclaimer, the
   MCP model endpoints page and the notice on the admin server page.
+- **Harness bridge as part of the stack.** New compose service `harness-bridge` (profile `harness`, `services/harness_bridge/`):
+  the official agent CLIs (Claude Code, Codex, Grok Build, Antigravity) headless behind an MCP HTTP server, as a container
+  without credentials in the image and without a host port. Log in once per CLI with `scripts/harness-login.sh`; the logins
+  live in the `harness-home` volume. The admin service registers `mcp-{claude,codex,grok,agy}-agent` at start when
+  `HARNESS_BRIDGE_URL` is set. `GET /health` is open, `GET /status` needs the token.
+- **README positioning.** The first sentence no longer claims that no data ever leaves the network; optional external
+  providers are named and off by default. The research page now quotes the Sign in with ChatGPT §3.1 sentence on
+  general-purpose API access and states why its scope for the Codex CLI is open.
 - **Power management starts collapsed.** The section under Configuration in MoE Admin is closed by default.
 
 ### Fixed

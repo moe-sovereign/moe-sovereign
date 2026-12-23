@@ -7,6 +7,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" -r requirements.txt
 COPY app.py .
 COPY database.py .
+COPY harness_bridge_seed.py .
 COPY conversation_log.py .
 COPY curator_provisioner.py .
 COPY grafana_generator.py .
