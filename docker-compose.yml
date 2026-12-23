@@ -517,6 +517,39 @@ services:
           cpus: '${EMBED_CPU_LIMIT:-2.0}'
           memory: 2G
 
+  # --- Harness bridge (optional, profile "harness") ---
+  # Runs the official agent CLIs (Claude Code, Codex, Grok Build, Antigravity) headless and exposes them as MCP
+  # endpoints; MoE Sovereign lists their models as model@mcp-<server>. The image holds no credentials: log in once
+  # per CLI with scripts/harness-login.sh, the logins live in the harness-home volume. Not published on the host;
+  # only the other containers reach harness-bridge:8792. Read docs/system/mcp-subscription-terms-research.md first.
+  # Enable: HARNESS_MCP_TOKEN (>= 32 chars) and HARNESS_BRIDGE_URL=http://harness-bridge:8792 in .env, then
+  # docker compose --profile harness up -d --build harness-bridge
+  harness-bridge:
+    profiles: [harness]
+    build:
+      context: ./services/harness_bridge
+      dockerfile: Dockerfile
+    image: moe-harness-bridge:local
+    container_name: harness-bridge
+    restart: unless-stopped
+    environment:
+      - HARNESS_MCP_TOKEN=${HARNESS_MCP_TOKEN:-}
+      - HARNESS_MCP_ALLOWED_HOSTS=harness-bridge:8792,127.0.0.1:8792,localhost:8792
+      - HARNESS_CLAUDE_MODELS=${HARNESS_CLAUDE_MODELS:-claude-sonnet-5-5,claude-opus-5-5,claude-haiku-5-5}
+      - HARNESS_MCP_MAX_PROMPT=${HARNESS_MCP_MAX_PROMPT:-120000}
+    volumes:
+      - harness-home:/home/harness
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: '${HARNESS_CPU_LIMIT:-2.0}'
+          memory: ${HARNESS_MEMORY_LIMIT:-4G}
+          pids: 512
+
   # --- Local Inference Engine (Ollama) ---
   moe-ollama:
     image: ollama/ollama:latest
@@ -621,6 +654,7 @@ services:
       - ./data:/app/data:rw
       - ./admin_ui/app.py:/app/app.py:ro
       - ./admin_ui/database.py:/app/database.py:ro
+      - ./admin_ui/harness_bridge_seed.py:/app/harness_bridge_seed.py:ro
       - ./admin_ui/templates:/app/templates:ro
       - ./admin_ui/lang:/app/lang:ro
       - ${CLAUDE_SKILLS_DIR:-./skills}:/app/skills:rw
@@ -1102,6 +1136,7 @@ services:
 volumes:
   caddy_data:
   caddy_config:
+  harness-home:
 
 
 networks:

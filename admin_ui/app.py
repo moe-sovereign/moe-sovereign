@@ -440,6 +440,11 @@ async def _poll_and_record_gpu_history() -> None:
 async def lifespan(app: FastAPI):
     await db.init_db()
     await db.seed_initial_admin()
+    try:  # harness bridge (compose profile "harness"): register its MCP model servers, never blocks startup
+        from harness_bridge_seed import seed_harness_servers
+        await seed_harness_servers(db)
+    except Exception:
+        logger.exception("harness bridge seed skipped")
     logger.info("User DB initialized: %s", _re.sub(r"://[^@/]*@", "://***@", str(db.DB_PATH)))
     # Host-centric inventory: migrate the legacy flat INFERENCE_SERVERS list once.
     try:
