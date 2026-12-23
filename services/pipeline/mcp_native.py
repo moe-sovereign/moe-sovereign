@@ -24,7 +24,7 @@ import time
 
 from starlette.responses import JSONResponse, StreamingResponse
 
-from config import MCP_NATIVE_MAX_PROMPT_CHARS, rate_limits_to_list
+from config import MCP_NATIVE_MAX_PROMPT_CHARS, MCP_WRITEBACK_MODE, rate_limits_to_list
 from services import mcp_model_client
 from services.inference import _audit_complete, _audit_create
 from services.pipeline.native_context import enrich_native_messages
@@ -287,7 +287,8 @@ async def forward_mcp(request, body: dict, endpoint: dict, user_ctx: dict, permi
     key_id = user_ctx.get("key_id", "")
     public_model = body.get("model") or f"{endpoint['model']}@{endpoint['node']}"
     stage = "native_" + mode
-    writeback = NativeWriteback.for_request(body, api, user_id) if mode == "enriched" else None
+    writeback = (NativeWriteback.for_request(body, api, user_id)
+                 if mode == "enriched" and MCP_WRITEBACK_MODE != "off" else None)
     if mode == "enriched":
         await _record_stage(request_id, "tool_entry", "started", "native_enriched")
         body = await enrich_native_messages(body, model=endpoint["model"], user_id=user_id,
@@ -323,8 +324,10 @@ async def forward_mcp(request, body: dict, endpoint: dict, user_ctx: dict, permi
             await _record_stage(request_id, "tool_model_call", "done")
         if writeback and outcome["status"] == "ok":
             writeback.feed_response(build_response(api, request_id, public_model, outcome["text"], 0, 0))
-            writeback.store(chat_id=request_id, model=endpoint["model"], session_id=session_id or "",
-                            api_key_id=key_id)
+            # source_model names the server, so the graph edges and cache entries stay traceable and excludable.
+            writeback.store(chat_id=request_id, model=f"{endpoint['model']}@{endpoint['node']}",
+                            session_id=session_id or "", api_key_id=key_id,
+                            origin=f"mcp:{endpoint['node']}", promote=MCP_WRITEBACK_MODE == "full")
         pt, ct = outcome["pt"], outcome["ct"]
         await _audit_complete(audit, {"usage": {"prompt_tokens": pt, "completion_tokens": ct}}, pt, ct,
                               "completed" if outcome["status"] == "ok" else outcome["status"])

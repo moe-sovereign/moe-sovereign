@@ -35,7 +35,7 @@ async def export_graph(neo4j_uri, neo4j_user, neo4j_pass, output_path):
     print("🕸️ Exporting GraphRAG knowledge base...")
     try:
         mgr = GraphRAGManager(neo4j_uri, neo4j_user, neo4j_pass)
-        bundle = await mgr.export_knowledge_bundle(min_trust=0.0, strip_sensitive=False)
+        bundle = await mgr.export_knowledge_bundle(min_trust=0.0, strip_sensitive=False, exclude_mcp=False)
         with open(output_path, "w") as f:
             json.dump(bundle, f, indent=2)
         await mgr.close()

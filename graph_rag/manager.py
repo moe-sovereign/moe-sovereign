@@ -1905,6 +1905,7 @@ class GraphRAGManager:
         min_trust: float = 0.3,
         include_syntheses: bool = True,
         strip_sensitive: bool = True,
+        exclude_mcp: bool = True,
     ) -> dict:
         """Export knowledge triples as a community-shareable JSON-LD bundle.
 
@@ -1912,6 +1913,9 @@ class GraphRAGManager:
           - domains: Only export entities/relations in these expert domains (None = all)
           - min_trust: Minimum trust_score on relations (filters low-quality)
           - strip_sensitive: Remove tenant_id, source_model + run privacy scrubber
+          - exclude_mcp: Leave out relations and syntheses whose source_model names an MCP model endpoint
+            ("<model>@mcp-<server>"): they are answers of a vendor subscription CLI and are not for redistribution.
+            Backups pass False.
         Returns a dict ready for json.dumps().
         """
         bundle = {
@@ -1921,6 +1925,7 @@ class GraphRAGManager:
             "filters": {
                 "domains": domains,
                 "min_trust": min_trust,
+                "exclude_mcp": exclude_mcp,
             },
             "entities": [],
             "relations": [],
@@ -1970,12 +1975,15 @@ class GraphRAGManager:
 
             # Export relations with trust filtering
             trust_filter = "AND r.trust_score >= $min_trust" if min_trust > 0 else ""
+            mcp_rel_filter = "AND NOT coalesce(r.source_model, '') CONTAINS '@mcp-'" if exclude_mcp else ""
+            mcp_syn_filter = "AND NOT coalesce(s.source_model, '') CONTAINS '@mcp-'" if exclude_mcp else ""
             q_relations = f"""
                 MATCH (s:Entity)-[r]->(o:Entity)
                 WHERE type(r) <> 'RELATED_TO_SYNTHESIS'
                 AND s.source IN {_entity_source_filter}
                 AND o.source IN {_entity_source_filter}
                 {trust_filter}
+                {mcp_rel_filter}
                 {domain_filter.replace('e.domain', 'r.domain')}
                 RETURN s.name AS subject, type(r) AS predicate, o.name AS object,
                        r.confidence AS confidence, r.trust_score AS trust_score,
@@ -2012,6 +2020,7 @@ class GraphRAGManager:
                 q_synth = f"""
                     MATCH (s:Synthesis)
                     WHERE s.confidence >= $min_trust
+                    {mcp_syn_filter}
                     {domain_filter.replace('e.domain', 's.domain')}
                     RETURN s.id AS id, s.text AS text, s.insight_type AS insight_type,
                            s.entities AS entities, s.domain AS domain,
