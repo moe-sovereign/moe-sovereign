@@ -23,7 +23,7 @@
 
 Commercial AI APIs process every request on infrastructure the customer neither owns nor can inspect. Training-data extraction, prompt logging, and retroactive policy changes are documented incidents. The European regulatory framework --- in particular GDPR Articles 25 and 32 --- mandates data protection by design, a requirement difficult to discharge with an opaque black box in a foreign jurisdiction.
 
-**MoE Sovereign** is a fully self-hosted multi-model orchestrator with template-based expert routing that runs entirely on your own hardware. No data leaves your network. No cloud dependency. No vendor lock-in.
+**MoE Sovereign** is a fully self-hosted multi-model orchestrator with template-based expert routing that runs entirely on your own hardware. In its default configuration no data leaves your network and there is no cloud dependency. Optional connections to external inference providers or agent CLIs (for example the MCP model endpoints) are off by default, policy-controlled and send the affected prompts to that provider; `local_only` keys never use them.
 
 ---
 
