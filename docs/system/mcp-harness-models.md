@@ -179,6 +179,19 @@ addresses it explicitly. Three measures keep this under control:
   context. A burst can exhaust a plan quickly.
 - Prompts and enriched knowledge leave MoE Sovereign for the vendor. An MCP
   endpoint never satisfies `local_only`; assess data protection separately.
+- Keep the pace of an individual user. Per MCP server the gateway smooths calls
+  (`MCP_RATE_LIMIT_RPS`, default 0.5/s with `MCP_RATE_LIMIT_BURST` 4), runs at
+  most `MCP_MAX_CONCURRENT` (default 2) CLI turns at once, and answers with HTTP
+  429 and `Retry-After` after `MCP_MAX_CALLS_PER_HOUR` (default 300) calls in a
+  clock hour; `0` switches a limit off. The hourly counter lives in Valkey and
+  fails open if Valkey is down. A per-connection `rate_limit_config` still
+  applies on top. The values are conservative defaults, not vendor-published
+  limits.
+- Grant a subscription endpoint only to the person who owns it. The admin
+  server page and the grant dialogs for `*@mcp-…` now say so.
+- Where a vendor offers API-key access for automation, run the unattended or
+  multi-user workloads on that key and keep the subscription for your own
+  interactive work.
 - Set `MCP_WRITEBACK_MODE=no-serve` or `off` if you cannot accept the storage and
   re-serving of vendor output (or use `native_context_mode=raw`, which
   also drops the enrichment), and keep records with an MCP origin out of any

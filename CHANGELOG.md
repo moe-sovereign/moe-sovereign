@@ -29,6 +29,10 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   (`exclude_mcp`, default on; `scripts/moe_knowledge_bundle.py` backups keep them), and
   `export_distillation_dataset.py` skips records of MCP models. Existing entries written before this change carry no
   marker.
+- **Limits per MCP model server.** `MCP_RATE_LIMIT_RPS` (0.5), `MCP_RATE_LIMIT_BURST` (4), `MCP_MAX_CONCURRENT` (2) and
+  `MCP_MAX_CALLS_PER_HOUR` (300, HTTP 429 with `Retry-After`) keep subscription CLIs at the pace of one person; `0`
+  disables a limit. The admin server page shows a notice about vendor terms, and granting `*@mcp-…` to a user asks for
+  confirmation.
 - **Power management starts collapsed.** The section under Configuration in MoE Admin is closed by default.
 
 ### Fixed
