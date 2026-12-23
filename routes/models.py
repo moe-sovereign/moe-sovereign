@@ -695,7 +695,7 @@ async def list_models(raw_request: Request):
                 # Tags are appended to 'name' so users can filter by capability.
                 # 'id' stays clean (model@conn) so API calls remain valid.
                 _disp = f"{_base} [{', '.join(_tags)}]" if _tags else _base
-                conn_models.append({
+                _conn_entry = {
                     "id":           _mid,
                     "object":       "model",
                     "owned_by":     "moe-sovereign",
@@ -703,7 +703,14 @@ async def list_models(raw_request: Request):
                     "name":         _disp,          # Open-WebUI uses 'name' for display
                     "display_name": _disp,          # MoE-internal compat
                     "description":  f"Via {_conn_name}" + (f" [{', '.join(_tags)}]" if _tags else ""),
-                })
+                }
+                # The connection's own context window (models_cache), so clients compact at the real limit
+                # instead of falling back to a guess.
+                _conn_ctx = _cm.get("context_window") if isinstance(_cm, dict) else None
+                if isinstance(_conn_ctx, (int, float)) and _conn_ctx > 0:
+                    _conn_entry["context_length"] = _conn_entry["context_window"] = int(_conn_ctx)
+                    _conn_entry["context_source"] = "connection"
+                conn_models.append(_conn_entry)
 
     return {
         "object": "list",
