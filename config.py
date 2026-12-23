@@ -467,6 +467,12 @@ NATIVE_ENRICHED_WRITEBACK = os.getenv("NATIVE_ENRICHED_WRITEBACK", "true").lower
 MCP_WRITEBACK_MODE = os.getenv("MCP_WRITEBACK_MODE", "full").strip().lower()
 if MCP_WRITEBACK_MODE not in ("full", "no-serve", "off"):
     MCP_WRITEBACK_MODE = "no-serve"
+# Pace of calls to one MCP model server (a CLI under a vendor subscription). A subscription is sized for one person
+# working interactively, so the defaults keep a runaway agent loop from hammering it. 0 disables a limit.
+MCP_RATE_LIMIT_RPS      = float(os.getenv("MCP_RATE_LIMIT_RPS", "0.5"))       # sustained calls per second (smoothed, waits)
+MCP_RATE_LIMIT_BURST    = float(os.getenv("MCP_RATE_LIMIT_BURST", "4"))       # short burst allowed on top
+MCP_MAX_CONCURRENT      = int(os.getenv("MCP_MAX_CONCURRENT", "2"))           # simultaneous CLI turns per server
+MCP_MAX_CALLS_PER_HOUR  = int(os.getenv("MCP_MAX_CALLS_PER_HOUR", "300"))     # hard cap per server and clock hour (HTTP 429)
 # Semantic entity lookup (graph_rag/entity_index.py). Distance is cosine distance, smaller is closer.
 ENTITY_INDEX_ENABLED      = os.getenv("ENTITY_INDEX_ENABLED", "true").lower() in ("1", "true", "yes")
 ENTITY_INDEX_EMBED_URL    = os.getenv("MOE_EMBED_URL", "http://moe-embed:11434").rstrip("/")

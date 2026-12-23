@@ -1382,6 +1382,7 @@
   "em.confirm.test_all_free": "Tester les modèles gratuits de tous les points d'API avec un mini-prompt ? Cela consomme un peu du quota des modèles gratuits.",
   "mcp.servers_title": "Serveurs de modèles MCP (agent harnesses)",
   "mcp.servers_help": "Points de terminaison MCP exposant un outil de modèle texte (p. ex. le pont harness : /claude/mcp, /codex/mcp). Autorisez l'accès par utilisateur via des permissions model_endpoint comme *@nom. Les requêtes sont toujours en lecture seule et partent vers le fournisseur derrière le harness ; les clés local_only ne peuvent donc pas les utiliser.",
+  "mcp.terms_notice": "Remarque : ces points de terminaison utilisent des abonnements de fournisseurs. Leurs conditions limitent l'usage automatisé, partagé ou indirect et peuvent entraîner la suspension de l'abonnement. N'utilisez que vos propres abonnements, uniquement pour votre travail, et ne les accordez jamais à d'autres utilisateurs. Détails : docs/system/mcp-harness-models.md.",
   "mcp.add": "Ajouter un serveur MCP",
   "mcp.name": "Nom",
   "mcp.display_name": "Nom affiché",

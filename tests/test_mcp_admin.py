@@ -84,4 +84,4 @@ def test_mcp_lang_keys_present_in_all_locales():
         data = json.loads(path.read_text(encoding="utf-8"))
         found = {k for k in data if k.startswith("mcp.") or k.startswith("portal.conn_type_mcp")}
         keys = found if keys is None else keys
-        assert found == keys and len(found) == 16, path.name
+        assert found == keys and len(found) == 17, path.name

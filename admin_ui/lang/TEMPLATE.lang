@@ -292,6 +292,7 @@
   "em.confirm.test_all_free": "Test free models of all endpoints with a mini prompt? This consumes a small amount of the free models' quota.",
   "mcp.servers_title": "TRANSLATE: MCP model servers (agent harnesses)",
   "mcp.servers_help": "TRANSLATE: MCP endpoints that expose a text-model tool (e.g. the harness bridge: /claude/mcp, /codex/mcp). Grant access per user with model_endpoint permissions such as *@name. Requests are always read-only and leave the system to the provider behind the harness, so local_only keys cannot use them.",
+  "mcp.terms_notice": "TRANSLATE: Notice: these endpoints use vendor subscriptions. The vendors' terms restrict automated, shared or indirect use and can lead to suspension of the subscription. Use only your own subscriptions, only for your own work, and never grant them to other users. Details: docs/system/mcp-harness-models.md.",
   "mcp.add": "TRANSLATE: Add MCP server",
   "mcp.name": "TRANSLATE: Name",
   "mcp.display_name": "TRANSLATE: Display name",

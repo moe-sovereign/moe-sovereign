@@ -1357,6 +1357,7 @@
   "em.confirm.test_all_free": "用迷你提示词测试所有端点的免费模型？这会消耗少量免费模型配额。",
   "mcp.servers_title": "MCP 模型服务器（Agent Harness）",
   "mcp.servers_help": "提供文本模型工具的 MCP 端点（例如 harness 桥：/claude/mcp、/codex/mcp）。通过 model_endpoint 权限（如 *@name）按用户授权。请求始终为只读，并发送到 harness 背后的提供商，因此 local_only 密钥无法使用。",
+  "mcp.terms_notice": "提示：这些端点使用服务商的订阅。服务商条款限制自动化、共享或间接使用，并可能导致订阅被暂停。仅使用自己的订阅、仅用于自己的工作，切勿授权给其他用户。详情：docs/system/mcp-harness-models.md。",
   "mcp.add": "添加 MCP 服务器",
   "mcp.name": "名称",
   "mcp.display_name": "显示名称",

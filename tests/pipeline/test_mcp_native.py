@@ -301,3 +301,84 @@ def test_model_listing_follows_grants_and_feature(registry):
     assert ids(key(conns=conns), {"model_endpoint": ["opus@mcp-claude-agent"]}) == ["opus@mcp-claude-agent"]
     assert ids(key(conns=conns), {"feature": ["mcp_connections"]}) == ["gpt-6@my-codex"]
     assert ids(key(conns=conns), {}) == []
+
+
+# ── limits that keep a subscription CLI in individual-use territory ──────────
+
+class FakeRedis:
+    def __init__(self, fail=False):
+        self.counts, self.fail = {}, fail
+
+    async def incr(self, key):
+        if self.fail:
+            raise RuntimeError("valkey down")
+        self.counts[key] = self.counts.get(key, 0) + 1
+        return self.counts[key]
+
+    async def expire(self, key, seconds):
+        return True
+
+
+@pytest.mark.asyncio
+async def test_hourly_cap_blocks_after_the_limit_and_names_the_wait(monkeypatch):
+    monkeypatch.setattr(mcp_native, "MCP_MAX_CALLS_PER_HOUR", 3)
+    monkeypatch.setattr(mcp_native.state, "redis_client", FakeRedis(), raising=False)
+    waits = [await mcp_native.hourly_cap_wait("mcp-a") for _ in range(4)]
+    assert waits[:3] == [0, 0, 0] and 0 < waits[3] <= 3601
+    assert await mcp_native.hourly_cap_wait("mcp-b") == 0  # separate counter per server
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap,redis", [(0, FakeRedis()), (3, None), (3, FakeRedis(fail=True))])
+async def test_hourly_cap_is_off_without_limit_or_valkey(monkeypatch, cap, redis):
+    monkeypatch.setattr(mcp_native, "MCP_MAX_CALLS_PER_HOUR", cap)
+    monkeypatch.setattr(mcp_native.state, "redis_client", redis, raising=False)
+    assert [await mcp_native.hourly_cap_wait("mcp-a") for _ in range(5)] == [0] * 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit,expected_peak", [(2, 2), (0, 5)])
+async def test_concurrent_turns_per_server_are_limited(monkeypatch, limit, expected_peak):
+    import asyncio
+    monkeypatch.setattr(mcp_native, "MCP_MAX_CONCURRENT", limit)
+    monkeypatch.setattr(mcp_native, "_slots", {})
+    running = peak = 0
+
+    async def ask(*args, **kwargs):
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+        return {"result": "ok"}
+
+    monkeypatch.setattr(mcp_native.mcp_model_client, "ask", ask)
+    await asyncio.gather(*(mcp_native.ask_limited("mcp-a", "url", "tok", model="m", prompt="p", timeout=5)
+                           for _ in range(5)))
+    assert peak == expected_peak
+
+
+@pytest.mark.asyncio
+async def test_over_the_hourly_cap_returns_429_without_calling_the_harness(monkeypatch, harness):
+    monkeypatch.setattr(mcp_native, "MCP_MAX_CALLS_PER_HOUR", 1)
+    monkeypatch.setattr(mcp_native.state, "redis_client", FakeRedis(), raising=False)
+    perms = {"model_endpoint": ["*@mcp-claude-agent"]}
+    endpoint = native_proxy.resolve_native_endpoint("sonnet", "mcp-claude-agent", key(), perms)
+    first = await native_proxy.forward_native(request(BODY), copy.deepcopy(BODY), endpoint, key(), perms, "r1", None)
+    second = await native_proxy.forward_native(request(BODY), copy.deepcopy(BODY), endpoint, key(), perms, "r2", None)
+    assert first.status_code == 200 and second.status_code == 429
+    assert int(second.headers["retry-after"]) > 0
+    assert json.loads(second.body)["error"]["code"] == "mcp_rate_cap"
+    assert len(harness.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_every_call_is_paced_per_server(monkeypatch, harness):
+    monkeypatch.setattr(mcp_native, "MCP_RATE_LIMIT_RPS", 0.5)
+    monkeypatch.setattr(mcp_native, "MCP_RATE_LIMIT_BURST", 4.0)
+    monkeypatch.setattr(mcp_native.state, "redis_client", None, raising=False)
+    perms = {"model_endpoint": ["*@mcp-claude-agent"]}
+    endpoint = native_proxy.resolve_native_endpoint("sonnet", "mcp-claude-agent", key(), perms)
+    await native_proxy.forward_native(request(BODY), copy.deepcopy(BODY), endpoint, key(), perms, "r1", None)
+    mcp_native.throttle.assert_any_call("mcp-claude-agent", stage="native_dispatch", limit=[(0.5, 4.0)],
+                                        key="mcp-server:mcp-claude-agent")

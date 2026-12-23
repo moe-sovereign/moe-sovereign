@@ -1504,6 +1504,7 @@
   "host.ssh_alias_help": "Mit Alias lösen HostName, User und Port aus der ssh_config des Containers auf (HOST_POWER_SSH_CONFIG); dann sind SSH-Benutzer und Port nicht nötig. Der Schlüsselpfad überschreibt den globalen Schlüssel und muss im Container lesbar gemountet sein.",
   "mcp.servers_title": "MCP-Modellserver (Agent-Harnesses)",
   "mcp.servers_help": "MCP-Endpunkte mit einem Textmodell-Tool (z. B. die Harness-Bridge: /claude/mcp, /codex/mcp). Freigabe pro User über model_endpoint-Rechte wie *@name. Anfragen laufen immer read-only und gehen an den Anbieter hinter dem Harness; local_only-Keys können sie deshalb nicht nutzen.",
+  "mcp.terms_notice": "Hinweis: Diese Endpunkte nutzen Abo-Zugänge der Anbieter. Die Bedingungen der Anbieter schränken automatisierte, geteilte oder indirekte Nutzung ein und können zur Sperre des Abos führen. Nur eigene Abos, nur für eigene Arbeit, nie für andere Nutzer freigeben. Details: docs/system/mcp-harness-models.md.",
   "mcp.add": "MCP-Server hinzufügen",
   "mcp.name": "Name",
   "mcp.display_name": "Anzeigename",

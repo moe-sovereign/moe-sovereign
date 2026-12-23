@@ -24,7 +24,11 @@ import time
 
 from starlette.responses import JSONResponse, StreamingResponse
 
-from config import MCP_NATIVE_MAX_PROMPT_CHARS, MCP_WRITEBACK_MODE, rate_limits_to_list
+import state
+from config import (
+    MCP_MAX_CALLS_PER_HOUR, MCP_MAX_CONCURRENT, MCP_NATIVE_MAX_PROMPT_CHARS, MCP_RATE_LIMIT_BURST,
+    MCP_RATE_LIMIT_RPS, MCP_WRITEBACK_MODE, rate_limits_to_list,
+)
 from services import mcp_model_client
 from services.inference import _audit_complete, _audit_create
 from services.pipeline.native_context import enrich_native_messages
@@ -281,12 +285,53 @@ def _public_error(exc: Exception, node: str, model: str) -> tuple[str, str]:
     return code, f"MCP model endpoint '{node}' failed for model '{model}': {exc}"[:400]
 
 
+_slots: dict[str, asyncio.Semaphore] = {}
+
+
+async def hourly_cap_wait(node: str) -> int:
+    """Seconds until the next clock hour if this server already served MCP_MAX_CALLS_PER_HOUR calls, else 0.
+
+    A fixed window kept in Valkey. Fails open: without Valkey the cap does not apply, the pacing still does.
+    """
+    if MCP_MAX_CALLS_PER_HOUR <= 0:
+        return 0
+    redis = getattr(state, "redis_client", None)
+    if redis is None:
+        return 0
+    now = time.time()
+    key = f"moe:mcp:calls:{node}:{int(now // 3600)}"
+    try:
+        count = await redis.incr(key)
+        if count == 1:
+            await redis.expire(key, 3700)
+    except Exception:
+        return 0
+    return int(3600 - now % 3600) + 1 if count > MCP_MAX_CALLS_PER_HOUR else 0
+
+
+async def ask_limited(node: str, *args, **kwargs) -> dict:
+    """mcp_model_client.ask, but at most MCP_MAX_CONCURRENT turns per server at the same time (others queue)."""
+    if MCP_MAX_CONCURRENT <= 0:
+        return await mcp_model_client.ask(*args, **kwargs)
+    slot = _slots.get(node)
+    if slot is None:
+        slot = _slots.setdefault(node, asyncio.Semaphore(MCP_MAX_CONCURRENT))
+    async with slot:
+        return await mcp_model_client.ask(*args, **kwargs)
+
+
 async def forward_mcp(request, body: dict, endpoint: dict, user_ctx: dict, permissions: dict,
                       request_id: str, session_id: str | None, *, api: str, mode: str):
     user_id = user_ctx["user_id"]
     key_id = user_ctx.get("key_id", "")
     public_model = body.get("model") or f"{endpoint['model']}@{endpoint['node']}"
     stage = "native_" + mode
+    wait = await hourly_cap_wait(endpoint["node"])
+    if wait:
+        message = (f"{endpoint['node']} reached its limit of {MCP_MAX_CALLS_PER_HOUR} calls per hour "
+                   "(MCP_MAX_CALLS_PER_HOUR). Subscription models are meant for interactive use by one person.")
+        return JSONResponse(error_body(api, request_id, "mcp_rate_cap", message), status_code=429,
+                            headers={"Retry-After": str(wait)})
     writeback = (NativeWriteback.for_request(body, api, user_id)
                  if mode == "enriched" and MCP_WRITEBACK_MODE != "off" else None)
     if mode == "enriched":
@@ -299,8 +344,13 @@ async def forward_mcp(request, body: dict, endpoint: dict, user_ctx: dict, permi
         return JSONResponse(error_body(api, request_id, "prompt_too_large", str(exc)), status_code=413)
 
     limits = rate_limits_to_list((endpoint.get("rate_limit_config") or {}).get("limits", []))
-    await throttle(endpoint["node"], stage="native_dispatch", limit=limits or None,
-                   key=f"user-conn:{user_id}:{endpoint['node']}" if limits else None)
+    if limits:
+        await throttle(endpoint["node"], stage="native_dispatch", limit=limits,
+                       key=f"user-conn:{user_id}:{endpoint['node']}")
+    if MCP_RATE_LIMIT_RPS > 0:
+        await throttle(endpoint["node"], stage="native_dispatch",
+                       limit=[(MCP_RATE_LIMIT_RPS, max(MCP_RATE_LIMIT_BURST, 1.0))],
+                       key=f"mcp-server:{endpoint['node']}")
     started = time.monotonic()
     timeout = float(endpoint.get("timeout") or 600)
     await _register_active_request(chat_id=request_id, user_id=user_id, model=public_model, moe_mode=stage,
@@ -316,8 +366,9 @@ async def forward_mcp(request, body: dict, endpoint: dict, user_ctx: dict, permi
     outcome: dict = {"status": "error", "text": "", "pt": 0, "ct": 0}
 
     async def call() -> dict:
-        return await mcp_model_client.ask(endpoint["url"], endpoint.get("token") or "", model=endpoint["model"],
-                                          prompt=prompt, timeout=timeout, cfg=endpoint.get("mcp") or {})
+        return await ask_limited(endpoint["node"], endpoint["url"], endpoint.get("token") or "",
+                                 model=endpoint["model"], prompt=prompt, timeout=timeout,
+                                 cfg=endpoint.get("mcp") or {})
 
     async def account() -> None:
         if mode == "enriched":
