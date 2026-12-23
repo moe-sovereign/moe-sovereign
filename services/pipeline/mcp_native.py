@@ -26,7 +26,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 
 import state
 from config import (
-    MCP_MAX_CALLS_PER_HOUR, MCP_MAX_CONCURRENT, MCP_NATIVE_MAX_PROMPT_CHARS, MCP_RATE_LIMIT_BURST,
+    MCP_MAX_CALLS_PER_HOUR, MCP_MAX_CONCURRENT, MCP_NATIVE_ARGV_MAX_PROMPT_CHARS, MCP_NATIVE_MAX_PROMPT_CHARS, MCP_RATE_LIMIT_BURST,
     MCP_RATE_LIMIT_RPS, MCP_WRITEBACK_MODE, rate_limits_to_list,
 )
 from services import mcp_model_client
@@ -123,6 +123,14 @@ def _turns(body: dict, api: str) -> tuple[str, list[tuple[str, str]]]:
         if text.strip():
             turns.append((role or "user", text.strip()))
     return "\n\n".join(p for p in system_parts if p and p.strip()), turns
+
+
+def prompt_limit_chars(node: str = "") -> int:
+    """Prompt budget of an MCP model endpoint: stdin harnesses get the full budget, argv harnesses (Copilot, OpenCode) less."""
+    name = (node or "").lower()
+    if "copilot" in name or "opencode" in name:
+        return min(MCP_NATIVE_MAX_PROMPT_CHARS, MCP_NATIVE_ARGV_MAX_PROMPT_CHARS)
+    return MCP_NATIVE_MAX_PROMPT_CHARS
 
 
 def conversation_to_prompt(body: dict, api: str, max_chars: int = MCP_NATIVE_MAX_PROMPT_CHARS) -> str:
@@ -343,7 +351,7 @@ async def forward_mcp(request, body: dict, endpoint: dict, user_ctx: dict, permi
         body = await enrich_native_messages(body, model=endpoint["model"], user_id=user_id,
                                             permissions=permissions, api=api, trace_id=request_id)
     try:
-        prompt = conversation_to_prompt(body, api)
+        prompt = conversation_to_prompt(body, api, prompt_limit_chars(endpoint["node"]))
     except PromptTooLarge as exc:
         return JSONResponse(error_body(api, request_id, "prompt_too_large", str(exc)), status_code=413)
 

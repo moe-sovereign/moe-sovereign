@@ -7,6 +7,11 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased] - 2026-12-23
 
+### Changed
+
+- **Harness bridge: prompts go over stdin** (Claude, Codex, Grok, Antigravity) instead of one command-line argument, which Linux caps at 128 KiB. `MCP_NATIVE_MAX_PROMPT_CHARS` defaults to 800000 characters (about 200000 tokens, reported as the context window of these models); Copilot and OpenCode keep the argument and the 100000 limit (`MCP_NATIVE_ARGV_MAX_PROMPT_CHARS`). `HARNESS_MCP_MAX_PROMPT` defaults to 1000000.
+- Grok API errors (for example a 403 refusal) are returned as errors instead of an empty answer.
+
 ### Added
 
 - **MCP model endpoints (agent harness bridge).** Admin-managed MCP model servers (PostgreSQL `mcp_model_servers`,

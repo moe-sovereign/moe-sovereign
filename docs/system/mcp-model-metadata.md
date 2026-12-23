@@ -39,7 +39,7 @@ The quota belongs to the subscription and is shared by everyone who uses that MC
 | `loaded` | the allocation the model has in Ollama right now (`/api/ps`) |
 | `last-loaded` | the allocation MoE last saw this model loaded with (kept 30 days) |
 | `modelfile` | an explicit `num_ctx` of the Modelfile |
-| `prompt-limit` | MCP models: MoE flattens the conversation into one prompt of at most `MCP_NATIVE_MAX_PROMPT_CHARS` (default 100000) characters and drops the oldest turns beyond it, so a client has to compact at about a quarter of that many tokens |
+| `prompt-limit` | MCP models: MoE flattens the conversation into one prompt of at most `MCP_NATIVE_MAX_PROMPT_CHARS` (default 800000, about 200000 tokens; Copilot and OpenCode: `MCP_NATIVE_ARGV_MAX_PROMPT_CHARS`, 100000) characters and drops the oldest turns beyond it, so a client has to compact at about a quarter of that many tokens |
 
 The GGUF training maximum is **not** reported as the context window. A model MoE has never seen loaded has no
 `context_length`; clients should then assume a small window.

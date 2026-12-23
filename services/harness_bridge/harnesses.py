@@ -60,6 +60,11 @@ def _truncate(text: str) -> str:
     return text
 
 
+# These CLIs get the prompt as one argv string (Linux caps a single argument at 128 KiB); the others read stdin.
+ARGV_PROMPT_HARNESSES = ("copilot", "opencode")
+ARGV_PROMPT_MAX_CHARS = 100_000
+
+
 def _spawn(cmd: list[str], timeout_s: int, cwd: str, input_text: str | None = None) -> subprocess.CompletedProcess:
     kw = {}
     if input_text is not None:
@@ -83,7 +88,7 @@ def _spawn(cmd: list[str], timeout_s: int, cwd: str, input_text: str | None = No
 # --------------------------------------------------------------------------
 
 def _claude_cmd(prompt, model, mode, session_id, max_turns, cwd, effort, extra):
-    cmd = [_find_bin("claude"), "-p", prompt, "--output-format", "stream-json", "--verbose"]
+    cmd = [_find_bin("claude"), "-p", "--output-format", "stream-json", "--verbose"]
     if model:
         cmd += ["--model", model]
     if session_id:
@@ -94,11 +99,12 @@ def _claude_cmd(prompt, model, mode, session_id, max_turns, cwd, effort, extra):
         cmd += ["--allowedTools", "Read,Grep,Glob,LS,WebFetch"]
     else:
         cmd += ["--dangerously-skip-permissions"]
+    extra["stdin"] = prompt
     return cmd, extra
 
 
 def _agy_cmd(prompt, model, mode, session_id, max_turns, cwd, effort, extra):
-    cmd = [_find_bin("agy"), "-p", prompt, "--output-format", "json"]
+    cmd = [_find_bin("agy"), "--output-format", "json"]
     if model:
         cmd += ["--model", model]
     if session_id:
@@ -109,11 +115,12 @@ def _agy_cmd(prompt, model, mode, session_id, max_turns, cwd, effort, extra):
         cmd += ["--mode", "plan"]
     else:
         cmd += ["--mode", "auto", "--dangerously-skip-permissions"]
+    extra["stdin"] = prompt
     return cmd, extra
 
 
 def _grok_cmd(prompt, model, mode, session_id, max_turns, cwd, effort, extra):
-    cmd = [_find_bin("grok"), "-p", prompt, "--output-format", "json"]
+    cmd = [_find_bin("grok"), "-p", "--output-format", "json"]
     if model:
         cmd += ["--model", model]
     if session_id:
@@ -127,6 +134,7 @@ def _grok_cmd(prompt, model, mode, session_id, max_turns, cwd, effort, extra):
     else:
         cmd += ["--always-approve", "--permission-mode", "bypassPermissions"]
     cmd += ["--cwd", cwd, "--no-subagents"]
+    extra["stdin"] = prompt
     return cmd, extra
 
 
@@ -150,7 +158,8 @@ def _codex_cmd(prompt, model, mode, session_id, max_turns, cwd, effort, extra):
         cmd += ["-m", model]
     if effort:
         cmd += ["-c", f"model_reasoning_effort={effort}"]
-    cmd.append(prompt)
+    cmd.append("-")                      # prompt is read from stdin
+    extra["stdin"] = prompt
     return cmd, extra
 
 
@@ -322,10 +331,13 @@ def _parse_agy(stdout: str, extra: dict) -> dict:
 
 def _parse_grok(stdout: str, extra: dict) -> dict:
     o = json.loads(stdout)
+    if o.get("type") == "error":          # e.g. {"type":"error","message":"API error (status 403 …)"}: surface it, not an empty answer
+        return {"result": str(o.get("message") or "grok reported an error")[:1500], "session_id": None, "is_error": True,
+                "stop_reason": "error", "num_turns": None, "usage": None, "cost_usd": None}
     return {
-        "result": o.get("text", ""),
+        "result": o.get("text") or o.get("result") or "",
         "session_id": o.get("sessionId"),
-        "is_error": bool(o.get("error")),
+        "is_error": bool(o.get("error")) or o.get("subtype") == "error",
         "stop_reason": o.get("stopReason"),
         "num_turns": o.get("num_turns"),
         "usage": o.get("usage"),
@@ -464,6 +476,9 @@ def run_harness(
         if not ok:
             return {"error": why, "code": "model_not_allowed", "harness": harness}
 
+    if harness in ARGV_PROMPT_HARNESSES and len(prompt) > ARGV_PROMPT_MAX_CHARS:
+        return {"error": f"prompt of {len(prompt)} characters exceeds the {ARGV_PROMPT_MAX_CHARS} this harness can take "
+                         "as a command-line argument", "code": "prompt_too_large", "harness": harness}
     run_cwd = cwd or str(WORKSPACE)
     if not os.path.isabs(run_cwd) or not os.path.isdir(run_cwd):
         return {"error": f"cwd muss ein absolutes, existierendes Verzeichnis sein: {run_cwd}"}
@@ -474,7 +489,7 @@ def run_harness(
 
     t0 = time.monotonic()
     try:
-        proc = _spawn(cmd, timeout_s, run_cwd)
+        proc = _spawn(cmd, timeout_s, run_cwd, input_text=extra.get("stdin"))
     except subprocess.TimeoutExpired:
         return {"error": f"timeout nach {timeout_s}s", "harness": harness, "command": _redact(cmd)}
     finally:

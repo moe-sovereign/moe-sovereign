@@ -2,6 +2,7 @@
 import asyncio
 import importlib
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -35,13 +36,45 @@ def test_codex_scratch_file_is_not_written_next_to_the_code(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("harness,expected", [
-    ("claude", ["-p", "hi", "--output-format", "stream-json", "--verbose", "--allowedTools", "Read,Grep,Glob,LS,WebFetch"]),
-    ("agy", ["-p", "hi", "--output-format", "json", "--mode", "plan"]),
+    ("claude", ["-p", "--output-format", "stream-json", "--verbose", "--allowedTools", "Read,Grep,Glob,LS,WebFetch"]),
+    ("agy", ["--output-format", "json", "--mode", "plan"]),
 ])
 def test_read_only_commands_use_the_official_headless_flags(harness, expected):
     builder, _ = harnesses._BUILDERS[harness]
     cmd, _ = builder("hi", "", "read-only", "", 0, "/workspace", "", {})
     assert cmd[1:] == expected
+
+
+@pytest.mark.parametrize("harness", ["claude", "agy", "grok", "codex"])
+def test_prompt_goes_over_stdin_not_argv(harness):
+    """A single argv string is capped at 128 KiB on Linux; stdin is not."""
+    builder, _ = harnesses._BUILDERS[harness]
+    big = "x" * 300_000
+    cmd, extra = builder(big, "", "read-only", "", 0, "/workspace", "", {})
+    assert extra["stdin"] == big
+    assert all(len(a) < 1000 for a in cmd)
+    if extra.get("last_file") and os.path.exists(extra["last_file"]):
+        os.unlink(extra["last_file"])
+
+
+def test_argv_harnesses_refuse_oversized_prompts():
+    for harness in harnesses.ARGV_PROMPT_HARNESSES:
+        out = harnesses.run_harness(harness, "x" * (harnesses.ARGV_PROMPT_MAX_CHARS + 1), model="muse-ember-1.1-free")
+        assert out["code"] == "prompt_too_large"
+
+
+def test_run_harness_hands_the_prompt_to_stdin(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_spawn(cmd, timeout_s, cwd, input_text=None):
+        seen["cmd"], seen["input"] = cmd, input_text
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"type":"result","result":"ok","is_error":false}', stderr="")
+
+    monkeypatch.setattr(harnesses, "_spawn", fake_spawn)
+    monkeypatch.setattr(harnesses, "_find_bin", lambda name: "/bin/" + name)
+    harnesses.run_harness("claude", "hello " * 50000, cwd=str(tmp_path))
+    assert seen["input"].startswith("hello ") and len(seen["input"]) == 300000
+    assert not any("hello" in a for a in seen["cmd"])
 
 
 def test_grok_and_codex_read_only_do_not_grant_write_access():
@@ -213,3 +246,8 @@ def test_opencode_free_limit_is_reported_with_the_waiting_time():
     out = '{"type":"error","error":{"type":"provider.free-limit","message":"x","status":429,"retryAfterMs":4047000}}'
     with pytest.raises(ValueError, match=r"free usage limit reached \(retry in about 67 min\)"):
         harnesses._parse_opencode(out, {})
+
+
+def test_grok_api_error_is_not_an_empty_answer():
+    out = harnesses._parse_grok('{"type":"error","message":"API error (status 403 Forbidden): permission-denied","cwd":"/w"}', {})
+    assert out["is_error"] is True and "403" in out["result"]

@@ -137,3 +137,10 @@ def test_unloaded_model_reports_the_context_it_was_last_loaded_with(monkeypatch)
         return {"qwen4:35b-a3b": 65536}
     monkeypatch.setattr(rm, "_node_loaded_ctx", loaded)
     assert asyncio.run(rm._actual_ctx("N1", "qwen4:35b-a3b")) == (65536, "loaded")
+
+
+def test_mcp_prompt_limit_differs_for_argv_harnesses():
+    from services.pipeline import mcp_native
+    assert mcp_native.prompt_limit_chars("mcp-claude-agent") == mcp_native.MCP_NATIVE_MAX_PROMPT_CHARS
+    assert mcp_native.prompt_limit_chars("mcp-copilot-agent") == mcp_native.MCP_NATIVE_ARGV_MAX_PROMPT_CHARS
+    assert mcp_native.prompt_limit_chars("mcp-opencode-agent") <= mcp_native.MCP_NATIVE_ARGV_MAX_PROMPT_CHARS

@@ -303,16 +303,16 @@ async def _native_model_entry(model_n: str, node: str, created: int) -> Optional
     return entry
 
 
-def _mcp_context_tokens() -> int:
+def _mcp_context_tokens(node: str = "") -> int:
     """Context a client can use with an MCP model: MoE flattens the conversation into one prompt of at most
     MCP_NATIVE_MAX_PROMPT_CHARS and drops the oldest turns beyond that, so this, not the vendor's window, is the
     limit at which a client has to compact. About 4 characters per token."""
-    from config import MCP_NATIVE_MAX_PROMPT_CHARS
-    return max(1, MCP_NATIVE_MAX_PROMPT_CHARS // 4)
+    from services.pipeline.mcp_native import prompt_limit_chars
+    return max(1, prompt_limit_chars(node) // 4)
 
 
 def _mcp_entry(model_n: str, node: str, created: int, display: str = "") -> dict:
-    ctx = _mcp_context_tokens()
+    ctx = _mcp_context_tokens(node)
     return {"id": f"{model_n}@{node}", "object": "model", "owned_by": "moe-sovereign", "created": created,
             "description": f"Via MCP {display or node}", "display_name": f"{model_n} ({display or node})",
             "context_length": ctx, "context_window": ctx, "context_source": "prompt-limit"}

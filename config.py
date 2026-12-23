@@ -97,7 +97,10 @@ TIMEOUT_MAP  = {s["name"]: float(s.get("timeout", INFERENCE_DEFAULT_TIMEOUT)) fo
 # Upper bound for the flattened prompt sent to an MCP model endpoint (agent
 # harness bridge). The CLIs receive the prompt as one argv string, which Linux
 # caps at 128 KiB; older turns are dropped first (services/pipeline/mcp_native.py).
-MCP_NATIVE_MAX_PROMPT_CHARS: int = int(os.getenv("MCP_NATIVE_MAX_PROMPT_CHARS", "100000"))
+# Claude, Codex, Grok and Antigravity take the prompt on stdin, so the limit is a budget (about 4 characters per token),
+# not a technical cap. Copilot and OpenCode still receive it as an argument: MCP_NATIVE_ARGV_MAX_PROMPT_CHARS.
+MCP_NATIVE_MAX_PROMPT_CHARS: int = int(os.getenv("MCP_NATIVE_MAX_PROMPT_CHARS", "800000"))
+MCP_NATIVE_ARGV_MAX_PROMPT_CHARS: int = int(os.getenv("MCP_NATIVE_ARGV_MAX_PROMPT_CHARS", "100000"))
 
 
 # "N requests per <amount> <unit>" — the unit and its multiplier are both
