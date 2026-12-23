@@ -403,7 +403,15 @@ function buildLLMGroupedDropdown(wrapperId, uid, models) {
   wrap.innerHTML = html;
 }
 
+function confirmMcpGrant(node) {
+  if (!String(node).startsWith('mcp-')) return true;
+  return confirm(`${node} runs a vendor subscription (Claude, Codex, Grok, Antigravity).\n\n` +
+    `The vendors' terms restrict shared, automated or indirect use of a subscription and can lead to its suspension. ` +
+    `Grant access only to the person who owns that subscription.\n\nGrant anyway?`);
+}
+
 async function grantNodeAll(uid, node, models) {
+  if (!confirmMcpGrant(node)) return;
   if (!confirm(`Grant all ${models.length} current models on ${node} for this user?`)) return;
   for (const ri of models) {
     await fetch(`/api/users/${uid}/permissions`, {
@@ -416,6 +424,7 @@ async function grantNodeAll(uid, node, models) {
 
 async function grantNodeWildcard(uid, wildcardPerm) {
   const node = wildcardPerm.replace('*@', '');
+  if (!confirmMcpGrant(node)) return;
   if (!confirm(`Grant all models on ${node} incl. future ones for this user?\n\nThis saves a wildcard entry (${wildcardPerm}).`)) return;
   const res = await fetch(`/api/users/${uid}/permissions`, {
     method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -927,6 +936,7 @@ async function openUserDetail(uid, name, activeTab = 'tab-budget') {
             for (const p of featurePerms) granted[p.resource_id] = p.id;
             const features = [
               {id:'connections', label:'API Connections', desc:'Create &amp; manage own API connections', icon:'bi-plug-fill'},
+              {id:'mcp_connections', label:'MCP Model Connections', desc:'Own MCP connections to agent harnesses (subscription models, cloud egress)', icon:'bi-diagram-3-fill'},
               {id:'templates',   label:'Expert Templates', desc:'Create &amp; manage own expert templates', icon:'bi-collection-fill'},
               {id:'cc_profiles', label:'CC Profiles', desc:'Create &amp; manage own CC profiles', icon:'bi-person-badge-fill'},
             ];

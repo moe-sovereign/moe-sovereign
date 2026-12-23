@@ -1038,6 +1038,7 @@ async def agent_writeback(
     query: str, answer: str, scope: str, tenant_id: str, user_id: str,
     source_model: str, session_id: str, redis_client, collection,
     path: str = "anthropic", api_key_id: str = "", evidence: str = "",
+    origin: str = "", promote: bool = True,
 ) -> None:
     """Fire-and-forget write of a clean final agent answer into the agent
     cache (moe_agent_cache) and the Kafka ingestion topic.
@@ -1056,6 +1057,10 @@ async def agent_writeback(
     Never raises — every step is independently wrapped so a Kafka/Chroma/judge
     failure cannot affect the response already sent to the client. Always
     returns None; call via asyncio.create_task() for zero added latency.
+
+    ``origin`` marks where the answer came from ("mcp:<server>" for a subscription CLI behind an MCP model
+    endpoint); it is stored in the cache metadata. ``promote=False`` skips the judge promotion, so the entry
+    stays below AGENT_CACHE_MIN_CONF and is never served.
     """
     path_label = path if path in ("anthropic", "openai") else "anthropic"
     if (not query or not answer or len(answer) < GRAPH_INGEST_MIN_RESPONSE_LEN or collection is None
@@ -1075,6 +1080,8 @@ async def agent_writeback(
         "flagged": False,
         "session_id": session_id or "",
     }
+    if origin:
+        metadata["origin"] = origin
     if cacheable:
         try:
             await run_sync_daemon(
@@ -1125,7 +1132,7 @@ async def agent_writeback(
 
     PROM_AGENT_WRITEBACK.labels(path=path_label, result="written").inc()
 
-    if AGENT_INGEST_JUDGE and cacheable:
+    if AGENT_INGEST_JUDGE and cacheable and promote:
         asyncio.create_task(
             _agent_judge_promote(query, answer, doc_id, metadata, scope, redis_client, collection,
                                   user_id=user_id, api_key_id=api_key_id, evidence=evidence)

@@ -10,6 +10,7 @@ import httpx
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from config import API_TYPE_MAP, INFERENCE_DEFAULT_TIMEOUT, TIMEOUT_MAP, TOKEN_MAP, URL_MAP, rate_limits_to_list
+from services import mcp_model_registry
 from services.routing import _resolve_template_selection
 from services.rate_limiter import throttle
 from services.inference import _audit_create, _audit_complete
@@ -31,12 +32,21 @@ def _native_candidates(model: str, node: str | None, user_ctx: dict, permissions
     """
     found: list[dict] = []
     grants = permissions.get("model_endpoint") or []
+    mcp_servers = mcp_model_registry.snapshot()
     for candidate in (model, "*"):
         for grant in grants:
             allowed, _, host = grant.partition("@")
-            if allowed == candidate and host in URL_MAP and (node is None or node == host):
+            if allowed != candidate or (node is not None and node != host):
+                continue
+            if host in URL_MAP:
                 found.append({"model": model, "node": host, "url": URL_MAP[host], "token": TOKEN_MAP.get(host, "ollama"),
                               "api_type": API_TYPE_MAP.get(host, "ollama"), "timeout": TIMEOUT_MAP.get(host, INFERENCE_DEFAULT_TIMEOUT)})
+            elif host in mcp_servers:
+                # A wildcard grant only covers models the server lists (floating requests);
+                # a pinned model@server address may name any model the harness accepts.
+                if candidate == "*" and node is None and model not in mcp_servers[host]["models"]:
+                    continue
+                found.append(mcp_model_registry.endpoint_for(host, model))
     try:
         connections = json.loads(user_ctx.get("user_connections_json") or "{}")
     except (ValueError, TypeError):
@@ -47,10 +57,55 @@ def _native_candidates(model: str, node: str | None, user_ctx: dict, permissions
                 continue
         elif model not in [m.get("id") if isinstance(m, dict) else m for m in connection.get("models_cache", [])]:
             continue
+        api_type = connection.get("api_type", "openai")
+        if api_type == "mcp":
+            # Fail closed: the feature grant is re-checked per request, not only when the
+            # connection was created (moe-admin also drops such entries from the projection).
+            if not mcp_connections_allowed(user_ctx, permissions):
+                continue
+            found.append({"model": model, "node": host, "url": connection["url"], "token": connection.get("api_key") or "",
+                          "api_type": "mcp", "timeout": float(connection.get("timeout") or 600),
+                          "mcp": connection.get("mcp_config") or {},
+                          "rate_limit_config": connection.get("rate_limit_config") or {}, "_user_conn": True})
+            continue
         found.append({"model": model, "node": host, "url": connection["url"], "token": connection.get("api_key") or "ollama",
-                      "api_type": connection.get("api_type", "openai"), "timeout": connection.get("timeout", INFERENCE_DEFAULT_TIMEOUT),
+                      "api_type": api_type, "timeout": connection.get("timeout", INFERENCE_DEFAULT_TIMEOUT),
                       "rate_limit_config": connection.get("rate_limit_config") or {}, "_user_conn": True})
     return found
+
+
+MCP_CONNECTIONS_FEATURE = "mcp_connections"
+
+
+def _is_mcp_node(node: str, user_ctx: dict) -> bool:
+    """True when ``node`` names an admin MCP model server or a private MCP connection."""
+    if node in mcp_model_registry.snapshot():
+        return True
+    try:
+        connections = json.loads(user_ctx.get("user_connections_json") or "{}")
+    except (ValueError, TypeError):
+        return False
+    return (connections.get(node) or {}).get("api_type") == "mcp"
+
+
+def mcp_connections_allowed(user_ctx: dict, permissions: dict) -> bool:
+    """Private MCP model connections need the admin role or the ``mcp_connections`` feature."""
+    return bool(user_ctx.get("is_admin")) or MCP_CONNECTIONS_FEATURE in (permissions.get("feature") or [])
+
+
+def egress_allowed(endpoint: dict, local_only: bool) -> bool:
+    """local_only check for one endpoint.
+
+    An MCP model endpoint is local only as a URL: the harness behind it calls a
+    cloud subscription model, so it can never satisfy local_only (fail closed).
+    """
+    if local_only and endpoint.get("api_type") == "mcp":
+        return False
+    try:
+        assert_egress_allowed(endpoint["url"], local_only)
+    except EgressDenied:
+        return False
+    return True
 
 
 def resolve_native_endpoint(model: str, node: str | None, user_ctx: dict, permissions: dict) -> dict | None:
@@ -92,6 +147,7 @@ async def resolve_native_floating(model: str, node: str | None, user_ctx: dict, 
     3. otherwise rotate over the remaining private connections (Valkey round-robin);
     4. if nothing survives, fall back to the static first candidate (liveness over strictness).
     """
+    await mcp_model_registry.refresh()
     candidates = _native_candidates(model, node, user_ctx, permissions)
     if node is not None or len(candidates) < 2:
         return candidates[0] if candidates else None
@@ -100,11 +156,11 @@ async def resolve_native_floating(model: str, node: str | None, user_ctx: dict, 
     local_only = resolve_local_only(permissions, user_ctx)
     usable: list[dict] = []
     for cand in candidates:
-        try:
-            assert_egress_allowed(cand["url"], local_only)
-        except EgressDenied:
+        if not egress_allowed(cand, local_only):
             continue
-        if cand.get("_user_conn"):
+        if cand.get("api_type") == "mcp" and not cand.get("_user_conn"):
+            pass  # listed models were already checked in _native_candidates
+        elif cand.get("_user_conn"):
             if await _conn_marked_down(user_id, cand["node"]):
                 continue
         else:
@@ -138,13 +194,17 @@ async def resolve_native_floating(model: str, node: str | None, user_ctx: dict, 
 async def explicit_native_request(request, body: dict, user_ctx: dict, request_id: str, session_id, *, api: str):
     """Only explicit native addresses opt the Messages and Responses facades out of template routing."""
     model = body.get("model", "")
-    if user_ctx.get("native_context_mode") not in ("raw", "enriched") or not isinstance(model, str) or "@" not in model:
+    if not isinstance(model, str) or "@" not in model:
+        return None
+    policy_set = user_ctx.get("native_context_mode") in ("raw", "enriched")
+    model_name, _, node = model.rpartition("@")
+    await mcp_model_registry.refresh()
+    if not policy_set and not _is_mcp_node(node, user_ctx):
         return None
     if _resolve_template_selection(user_ctx.get("permissions_json", "{}"), model,
                                    user_ctx.get("user_templates_json", "{}")).get("template"):
         return None
     permissions = json.loads(user_ctx.get("permissions_json") or "{}")
-    model_name, _, node = model.rpartition("@")
     endpoint = resolve_native_endpoint(model_name, node, user_ctx, permissions)
     if not endpoint:
         return JSONResponse({"error": {"code": "model_not_authorized",
@@ -216,12 +276,25 @@ async def _recheck_unknown(client, url: str, headers: dict, payload: dict, parse
 
 async def forward_native(request, body: dict, endpoint: dict, user_ctx: dict, permissions: dict,
                          request_id: str, session_id: str | None, *, api: str = "openai"):
-    mode = user_ctx["native_context_mode"]
+    # MCP model endpoints have no legacy passthrough, so a key without a native
+    # context policy uses them in "raw" mode.
+    mode = user_ctx.get("native_context_mode") or "raw"
+    if mode not in ("raw", "enriched"):
+        mode = "raw"
     user_id = user_ctx["user_id"]
     key_id = user_ctx.get("key_id", "")
     public_model = body["model"]
+    local_only = resolve_local_only(permissions, user_ctx)
+    if endpoint.get("api_type") == "mcp":
+        if not egress_allowed(endpoint, local_only):
+            return JSONResponse({"error": {"code": "local_only_violation",
+                                           "message": "local_only routing: MCP model endpoints call external models"}},
+                                status_code=403)
+        from services.pipeline.mcp_native import forward_mcp
+        return await forward_mcp(request, body, endpoint, user_ctx, permissions, request_id, session_id,
+                                 api=api, mode=mode)
     try:
-        assert_egress_allowed(endpoint["url"], resolve_local_only(permissions, user_ctx))
+        assert_egress_allowed(endpoint["url"], local_only)
     except EgressDenied as exc:
         return JSONResponse({"error": {"code": "local_only_violation", "message": str(exc)}}, status_code=403)
 

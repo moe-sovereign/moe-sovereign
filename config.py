@@ -94,6 +94,10 @@ API_TYPE_MAP = {s["name"]: s.get("api_type", "ollama") for s in INFERENCE_SERVER
 # bytes, i.e. it must cover model load + prompt prefill on slow GPUs (Maxwell/M10).
 INFERENCE_DEFAULT_TIMEOUT: float = float(os.getenv("INFERENCE_DEFAULT_TIMEOUT", "300"))
 TIMEOUT_MAP  = {s["name"]: float(s.get("timeout", INFERENCE_DEFAULT_TIMEOUT)) for s in INFERENCE_SERVERS_LIST}
+# Upper bound for the flattened prompt sent to an MCP model endpoint (agent
+# harness bridge). The CLIs receive the prompt as one argv string, which Linux
+# caps at 128 KiB; older turns are dropped first (services/pipeline/mcp_native.py).
+MCP_NATIVE_MAX_PROMPT_CHARS: int = int(os.getenv("MCP_NATIVE_MAX_PROMPT_CHARS", "100000"))
 
 
 # "N requests per <amount> <unit>" — the unit and its multiplier are both
@@ -454,6 +458,21 @@ AGENT_GRAPHRAG_MAX_CHARS  = int(os.getenv("AGENT_GRAPHRAG_MAX_CHARS", "4000"))
 AGENT_INGEST_ENABLED      = os.getenv("AGENT_INGEST_ENABLED", "false").lower() in ("1", "true", "yes")
 # API keys with native_context_mode=enriched also store finished answers, not only read.
 NATIVE_ENRICHED_WRITEBACK = os.getenv("NATIVE_ENRICHED_WRITEBACK", "true").lower() in ("1", "true", "yes")
+# What happens to answers of MCP model endpoints (CLIs that run under a vendor subscription) in enriched mode:
+#   full     stored in cache and knowledge base, may be served to later requests (default, historical behaviour)
+#   no-serve stored and marked, but never promoted to a servable cache entry
+#   off      nothing is stored
+# Every stored record carries its origin ("mcp:<server>" in the cache, "<model>@<server>" as source_model in the graph),
+# and the knowledge bundle export for federation leaves such relations out. An unknown value means no-serve.
+MCP_WRITEBACK_MODE = os.getenv("MCP_WRITEBACK_MODE", "full").strip().lower()
+if MCP_WRITEBACK_MODE not in ("full", "no-serve", "off"):
+    MCP_WRITEBACK_MODE = "no-serve"
+# Pace of calls to one MCP model server (a CLI under a vendor subscription). A subscription is sized for one person
+# working interactively, so the defaults keep a runaway agent loop from hammering it. 0 disables a limit.
+MCP_RATE_LIMIT_RPS      = float(os.getenv("MCP_RATE_LIMIT_RPS", "0.5"))       # sustained calls per second (smoothed, waits)
+MCP_RATE_LIMIT_BURST    = float(os.getenv("MCP_RATE_LIMIT_BURST", "4"))       # short burst allowed on top
+MCP_MAX_CONCURRENT      = int(os.getenv("MCP_MAX_CONCURRENT", "2"))           # simultaneous CLI turns per server
+MCP_MAX_CALLS_PER_HOUR  = int(os.getenv("MCP_MAX_CALLS_PER_HOUR", "300"))     # hard cap per server and clock hour (HTTP 429)
 # Semantic entity lookup (graph_rag/entity_index.py). Distance is cosine distance, smaller is closer.
 ENTITY_INDEX_ENABLED      = os.getenv("ENTITY_INDEX_ENABLED", "true").lower() in ("1", "true", "yes")
 ENTITY_INDEX_EMBED_URL    = os.getenv("MOE_EMBED_URL", "http://moe-embed:11434").rstrip("/")

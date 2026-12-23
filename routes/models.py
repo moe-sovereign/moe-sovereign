@@ -1,5 +1,6 @@
 """routes/models.py — GET /v1/models model-listing endpoint."""
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -23,7 +24,9 @@ from config import (
     INFERENCE_SERVERS_LIST, URL_MAP, TOKEN_MAP,
     MODES, _model_display_name,
 )
+from services import mcp_model_registry
 from services.auth import _extract_api_key, _validate_api_key
+from services.pipeline.native_proxy import mcp_connections_allowed
 from services.routing import _resolve_template_selection
 from services.templates import _read_expert_templates
 
@@ -118,22 +121,42 @@ _node_loaded_ctx_cache: dict = {}
 _NODE_LOADED_CTX_TTL = 30.0  # seconds — a reload may change the allocation
 
 
+# Failed listings are remembered too: an unreachable node must not cost a timeout per request.
+_node_listing_failed: dict = {}
+
+
+async def _node_asleep(node: str) -> bool:
+    """True when power management already knows that the node's host is not serving."""
+    from services import host_wake
+    import state as _state
+    state_name = await host_wake.node_state(getattr(_state, "redis_client", None), node)
+    return state_name in host_wake.ASLEEP_STATES
+
+
 async def _node_model_ids(node: str) -> list:
     """List the model IDs a configured node serves (60s cached)."""
     now = time.monotonic()
     cached = _node_listing_cache.get(node)
     if cached and (now - cached[0]) < _NODE_LISTING_TTL:
         return cached[1]
+    failed = _node_listing_failed.get(node)
+    if (failed and (now - failed) < _NODE_LISTING_TTL) or await _node_asleep(node):
+        raise ConnectionError(f"node '{node}' is not serving")
     base = URL_MAP[node].rstrip("/").removesuffix("/v1")
     headers = {"Authorization": f"Bearer {TOKEN_MAP.get(node, 'ollama')}"}
     api_type = {s["name"]: s.get("api_type", "ollama") for s in INFERENCE_SERVERS_LIST}.get(node, "ollama")
-    async with httpx.AsyncClient(timeout=5) as client:
-        if api_type == "ollama":
-            r = await client.get(f"{base}/api/tags", headers=headers)
-            models = [m["name"] for m in (r.json().get("models") or [])] if r.status_code == 200 else []
-        else:
-            r = await client.get(f"{base}/v1/models", headers=headers)
-            models = [m["id"] for m in (r.json().get("data") or [])] if r.status_code == 200 else []
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            if api_type == "ollama":
+                r = await client.get(f"{base}/api/tags", headers=headers)
+                models = [m["name"] for m in (r.json().get("models") or [])] if r.status_code == 200 else []
+            else:
+                r = await client.get(f"{base}/v1/models", headers=headers)
+                models = [m["id"] for m in (r.json().get("data") or [])] if r.status_code == 200 else []
+    except Exception:
+        _node_listing_failed[node] = now
+        raise
+    _node_listing_failed.pop(node, None)
     _node_listing_cache[node] = (now, models)
     return models
 
@@ -156,6 +179,8 @@ async def _node_loaded_ctx(node: str) -> dict:
     if cached and (now - cached[0]) < _NODE_LOADED_CTX_TTL:
         return cached[1]
     loaded: dict = {}
+    if await _node_asleep(node):
+        return loaded
     try:
         base = URL_MAP[node].rstrip("/").removesuffix("/v1")
         async with httpx.AsyncClient(timeout=3) as client:
@@ -173,6 +198,24 @@ async def _node_loaded_ctx(node: str) -> dict:
         logger.debug("loaded-context lookup failed for node %s: %s", node, exc)
     _node_loaded_ctx_cache[node] = (now, loaded)
     return loaded
+
+
+async def _warm_node_caches(entries: list, mcp_servers: dict) -> None:
+    """Query all granted nodes concurrently; the listing loop then reads the caches."""
+    wildcard: dict = {}
+    for entry in entries:
+        model_n, _, node = entry.partition("@")
+        if model_n and node in URL_MAP and node not in mcp_servers:
+            wildcard[node] = wildcard.get(node, False) or model_n == "*"
+
+    async def warm(node: str, listing: bool) -> None:
+        if await _node_hidden(node):
+            return
+        if listing:
+            await _node_model_ids(node)
+        await _node_loaded_ctx(node)
+
+    await asyncio.gather(*(warm(n, w) for n, w in wildcard.items()), return_exceptions=True)
 
 
 def _endpoint_allowed(allowed_endpoints: list, model_n: str, node: str) -> bool:
@@ -198,6 +241,50 @@ async def _native_model_entry(model_n: str, node: str, created: int) -> Optional
         entry["context_length"] = ctx
         entry["context_window"] = ctx
     return entry
+
+
+def _mcp_entry(model_n: str, node: str, created: int, display: str = "") -> dict:
+    return {"id": f"{model_n}@{node}", "object": "model", "owned_by": "moe-sovereign", "created": created,
+            "description": f"Via MCP {display or node}", "display_name": f"{model_n} ({display or node})"}
+
+
+def _mcp_model_entries(user_ctx: dict, perms: dict, created: int) -> list[dict]:
+    """Models of MCP model endpoints this key may use.
+
+    Admin MCP servers follow the model_endpoint grants (``*@server`` lists the
+    server's model cache, ``model@server`` lists that model); private MCP
+    connections need the ``mcp_connections`` feature or the admin role.
+    """
+    servers = mcp_model_registry.snapshot()
+    out: list[dict] = []
+    seen: set[str] = set()
+
+    def add(model_n: str, node: str, display: str = "") -> None:
+        mid = f"{model_n}@{node}"
+        if model_n and mid not in seen:
+            seen.add(mid)
+            out.append(_mcp_entry(model_n, node, created, display))
+
+    for grant in perms.get("model_endpoint") or []:
+        model_n, _, node = grant.partition("@")
+        if node not in servers:
+            continue
+        if model_n == "*":
+            for m in servers[node]["models"]:
+                add(m, node, servers[node]["display_name"])
+        else:
+            add(model_n, node, servers[node]["display_name"])
+    if mcp_connections_allowed(user_ctx, perms):
+        try:
+            conns = json.loads(user_ctx.get("user_connections_json", "{}") or "{}")
+        except ValueError:
+            conns = {}
+        for name, cfg in conns.items():
+            if (cfg or {}).get("api_type") != "mcp":
+                continue
+            for m in cfg.get("models_cache") or []:
+                add((m.get("id") if isinstance(m, dict) else str(m)).rsplit("@", 1)[0], name)
+    return out
 
 
 router = APIRouter()
@@ -262,6 +349,13 @@ async def get_model(model_id: str, raw_request: Request):
             # Explicit grants stay resolvable while the node is unreachable.
             if served or f"{model_n}@{node}" in allowed:
                 return await _native_model_entry(model_n, node, _created)
+
+    # MCP model endpoint (agent harness bridge): admin server or private connection.
+    if model_n:
+        await mcp_model_registry.refresh()
+        perms = json.loads(user_ctx.get("permissions_json", "{}") or "{}")
+        if any(e["id"] == model_id for e in _mcp_model_entries(user_ctx, perms, _created)):
+            return _mcp_entry(model_n, node, _created)
 
     return JSONResponse(status_code=404, content={"error": {
         "message": f"Model '{model_id}' not found",
@@ -384,11 +478,14 @@ async def list_models(raw_request: Request):
     native_models: list = []
     _api_type_map = {s["name"]: s.get("api_type", "ollama") for s in INFERENCE_SERVERS_LIST}
     allowed_endpoints = user_perms.get("model_endpoint")
+    await mcp_model_registry.refresh()
+    _mcp_servers = mcp_model_registry.snapshot()
     if allowed_endpoints:
         seen: set = set()
+        await _warm_node_caches(allowed_endpoints, _mcp_servers)
         for entry in allowed_endpoints:
             model_n, _, node = entry.partition("@")
-            if not model_n:
+            if not model_n or node in _mcp_servers:
                 continue
             if node and await _node_hidden(node):
                 continue
@@ -454,7 +551,13 @@ async def list_models(raw_request: Request):
         pass
     conn_models: list = []
     _seen_conn: set = existing_ids | {m["id"] for m in native_models}
+    for _mcp_m in _mcp_model_entries(user_ctx, user_perms, _model_created):
+        if _mcp_m["id"] not in _seen_conn:
+            _seen_conn.add(_mcp_m["id"])
+            conn_models.append(_mcp_m)
     for _conn_name, _conn_cfg in _user_conns_m.items():
+        if (_conn_cfg or {}).get("api_type") == "mcp":
+            continue  # listed above, subject to the mcp_connections feature
         for _cm in _conn_cfg.get("models_cache", []):
             # models_cache may contain rich dicts {id, ...} or legacy plain strings.
             # Strip any existing @node suffix so we don't produce model@node@conn double-suffixes.

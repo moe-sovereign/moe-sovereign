@@ -92,7 +92,8 @@ class NativeWriteback:
         """The final answer, or "" for tool turns and truncated or failed responses."""
         return "" if self._tools or not self._complete else "".join(self._text)
 
-    def store(self, *, chat_id: str, model: str, session_id: str, api_key_id: str) -> None:
+    def store(self, *, chat_id: str, model: str, session_id: str, api_key_id: str,
+              origin: str = "", promote: bool = True) -> None:
         answer = self.answer()
         if not answer:
             return
@@ -104,7 +105,7 @@ class NativeWriteback:
                     self.query, answer, self.scope, f"user:{self.user_id}", self.user_id, model, session_id,
                     state.redis_client, state.agent_cache_collection,
                     path="anthropic" if self.api == "anthropic" else "openai", api_key_id=api_key_id,
-                    evidence=self.evidence)
+                    evidence=self.evidence, origin=origin, promote=promote)
             finally:
                 await _record_stage(chat_id, "agent_writeback", "done")
 

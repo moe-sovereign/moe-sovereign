@@ -1000,7 +1000,7 @@ function hostCard(h, isNew) {
     </div>
     <div class="host-test-result small mt-1"></div>
     ${external ? '' : `
-    <details class="mt-2" ${h.power_mgmt_enabled ? 'open' : ''}>
+    <details class="mt-2">
       <summary class="small fw-semibold">${L.power}</summary>
       <div class="row g-2 mt-1">
         ${chk(L.power_enabled, 'power_mgmt_enabled', h.power_mgmt_enabled)}

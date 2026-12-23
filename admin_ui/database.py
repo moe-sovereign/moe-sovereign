@@ -559,6 +559,27 @@ CREATE TABLE IF NOT EXISTS host_power_events (
 );
 CREATE INDEX IF NOT EXISTS idx_host_power_events_host
     ON host_power_events(host_id, created_at DESC);
+-- ── MCP model servers ───────────────────────────────────────────────────────
+-- Admin-managed MCP endpoints that expose a text-model tool (agent harness
+-- bridge: claude_ask, codex_ask, ...). Not part of INFERENCE_SERVERS: they are
+-- not GPU hosts and are used only for explicit native model@server requests.
+-- Projected to Valkey (moe:mcp_model_servers) for the orchestrator.
+CREATE TABLE IF NOT EXISTS mcp_model_servers (
+    name                TEXT PRIMARY KEY,
+    display_name        TEXT NOT NULL DEFAULT '',
+    url                 TEXT NOT NULL,
+    token_enc           TEXT NOT NULL DEFAULT '',
+    enabled             BOOLEAN NOT NULL DEFAULT TRUE,
+    mcp_harness         TEXT NOT NULL DEFAULT '',
+    mcp_ask_tool        TEXT NOT NULL DEFAULT '',
+    mcp_models_tool     TEXT NOT NULL DEFAULT '',
+    timeout_s           INTEGER NOT NULL DEFAULT 600,
+    models_cache        TEXT NOT NULL DEFAULT '[]',
+    last_probe_at       TEXT NOT NULL DEFAULT '',
+    last_probe_error    TEXT NOT NULL DEFAULT '',
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL
+);
 """
 
 
@@ -1960,6 +1981,125 @@ async def update_connection_rate_limit(conn_id: str, user_id: str, rate_limit_co
     return await get_user_connection(conn_id, user_id)
 
 
+# ─── MCP model servers (admin) ────────────────────────────────────────────────
+
+MCP_SERVERS_REDIS_KEY = "moe:mcp_model_servers"
+MCP_CONNECTIONS_FEATURE = "mcp_connections"
+# A harness turn (agent CLI) is slower than a plain completion; the bridge caps runs at 3600 s.
+MCP_CONNECTION_TIMEOUT_S = 600
+_MCP_SERVER_FIELDS = ("display_name", "url", "enabled", "mcp_harness", "mcp_ask_tool", "mcp_models_tool", "timeout_s")
+
+
+async def list_mcp_model_servers() -> list:
+    """All MCP model servers; token_enc is returned and must be stripped by callers."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT * FROM mcp_model_servers ORDER BY name")
+            return await cur.fetchall()
+
+
+async def get_mcp_model_server(name: str) -> Optional[dict]:
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT * FROM mcp_model_servers WHERE name=%s", (name,))
+            return await cur.fetchone()
+
+
+async def create_mcp_model_server(name: str, fields: dict, token_plain: str) -> dict:
+    now = datetime.now(timezone.utc).isoformat()
+    values = [fields[f] for f in _MCP_SERVER_FIELDS]
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            try:
+                await cur.execute(
+                    "INSERT INTO mcp_model_servers (name, " + ", ".join(_MCP_SERVER_FIELDS)
+                    + ", token_enc, created_at, updated_at) VALUES (%s, "
+                    + ", ".join(["%s"] * len(_MCP_SERVER_FIELDS)) + ", %s, %s, %s)",
+                    (name, *values, encrypt_api_key(token_plain) if token_plain else "", now, now),
+                )
+            except psycopg.errors.UniqueViolation:
+                raise ValueError(f"MCP model server '{name}' already exists")
+    return await get_mcp_model_server(name)
+
+
+async def update_mcp_model_server(name: str, fields: dict, token_plain: Optional[str] = None) -> Optional[dict]:
+    """Update all editable fields; token_plain=None keeps the stored token, "" clears it."""
+    now = datetime.now(timezone.utc).isoformat()
+    assignments = ", ".join(f"{f}=%s" for f in _MCP_SERVER_FIELDS)
+    params: list = [fields[f] for f in _MCP_SERVER_FIELDS]
+    if token_plain is not None:
+        assignments += ", token_enc=%s"
+        params.append(encrypt_api_key(token_plain) if token_plain else "")
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(f"UPDATE mcp_model_servers SET {assignments}, updated_at=%s WHERE name=%s",
+                              (*params, now, name))
+            if cur.rowcount == 0:
+                return None
+    return await get_mcp_model_server(name)
+
+
+async def delete_mcp_model_server(name: str) -> bool:
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("DELETE FROM mcp_model_servers WHERE name=%s", (name,))
+            return cur.rowcount > 0
+
+
+async def revoke_model_endpoints_for_node_all_users(node_name: str) -> list:
+    """Delete every model_endpoint grant '<model>@<node_name>' (exact name). Returns affected user IDs."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "DELETE FROM permissions WHERE resource_type='model_endpoint' AND resource_id LIKE %s "
+                "RETURNING user_id",
+                ("%@" + node_name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"),),
+            )
+            rows = await cur.fetchall()
+    return sorted({r["user_id"] for r in rows})
+
+
+async def store_mcp_probe(name: str, models: Optional[list], error: str) -> None:
+    """Persist a probe result. models=None keeps the previous cache (failed probe)."""
+    now = datetime.now(timezone.utc).isoformat()
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            if models is None:
+                await cur.execute("UPDATE mcp_model_servers SET last_probe_at=%s, last_probe_error=%s WHERE name=%s",
+                                  (now, error[:300], name))
+            else:
+                await cur.execute(
+                    "UPDATE mcp_model_servers SET models_cache=%s, last_probe_at=%s, last_probe_error='' WHERE name=%s",
+                    (json.dumps(models), now, name))
+
+
+async def sync_mcp_model_servers_to_redis() -> bool:
+    """Project enabled MCP model servers (with decrypted tokens) to Valkey for the orchestrator."""
+    projection = {}
+    for s in await list_mcp_model_servers():
+        if not s.get("enabled", True):
+            continue
+        try:
+            models = [m.get("id") if isinstance(m, dict) else m for m in json.loads(s.get("models_cache") or "[]")]
+        except (json.JSONDecodeError, TypeError):
+            models = []
+        projection[s["name"]] = {
+            "url": s["url"], "token": decrypt_api_key(s.get("token_enc", "")) if s.get("token_enc") else "",
+            "display_name": s.get("display_name") or s["name"], "enabled": True,
+            "mcp_harness": s.get("mcp_harness", ""), "mcp_ask_tool": s.get("mcp_ask_tool", ""),
+            "mcp_models_tool": s.get("mcp_models_tool", ""), "timeout": s.get("timeout_s") or 600,
+            "models": [m for m in models if isinstance(m, str) and m],
+        }
+    r = await _get_redis()
+    if not r:
+        return False
+    try:
+        await r.set(MCP_SERVERS_REDIS_KEY, json.dumps(projection))
+        return True
+    finally:
+        await r.aclose()
+
+
 # ─── Valkey Sync ──────────────────────────────────────────────────────────────
 
 async def _get_redis():
@@ -2041,7 +2181,14 @@ async def sync_user_to_redis(user_id: str) -> None:
     # User-eigene API-Verbindungen cachen (mit entschlüsseltem Key für Orchestrator)
     user_conns_raw = await list_user_connections(user_id)
     user_conns_map = {}
+    # Private MCP model connections run a host CLI under a subscription: they are
+    # projected only while the owner still holds the admin role or the
+    # mcp_connections feature (the orchestrator re-checks per request).
+    mcp_allowed = bool(user.get("is_admin") or user.get("role") == "admin"
+                       or MCP_CONNECTIONS_FEATURE in perms.get("feature", []))
     for c in user_conns_raw:
+        if c.get("api_type") == "mcp" and not mcp_allowed:
+            continue
         if c.get("is_active", True):
             try:
                 rate_limit_config = json.loads(c.get("rate_limit_config") or "{}")
@@ -2055,6 +2202,8 @@ async def sync_user_to_redis(user_id: str) -> None:
                 "models_cache":      json.loads(c.get("models_cache", "[]")),
                 "rate_limit_config": rate_limit_config,
             }
+            if c.get("api_type") == "mcp":
+                user_conns_map[c["name"]]["timeout"] = MCP_CONNECTION_TIMEOUT_S
     user_connections_json = json.dumps(user_conns_map)
 
     r = await _get_redis()

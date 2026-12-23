@@ -64,6 +64,7 @@ PROM_CHROMA_DOCS          = Gauge('moe_chroma_documents_total',          'Entrie
 PROM_CHROMA_KNOWLEDGE_DOCS = Gauge('moe_chroma_knowledge_docs_total',    'Chunks in the ChromaDB knowledge corpora (moe_knowledge_corpora)')
 PROM_GRAPH_ENTITIES       = Gauge('moe_graph_entities_total',            'Entities in Neo4j')
 PROM_GRAPH_RELATIONS      = Gauge('moe_graph_relations_total',           'Relations in Neo4j')
+PROM_GRAPHRAG_ENABLED     = Gauge('moe_graphrag_enabled',                '1 = GraphRAG/Neo4j connected, 0 = disabled (Neo4j unreachable or not configured)')
 PROM_GRAPH_DENSITY        = Gauge('moe_graph_density_ratio',             'Relations per entity (graph connectivity measure)')
 PROM_SYNTHESIS_NODES      = Gauge('moe_graph_synthesis_nodes_total',     'Synthesis-Nodes in Neo4j (:Synthesis)')
 PROM_FLAGGED_RELS         = Gauge('moe_graph_flagged_relations_total',   'Flagged relations in Neo4j (r.flagged=true)')

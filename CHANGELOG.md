@@ -5,6 +5,53 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [Unreleased] - 2026-12-23
+
+### Added
+
+- **MCP model endpoints (agent harness bridge).** Admin-managed MCP model servers (PostgreSQL `mcp_model_servers`,
+  Valkey projection `moe:mcp_model_servers`) and private MCP user connections (feature `mcp_connections`) expose the models of
+  a harness CLI as native `model@server` IDs, for example `claude-sonnet-5-5@mcp-claude-agent`. Requests are flattened
+  into one bounded prompt, optionally enriched with knowledge and written back, and answered in OpenAI, Anthropic or
+  Responses format. MCP endpoints never satisfy `local_only`. Phase 1: text only, client tools are not relayed.
+  Documented in `docs/system/mcp-harness-models.md`.
+- **MCP model calls appear in Live Monitoring.** They are registered like API requests: active in MoE Admin and in the
+  user portal, then in the process history (`moe_mode` `native_raw` / `native_enriched`, `backend_host` = server name).
+- **Disclaimer for subscription models.** README and `docs/system/mcp-harness-models.md` now state that routing
+  requests through subscriptions (Anthropic, Google, OpenAI, xAI, GitHub Copilot, Z.ai, Kimi, Qwen, Cursor / Grok Build)
+  can violate the vendors' terms, summarise what the terms say (read on 2026-12-23, with sources; xAI and the Alibaba
+  Coding Plan could not be verified), point out that cache and knowledge-base write-back stores and re-serves vendor
+  output, and list recommended practice. Not legal advice.
+- **Provenance and write-back mode for MCP answers.** Cache entries written from an MCP model answer carry
+  `origin=mcp:<server>`, graph edges `source_model=<model>@<server>`. New setting `MCP_WRITEBACK_MODE`
+  (`full` default, `no-serve`, `off`) controls whether such answers are stored and whether they may be served from the
+  cache later. `export_knowledge_bundle` (federation, community bundle) leaves MCP-derived relations and syntheses out
+  (`exclude_mcp`, default on; `scripts/moe_knowledge_bundle.py` backups keep them), and
+  `export_distillation_dataset.py` skips records of MCP models. Existing entries written before this change carry no
+  marker.
+- **Limits per MCP model server.** `MCP_RATE_LIMIT_RPS` (0.5), `MCP_RATE_LIMIT_BURST` (4), `MCP_MAX_CONCURRENT` (2) and
+  `MCP_MAX_CALLS_PER_HOUR` (300, HTTP 429 with `Retry-After`) keep subscription CLIs at the pace of one person; `0`
+  disables a limit. The admin server page shows a notice about vendor terms, and granting `*@mcp-…` to a user asks for
+  confirmation.
+- **AI research on subscription terms.** New page `docs/system/mcp-subscription-terms-research.md` (captured 2026-12-23,
+  not legal advice): findings per vendor, limits of the research, dated sources. Linked from the README disclaimer, the
+  MCP model endpoints page and the notice on the admin server page.
+- **Power management starts collapsed.** The section under Configuration in MoE Admin is closed by default.
+
+### Fixed
+
+- **GraphRAG stayed off after a failed start.** If Neo4j was unreachable when the orchestrator started, GraphRAG was
+  disabled until the next restart. A background task now retries every 60 s and closes the driver of each failed
+  attempt. New gauge `moe_graphrag_enabled`; the monitoring tiles show "–" instead of zero while it is off.
+- **`/v1/models` took about 35 s.** Nodes were queried one after another and failures were not remembered, so each
+  call waited for about 15 unreachable or sleeping nodes. Listings are now fetched in parallel, failed or sleeping
+  nodes are skipped and remembered for 60 s. Measured on the same installation afterwards: 0.2 to 0.4 s.
+- **Live Monitoring history table.** One history entry with a 20 000-character model name stretched the model column
+  to about 150 000 px. The cell is now limited to 17 rem with the full value as tooltip, dates may wrap and the action
+  column stays visible. The backend host is also shown for `native_raw` / `native_enriched` requests (before only for
+  the exact mode `native`), without repeating a host that is already part of the model name.
+  Not fixed: the orchestrator still accepts model names of any length.
+
 ## [Unreleased] - 2026-12-20
 
 ### Added

@@ -29,6 +29,7 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
 import database as db
+import mcp_model_client
 from debate_analysis_policy import (
     validate_debate_analysis_policy as _validate_debate_analysis_policy,
 )
@@ -457,6 +458,11 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(_sync_authentik_redirect_uris(read_env()))
     # Clean stale model_endpoint permissions on startup (non-blocking)
     asyncio.create_task(_startup_permission_cleanup())
+    # Re-project MCP model servers: Valkey is a cache, PostgreSQL the authority.
+    try:
+        await db.sync_mcp_model_servers_to_redis()
+    except Exception as exc:
+        logger.warning("MCP model server projection failed: %s", exc)
     # Daily retention cleanup for conversation audit logs
     asyncio.create_task(_daily_conversation_log_cleanup_loop())
     # Periodic GPU VRAM history sampling (per-instance cumulative usage over time)
@@ -480,10 +486,21 @@ async def _daily_conversation_log_cleanup_loop() -> None:
         await asyncio.sleep(86400)
 
 
+async def _active_endpoint_names() -> list:
+    """Names model_endpoint grants may reference: inference servers and MCP model servers."""
+    names = [s.get("name", "") for s in _get_inference_servers() if s.get("name")]
+    try:
+        names += [s["name"] for s in await db.list_mcp_model_servers()]
+    except Exception as exc:  # never treat MCP grants as stale because the lookup failed
+        logger.warning("MCP model server lookup failed: %s", exc)
+        raise
+    return names
+
+
 async def _startup_permission_cleanup() -> None:
     """Remove model_endpoint permissions that reference servers no longer in the config."""
     try:
-        active_names = [s.get("name", "") for s in _get_inference_servers() if s.get("name")]
+        active_names = await _active_endpoint_names()
         result = await db.cleanup_stale_model_endpoint_permissions(active_names, dry_run=False)
         if result["deleted"]:
             logger.info(
@@ -3174,6 +3191,18 @@ async def _fetch_available_llms() -> list[str]:
                         results.add(f"{m}@{srv['name']}")
             except Exception:
                 pass
+    # MCP model servers: cached model list plus a "*@server" wildcard (pinned requests
+    # may name any model the harness accepts). No live call — CLI listings are slow.
+    try:
+        for srv in await db.list_mcp_model_servers():
+            if not srv.get("enabled", True):
+                continue
+            results.add(f"*@{srv['name']}")
+            for m in _safe_json(srv.get("models_cache", "[]"), []):
+                if isinstance(m, str) and m:
+                    results.add(f"{m}@{srv['name']}")
+    except Exception as exc:
+        logger.warning("MCP model servers not listed for permissions: %s", exc)
     # Fallback: include all known model@server grants from the database
     granted = await db.get_all_granted_model_endpoints()
     for ep in granted:
@@ -3288,6 +3317,7 @@ async def api_monitoring(request: Request, _=Depends(require_login)):
         _prom_query(f'histogram_quantile(0.50, rate(moe_thompson_sample_bucket[1h]))'),  # 27
         _prom_query('moe_ontology_gaps_eligible_total'),  # 28
         _prom_query('moe_chroma_knowledge_docs_total'),  # 29
+        _prom_query('moe_graphrag_enabled'),  # 30
     )
 
     def _extract_vec(data: dict) -> list:
@@ -3324,6 +3354,8 @@ async def api_monitoring(request: Request, _=Depends(require_login)):
             "planner_patterns":    _scalar(results[17]),
             "ontology_gaps":       _scalar(results[18]),
             "ontology_gaps_eligible": _scalar(results[28]),
+            # None = Orchestrator exportiert die Metrik nicht (aelterer Stand)
+            "graphrag_enabled":    (float(results[30]["result"][0]["value"][1]) if results[30].get("result") else None),
         },
         "self_eval_buckets":    _extract_vec(results[19]),
         "feedback_buckets":     _extract_vec(results[20]),
@@ -3359,6 +3391,114 @@ async def servers_page(request: Request, _=Depends(require_login)):
         "csrf_token":        get_csrf_token(request),
         "inference_servers": _get_inference_servers(),
     })
+
+
+# ─── MCP model servers (agent harness bridges) ───────────────────────────────
+# Global MCP endpoints that expose a text-model tool. Access per user/key is
+# granted with model_endpoint permissions ("*@<name>" or "<model>@<name>").
+
+_MCP_NAME_RE = r"[a-zA-Z0-9_-]{1,40}"
+_MCP_TOOL_RE = r"[a-zA-Z0-9_.-]{0,64}"
+
+
+def _mcp_server_safe(s: dict) -> dict:
+    entry = {k: v for k, v in s.items() if k != "token_enc"}
+    entry["has_token"] = bool(s.get("token_enc"))
+    entry["models_cache"] = _safe_json(s.get("models_cache", "[]"), [])
+    return entry
+
+
+def _mcp_server_fields(body: dict, name: str) -> dict:
+    url = (body.get("url") or "").strip().rstrip("/")
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="url must be an http(s) Streamable-HTTP MCP URL")
+    if name in URL_MAP_NAMES():
+        raise HTTPException(status_code=409, detail="name collides with an inference server")
+    fields = {
+        "display_name": (body.get("display_name") or name).strip()[:80],
+        "url": url,
+        "enabled": bool(body.get("enabled", True)),
+        "mcp_harness": (body.get("mcp_harness") or "").strip(),
+        "mcp_ask_tool": (body.get("mcp_ask_tool") or "").strip(),
+        "mcp_models_tool": (body.get("mcp_models_tool") or "").strip(),
+    }
+    for key in ("mcp_harness", "mcp_ask_tool", "mcp_models_tool"):
+        if not _re.fullmatch(_MCP_TOOL_RE, fields[key]):
+            raise HTTPException(status_code=400, detail=f"invalid {key}")
+    try:
+        fields["timeout_s"] = max(30, min(int(body.get("timeout_s") or 600), 3600))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="timeout_s must be an integer")
+    return fields
+
+
+def URL_MAP_NAMES() -> set:
+    return {s.get("name") for s in _get_inference_servers() if s.get("name")}
+
+
+async def _refresh_mcp_server(name: str) -> dict:
+    """Probe one server, persist the model cache and re-project to Valkey."""
+    srv = await db.get_mcp_model_server(name)
+    if not srv:
+        raise HTTPException(status_code=404, detail="MCP model server not found")
+    token = db.decrypt_api_key(srv["token_enc"]) if srv.get("token_enc") else ""
+    result = await _probe_mcp_models(srv["url"], token, {k: srv.get(k, "") for k in
+                                                         ("mcp_harness", "mcp_ask_tool", "mcp_models_tool")})
+    await db.store_mcp_probe(name, [m["id"] for m in result["models"]] if result["ok"] else None,
+                             result.get("error", ""))
+    await db.sync_mcp_model_servers_to_redis()
+    return result
+
+
+@app.get("/api/mcp-model-servers", dependencies=[Depends(require_login)])
+async def api_list_mcp_model_servers():
+    return [_mcp_server_safe(s) for s in await db.list_mcp_model_servers()]
+
+
+@app.post("/api/mcp-model-servers", dependencies=[Depends(require_login)])
+async def api_create_mcp_model_server(request: Request):
+    body = await request.json()
+    name = (body.get("name") or "").strip()
+    if not _re.fullmatch(_MCP_NAME_RE, name):
+        raise HTTPException(status_code=400, detail="name must be 1-40 chars: letters, digits, _ or -")
+    fields = _mcp_server_fields(body, name)
+    try:
+        await db.create_mcp_model_server(name, fields, (body.get("token") or "").strip())
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    audit_log.info("mcp-model-server created name=%s", name)
+    probe = await _refresh_mcp_server(name)
+    return {"ok": True, "server": _mcp_server_safe(await db.get_mcp_model_server(name)), "probe": probe}
+
+
+@app.put("/api/mcp-model-servers/{name}", dependencies=[Depends(require_login)])
+async def api_update_mcp_model_server(name: str, request: Request):
+    body = await request.json()
+    fields = _mcp_server_fields(body, name)
+    token = body.get("token")  # absent/None keeps, "" clears
+    srv = await db.update_mcp_model_server(name, fields, token.strip() if isinstance(token, str) else None)
+    if not srv:
+        raise HTTPException(status_code=404, detail="MCP model server not found")
+    audit_log.info("mcp-model-server updated name=%s", name)
+    probe = await _refresh_mcp_server(name)
+    return {"ok": True, "server": _mcp_server_safe(await db.get_mcp_model_server(name)), "probe": probe}
+
+
+@app.post("/api/mcp-model-servers/{name}/refresh", dependencies=[Depends(require_login)])
+async def api_refresh_mcp_model_server(name: str):
+    return await _refresh_mcp_server(name)
+
+
+@app.delete("/api/mcp-model-servers/{name}", dependencies=[Depends(require_login)])
+async def api_delete_mcp_model_server(name: str):
+    if not await db.delete_mcp_model_server(name):
+        raise HTTPException(status_code=404, detail="MCP model server not found")
+    revoked = await db.revoke_model_endpoints_for_node_all_users(name)
+    await db.sync_mcp_model_servers_to_redis()
+    for uid in revoked:
+        await db.sync_user_to_redis(uid)
+    audit_log.info("mcp-model-server deleted name=%s revoked_users=%d", name, len(revoked))
+    return {"ok": True, "revoked_users": len(revoked)}
 
 
 # ─── Host inventory API (hosts, instances, power) ────────────────────────────
@@ -4060,7 +4200,7 @@ async def api_maintenance_prometheus_reload():
 @app.get("/api/maintenance/permissions/scan", dependencies=[Depends(require_login)])
 async def api_maintenance_permissions_scan():
     """Return stale model_endpoint permissions (server no longer configured)."""
-    active_names = [s.get("name", "") for s in _get_inference_servers() if s.get("name")]
+    active_names = await _active_endpoint_names()
     return await db.scan_stale_model_endpoint_permissions(active_names)
 
 
@@ -4073,7 +4213,7 @@ async def api_maintenance_permissions_cleanup(request: Request):
         dry_run = bool(body.get("dry_run", False))
     except Exception:
         pass
-    active_names = [s.get("name", "") for s in _get_inference_servers() if s.get("name")]
+    active_names = await _active_endpoint_names()
     return await db.cleanup_stale_model_endpoint_permissions(active_names, dry_run=dry_run)
 
 
@@ -6257,6 +6397,7 @@ async def api_resources():
 
     feature_items = [
         {"id": "connections", "name": "API Connections (own)"},
+        {"id": "mcp_connections", "name": "MCP Model Connections (own, agent harness)"},
         {"id": "templates",   "name": "Expert Templates (own)"},
         {"id": "cc_profiles", "name": "CC Profiles (own)"},
     ]
@@ -8265,6 +8406,28 @@ async def _require_connections_access(user_id: str) -> dict:
     return user
 
 
+_CONNECTION_TYPES = ("openai", "ollama", "anthropic", "mcp")
+
+
+async def _has_mcp_connection_right(user_id: str) -> bool:
+    """Private MCP model connections need the admin role or the 'mcp_connections' feature."""
+    user  = await db.get_user(user_id)
+    perms = await db.get_permissions_map(user_id)
+    return bool(user and (user.get("is_admin") or user.get("role") == "admin")) \
+        or db.MCP_CONNECTIONS_FEATURE in perms.get("feature", [])
+
+
+async def _validate_connection_type(user_id: str, api_type: str, url: str) -> None:
+    if api_type not in _CONNECTION_TYPES:
+        raise HTTPException(status_code=400, detail="api_type must be one of: " + ", ".join(_CONNECTION_TYPES))
+    if api_type != "mcp":
+        return
+    if not await _has_mcp_connection_right(user_id):
+        raise HTTPException(status_code=403, detail="Feature 'mcp_connections' required for MCP connections")
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="MCP connections need an http(s) Streamable-HTTP URL")
+
+
 @app.get("/user/connections", response_class=HTMLResponse)
 async def user_connections_page(request: Request, user_id: str = Depends(require_user_login)):
     await _require_connections_access(user_id)
@@ -8284,6 +8447,7 @@ async def user_connections_page(request: Request, user_id: str = Depends(require
         "page":               "connections",
         "user":               user,
         "can_create_templates": True,
+        "can_mcp_connections": await _has_mcp_connection_right(user_id),
         "connections":        safe_conns,
         "csrf_token":         get_csrf_token(request),
     })
@@ -8321,8 +8485,7 @@ async def user_api_create_connection(request: Request, user_id: str = Depends(re
         raise HTTPException(status_code=400, detail="name and url are required")
     if not _re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", name):
         raise HTTPException(status_code=400, detail="name must be 1-32 chars: letters, digits, _ or -")
-    if api_type not in ("openai", "ollama", "anthropic"):
-        raise HTTPException(status_code=400, detail="api_type must be 'openai', 'ollama' or 'anthropic'")
+    await _validate_connection_type(user_id, api_type, url)
 
     try:
         conn = await db.create_user_connection(user_id, name, display_name, url, api_type, api_key)
@@ -8347,8 +8510,12 @@ async def user_api_update_connection(
 
     if not url:
         raise HTTPException(status_code=400, detail="url is required")
-    if api_type not in ("openai", "ollama", "anthropic"):
-        raise HTTPException(status_code=400, detail="api_type must be 'openai', 'ollama' or 'anthropic'")
+    existing = await db.get_user_connection(conn_id, user_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Connection not found")
+    # Changing an existing MCP connection also needs the right (e.g. after revocation).
+    await _validate_connection_type(user_id, "mcp" if existing.get("api_type") == "mcp" else api_type, url)
+    await _validate_connection_type(user_id, api_type, url)
 
     conn = await db.update_user_connection(conn_id, user_id, display_name, url, api_type,
                                            api_key_plain=api_key_plain)
@@ -8517,6 +8684,23 @@ async def api_available_llms_rich(user_id: str = Depends(require_user_login)):
     return result
 
 
+async def _probe_mcp_models(url: str, token: str, cfg: Optional[dict] = None) -> dict:
+    """Discover the ask/model tools of an MCP model endpoint and list its models.
+
+    Model listings of agent CLIs can take a few seconds (e.g. `agy models`).
+    The tool output is untrusted: only validated model IDs are kept.
+    """
+    try:
+        contract, models = await mcp_model_client.discover(url, token, cfg=cfg or {}, timeout=60.0)
+    except mcp_model_client.McpModelError as exc:
+        return {"ok": False, "error": str(exc)[:200], "error_code": exc.code, "models": []}
+    except Exception as exc:  # noqa: BLE001 - shown to the operator, never raised
+        return {"ok": False, "error": type(exc).__name__, "models": []}
+    return {"ok": True, "status_code": 200, "ask_tool": contract.ask_tool, "harness": contract.harness,
+            "models": [{"id": m["id"], "context_window": None, "param_size": None, "families": [],
+                        "size_gb": None, "tags": []} for m in models]}
+
+
 async def _probe_connection(conn: dict) -> dict:
     """Test connectivity and fetch model list with metadata from a user API connection.
 
@@ -8528,6 +8712,8 @@ async def _probe_connection(conn: dict) -> dict:
     api_type = conn.get("api_type", "openai")
     base_url = conn["url"].rstrip("/")
     headers  = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    if api_type == "mcp":
+        return await _probe_mcp_models(base_url, api_key)
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
             if api_type == "ollama":
@@ -8878,6 +9064,8 @@ async def api_endpoint_monitoring_test_free_models(request: Request, _=Depends(r
         conns = [c for c in conns if c.get("is_active")]
     runs = []
     for c in conns:
+        if c.get("api_type") == "mcp":
+            continue  # subscription-backed harness: no free models, no chat URL
         models_cache = _safe_json(c.get("models_cache", "[]"), [])
         free, skipped = endpoint_monitor.select_free_models(models_cache)
         if not free:
@@ -8907,6 +9095,8 @@ async def api_endpoint_monitoring_test_rate_limit(request: Request, _=Depends(re
     conn = await db.admin_get_user_connection(conn_id)
     if not conn:
         raise HTTPException(status_code=404, detail="Connection not found")
+    if conn.get("api_type") == "mcp":
+        raise HTTPException(status_code=400, detail="Rate-limit tests are not available for MCP connections")
     config = _safe_json(conn.get("rate_limit_config") or "{}", {})
     models_cache = _safe_json(conn.get("models_cache", "[]"), [])
     free, _skipped = endpoint_monitor.select_free_models(models_cache)

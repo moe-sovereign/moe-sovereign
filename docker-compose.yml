@@ -599,6 +599,9 @@ services:
       - ALL
     cap_add:
       - DAC_OVERRIDE  # required: write to host-mounted .env (owned by host user, not container root)
+    extra_hosts:
+      # probe MCP model servers on the Docker host (agent harness bridge)
+      - "host.docker.internal:host-gateway"
     env_file:
       - .env
     environment:

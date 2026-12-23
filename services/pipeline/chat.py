@@ -1893,7 +1893,9 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
         _native_endpoint = await resolve_native_floating(
             _req_model_base, _req_node_hint, user_ctx, user_perms, user_id=user_id
         )
-        if user_ctx.get("native_context_mode") in ("raw", "enriched"):
+        # MCP model endpoints only exist on the native proxy path (no legacy passthrough).
+        if user_ctx.get("native_context_mode") in ("raw", "enriched") or (
+                _native_endpoint and _native_endpoint.get("api_type") == "mcp"):
             if _native_endpoint:
                 return await forward_native(raw_request, await raw_request.json(), _native_endpoint, user_ctx,
                                             user_perms, chat_id, session_id)
