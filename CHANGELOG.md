@@ -36,6 +36,10 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **AI research on subscription terms.** New page `docs/system/mcp-subscription-terms-research.md` (captured 2026-12-23,
   not legal advice): findings per vendor, limits of the research, dated sources. Linked from the README disclaimer, the
   MCP model endpoints page and the notice on the admin server page.
+- **Copilot and OpenCode free models in the harness bridge.** `/copilot/mcp` and `/opencode/mcp`, registered as
+  `mcp-copilot-agent` and `mcp-opencode-agent`. OpenCode accepts only free models and by default only those whose provider
+  documents "not used for training" (`HARNESS_OPENCODE_MODELS` widens that, with `data_handling` reported per model);
+  Copilot calls use one premium request each and offer the model no tools in read-only mode.
 - **Harness bridge as part of the stack.** New compose service `harness-bridge` (profile `harness`, `services/harness_bridge/`):
   the official agent CLIs (Claude Code, Codex, Grok Build, Antigravity) headless behind an MCP HTTP server, as a container
   without credentials in the image and without a host port. Log in once per CLI with `scripts/harness-login.sh`; the logins

@@ -15,10 +15,10 @@ through MoE Sovereign.
 
 ## Purpose
 
-Agent CLIs such as Claude Code, Codex, Grok Build and Google Antigravity use
+Agent CLIs such as Claude Code, Codex, Grok Build, Google Antigravity, GitHub Copilot and OpenCode use
 their own subscription login. The *harness bridge* (`harness-mcp`, outside
 this repository) exposes each CLI as an MCP server with one text tool
-(`claude_ask`, `codex_ask`, `grok_ask`, `agy_ask`). MoE Sovereign can register
+(`claude_ask`, `codex_ask`, `grok_ask`, `agy_ask`, `copilot_ask`, `opencode_ask`). MoE Sovereign can register
 such an MCP server and offer its models as native `model@server` IDs, for
 example `claude-sonnet-5-5@mcp-claude-agent`.
 

@@ -11,7 +11,9 @@ ROOT = Path(__file__).resolve().parent.parent
 for sub in ("services/harness_bridge", "admin_ui"):
     path = str(ROOT / sub)
     if path not in sys.path:
-        sys.path.insert(0, path)
+        # Append, never prepend: admin_ui/statistics.py would otherwise shadow the standard library for every
+        # test module collected afterwards.
+        sys.path.append(path)
 
 import harnesses  # noqa: E402
 import harness_bridge_seed as seed  # noqa: E402
@@ -118,18 +120,20 @@ def run(coro):
     return asyncio.run(coro)
 
 
-def test_all_four_servers_are_created_with_the_bridge_url():
+def test_all_servers_are_created_with_the_bridge_url():
     db = FakeDB()
     created = run(seed.seed_harness_servers(db, ENV))
-    assert created == ["mcp-claude-agent", "mcp-codex-agent", "mcp-grok-agent", "mcp-agy-agent"]
+    assert created == ["mcp-claude-agent", "mcp-codex-agent", "mcp-grok-agent", "mcp-agy-agent",
+                       "mcp-copilot-agent", "mcp-opencode-agent"]
     assert db.created[0] == ("mcp-claude-agent", "http://harness-bridge:8792/claude/mcp", TOKEN)
     assert db.synced == 1
 
 
 def test_existing_servers_are_never_modified():
     db = FakeDB(existing=["mcp-claude-agent", "mcp-grok-agent"])
-    assert run(seed.seed_harness_servers(db, ENV)) == ["mcp-codex-agent", "mcp-agy-agent"]
-    assert {c[0] for c in db.created} == {"mcp-codex-agent", "mcp-agy-agent"}
+    assert run(seed.seed_harness_servers(db, ENV)) == [
+        "mcp-codex-agent", "mcp-agy-agent", "mcp-copilot-agent", "mcp-opencode-agent"]
+    assert {c[0] for c in db.created} == {"mcp-codex-agent", "mcp-agy-agent", "mcp-copilot-agent", "mcp-opencode-agent"}
 
 
 @pytest.mark.parametrize("env", [
@@ -146,3 +150,66 @@ def test_a_database_failure_does_not_break_startup():
         async def create_mcp_model_server(self, *a):
             raise RuntimeError("db down")
     assert run(seed.seed_harness_servers(Broken(), ENV)) == []
+
+
+def test_copilot_parser_takes_the_final_message_and_reports_usage():
+    out = "\n".join([
+        '{"type":"session.start","data":{}}',
+        '{"type":"assistant.message","data":{"content":"","toolRequests":[{"name":"x"}],"model":"m"}}',
+        '{"type":"assistant.message","data":{"content":"bereit","toolRequests":[],"model":"claude-sonnet-5.5"}}',
+        '{"type":"result","sessionId":"s-1","exitCode":0,"usage":{"premiumRequests":1}}',
+    ])
+    parsed = harnesses._parse_copilot(out, {})
+    assert parsed["result"] == "bereit" and parsed["session_id"] == "s-1"
+    assert parsed["usage"]["premiumRequests"] == 1 and parsed["resolved_model"] == "claude-sonnet-5.5"
+
+
+def test_copilot_read_only_offers_no_tools_and_write_mode_allows_them():
+    cmd, _ = harnesses._copilot_cmd("hi", "auto", "read-only", "", 0, "/w", "", {})
+    assert cmd[cmd.index("--available-tools") + 1] == "" and "--allow-all-tools" not in cmd
+    cmd, _ = harnesses._copilot_cmd("hi", "", "workspace-write", "", 0, "/w", "", {})
+    assert "--allow-all-tools" in cmd
+
+
+def test_opencode_parser_joins_text_and_reads_cost():
+    out = "\n".join([
+        '{"type":"step_start","sessionID":"ses_1","part":{}}',
+        '{"type":"text","sessionID":"ses_1","part":{"text":"be"}}',
+        '{"type":"text","sessionID":"ses_1","part":{"text":"reit"}}',
+        '{"type":"step_finish","sessionID":"ses_1","part":{"cost":0,"tokens":{"input":5}}}',
+    ])
+    parsed = harnesses._parse_opencode(out, {})
+    assert parsed["result"] == "bereit" and parsed["session_id"] == "ses_1" and parsed["cost_usd"] == 0
+
+
+def test_opencode_prompt_cannot_be_taken_for_an_option():
+    cmd, _ = harnesses._opencode_cmd("--help", "muse-ember-1.1-free", "read-only", "", 0, "/w", "", {})
+    assert cmd[-2:] == ["--", "--help"] and "opencode/muse-ember-1.1-free" in cmd
+
+
+def test_opencode_default_offers_only_free_models_documented_as_not_trained_on(monkeypatch):
+    monkeypatch.delenv("HARNESS_OPENCODE_MODELS", raising=False)
+    assert harnesses.opencode_allowed("muse-ember-1.1-free")[0]
+    assert harnesses.opencode_allowed("opencode/subq-savant-1.4-free")[0]
+    for blocked in ("big-pickle", "iceman-free", "nemotron-3.5-lightning-free", "claude-opus-4-1", "", "gpt-5.2-codex"):
+        assert not harnesses.opencode_allowed(blocked)[0], blocked
+
+
+def test_opencode_never_accepts_a_paid_model_even_when_listed(monkeypatch):
+    monkeypatch.setenv("HARNESS_OPENCODE_MODELS", "claude-opus-4-1,big-pickle")
+    assert not harnesses.opencode_allowed("claude-opus-4-1")[0]
+    assert harnesses.opencode_allowed("big-pickle")[0]
+    monkeypatch.setenv("HARNESS_OPENCODE_MODELS", "all-free")
+    assert harnesses.opencode_allowed("hy4-flash-free")[0] and not harnesses.opencode_allowed("gpt-5.2-codex")[0]
+
+
+def test_run_harness_refuses_an_opencode_model_that_is_not_enabled(monkeypatch):
+    monkeypatch.delenv("HARNESS_OPENCODE_MODELS", raising=False)
+    out = harnesses.run_harness("opencode", "hi", model="big-pickle")
+    assert out["code"] == "model_not_allowed" and "error" in out
+
+
+def test_opencode_free_limit_is_reported_with_the_waiting_time():
+    out = '{"type":"error","error":{"type":"provider.free-limit","message":"x","status":429,"retryAfterMs":4047000}}'
+    with pytest.raises(ValueError, match=r"free usage limit reached \(retry in about 67 min\)"):
+        harnesses._parse_opencode(out, {})

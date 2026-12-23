@@ -12,6 +12,8 @@ One MCP endpoint per harness keeps the contract unambiguous for MoE:
     /codex/mcp    -> codex_ask,  harness_models
     /grok/mcp     -> grok_ask,   harness_models
     /agy/mcp      -> agy_ask,    harness_models
+    /copilot/mcp  -> copilot_ask, harness_models
+    /opencode/mcp -> opencode_ask, harness_models
 
 Plain HTTP helpers: ``GET /health`` (no auth, only {"status":"ok"}, used by the
 container health check) and ``GET /status`` (bearer auth: CLI versions and
@@ -62,6 +64,8 @@ _TITLES = {
     "codex": "OpenAI Codex CLI (ChatGPT subscription)",
     "grok": "xAI Grok Build CLI (grok.com subscription)",
     "agy": "Google Antigravity CLI (subscription)",
+    "copilot": "GitHub Copilot CLI (Copilot subscription)",
+    "opencode": "OpenCode CLI (free Zen models)",
 }
 _EFFORT = {"", "low", "medium", "high", "xhigh", "max"}
 

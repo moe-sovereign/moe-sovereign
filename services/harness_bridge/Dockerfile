@@ -1,4 +1,4 @@
-# Harness bridge: the official, unmodified agent CLIs (Claude Code, Codex, Grok Build, Antigravity)
+# Harness bridge: the official, unmodified agent CLIs (Claude Code, Codex, Grok Build, Antigravity, Copilot, OpenCode)
 # behind a small MCP HTTP server, so MoE Sovereign can offer subscription models as model@mcp-<server>.
 # The image contains no credentials. Log in once per CLI inside the running container (scripts/harness-login.sh);
 # the logins live in the harness-home volume.
@@ -9,12 +9,14 @@
 FROM node:22-bookworm-slim AS node-cli
 ARG CLAUDE_VERSION=2.1.356
 ARG CODEX_VERSION=0.179.0
+ARG COPILOT_VERSION=1.0.129
 RUN npm install -g --prefix /opt/cli --no-fund --no-audit \
-        @anthropic-ai/claude-code@${CLAUDE_VERSION} @openai/codex@${CODEX_VERSION}
+        @anthropic-ai/claude-code@${CLAUDE_VERSION} @openai/codex@${CODEX_VERSION} @github/copilot@${COPILOT_VERSION}
 
 FROM python:3.13-slim-bookworm
 ARG GROK_VERSION=1.0.116
 ARG AGY_VERSION=1.6.2
+ARG OPENCODE_VERSION=2.6.6
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     HARNESS_HOME=/home/harness \
@@ -45,6 +47,11 @@ RUN curl -fsSL https://x.ai/cli/install.sh | GROK_BIN_DIR=/opt/cli/bin bash -s -
 
 RUN curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /opt/cli/bin \
  && chmod -R a+rX /opt/cli
+
+# OpenCode v2 installs to ~/.opencode/bin of the installing user; the real binary is copied to /opt/cli/bin.
+RUN curl -fsSL https://opencode.ai/v2/install | bash -s -- --version "${OPENCODE_VERSION}" --no-modify-path \
+ && install -m 755 /root/.opencode/bin/opencode /opt/cli/bin/opencode \
+ && rm -rf /root/.opencode /root/.local /root/.cache /root/.config
 
 WORKDIR /app
 COPY requirements.txt .

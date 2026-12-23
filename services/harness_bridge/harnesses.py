@@ -156,6 +156,72 @@ def _codex_cmd(prompt, model, mode, session_id, max_turns, cwd, effort, extra):
 _PARSERS = {}
 
 
+def _copilot_cmd(prompt, model, mode, session_id, max_turns, cwd, effort, extra):
+    cmd = [_find_bin("copilot"), "-p", prompt, "--output-format", "json", "--no-ask-user",
+           "--disable-builtin-mcps", "--no-auto-update", "--no-custom-instructions"]
+    if model:
+        cmd += ["--model", model]
+    if session_id:
+        cmd += ["--resume", session_id]
+    if effort:
+        cmd += ["--reasoning-effort", effort]
+    if mode == "read-only":
+        cmd += ["--available-tools", ""]           # text model only: no shell, no file access
+    else:
+        cmd += ["--allow-all-tools"]
+    return cmd, extra
+
+
+# OpenCode "Zen" free models: what the provider documents about the data (https://opencode.ai/docs/zen/, privacy
+# section, captured 2026-12-23). Only models documented as "not used for training" are offered by default.
+OPENCODE_FREE_DATA = {
+    "muse-ember-1.1-free": ("no-training", "Not used for training; retained 30 days."),
+    "subq-savant-1.4-free": ("no-training", "Not used for training; retained and may be reviewed to detect misuse."),
+    "big-pickle": ("training", "During its free period collected data may be used to improve the model."),
+    "iceman-free": ("training", "During its free period data is retained and used to improve the model."),
+    "flint-v1.1-free": ("training", "During its free period collected data may be used to improve the model; retained 30 days."),
+    "nemotron-3.5-lightning-free": ("training", "NVIDIA trial endpoint: logged to improve NVIDIA products; no personal or confidential data."),
+    "nemotron-3.5-super-vl-free": ("training", "NVIDIA trial endpoint: logged to improve NVIDIA products; no personal or confidential data."),
+}
+_OPENCODE_DEFAULT_ALLOWED = tuple(k for k, v in OPENCODE_FREE_DATA.items() if v[0] == "no-training")
+
+
+def _opencode_policy() -> str:
+    """HARNESS_OPENCODE_MODELS: empty = documented no-training models only; 'all-free' = every free model; else a list."""
+    return os.environ.get("HARNESS_OPENCODE_MODELS", "").strip()
+
+
+def _opencode_free_ids() -> list[str]:
+    p = _spawn([_find_bin("opencode"), "models", "--standalone"], 90, str(WORKSPACE))
+    ids = [l.strip().split("/", 1)[1] for l in p.stdout.splitlines() if l.strip().startswith("opencode/")]
+    return [i for i in ids if i.endswith("-free") or i == "big-pickle"]
+
+
+def opencode_allowed(model: str) -> tuple[bool, str]:
+    """Only free models, and by default only those the provider documents as not used for training."""
+    name = (model or "").removeprefix("opencode/")
+    policy = _opencode_policy()
+    if not name:
+        return False, "model is required (see harness_models)"
+    if policy == "all-free":
+        return (name.endswith("-free") or name == "big-pickle"), "only free models are offered"
+    allowed = [m.strip() for m in policy.split(",") if m.strip()] or list(_OPENCODE_DEFAULT_ALLOWED)
+    if name in allowed and (name.endswith("-free") or name == "big-pickle"):
+        return True, ""
+    return False, "model not enabled (HARNESS_OPENCODE_MODELS); default: free models documented as not used for training"
+
+
+def _opencode_cmd(prompt, model, mode, session_id, max_turns, cwd, effort, extra):
+    name = model if "/" in model else f"opencode/{model}"
+    cmd = [_find_bin("opencode"), "run", "--standalone", "--format", "json", "-m", name]
+    if session_id:
+        cmd += ["--session", session_id]
+    if mode == "read-only":
+        cmd += ["--agent", "plan"]
+    cmd += ["--", prompt]
+    return cmd, extra
+
+
 def _parse_claude(stdout: str, extra: dict) -> dict:
     data = json.loads(stdout)
     events = data if isinstance(data, list) else [data]
@@ -206,6 +272,58 @@ def _parse_grok(stdout: str, extra: dict) -> dict:
     }
 
 
+def _jsonl(stdout: str):
+    for line in stdout.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                yield json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+
+def _parse_copilot(stdout: str, extra: dict) -> dict:
+    text, model, session, usage, err = "", None, None, None, None
+    for ev in _jsonl(stdout):
+        t, d = ev.get("type"), ev.get("data") or {}
+        if t == "assistant.message" and not d.get("toolRequests"):
+            text, model = d.get("content") or text, d.get("model") or model
+        elif t == "result":
+            session, usage = ev.get("sessionId"), ev.get("usage")
+            if ev.get("exitCode"):
+                err = f"copilot exit {ev.get('exitCode')}"
+        elif t == "error":
+            err = d.get("message") or str(d)[:200]
+    if not text and err:
+        raise ValueError(err)
+    return {"result": text, "session_id": session, "is_error": bool(err and not text), "usage": usage,
+            "resolved_model": model}
+
+
+def _parse_opencode(stdout: str, extra: dict) -> dict:
+    parts, session, usage, cost, err = [], None, None, None, None
+    for ev in _jsonl(stdout):
+        t = ev.get("type")
+        session = ev.get("sessionID") or session
+        if t == "text":
+            parts.append((ev.get("part") or {}).get("text") or "")
+        elif t == "step_finish":
+            p = ev.get("part") or {}
+            usage, cost = p.get("tokens") or usage, p.get("cost", cost)
+        elif t == "error":
+            e = ev.get("error") or {}
+            if e.get("type") == "provider.free-limit" or e.get("status") == 429:
+                wait = int((e.get("retryAfterMs") or 0) / 1000)
+                err = "free usage limit reached" + (f" (retry in about {wait // 60} min)" if wait else "")
+            else:
+                err = (e.get("message") or json.dumps(e))[:300]
+    text = "".join(parts).strip()
+    if not text and err:
+        raise ValueError(err)
+    return {"result": text, "session_id": session, "is_error": bool(err and not text), "usage": usage,
+            "cost_usd": cost}
+
+
 def _parse_codex(stdout: str, extra: dict) -> dict:
     thread_id, usage, texts, err = None, None, [], None
     for line in stdout.splitlines():
@@ -249,6 +367,8 @@ _BUILDERS = {
     "agy": (_agy_cmd, _parse_agy),
     "grok": (_grok_cmd, _parse_grok),
     "codex": (_codex_cmd, _parse_codex),
+    "copilot": (_copilot_cmd, _parse_copilot),
+    "opencode": (_opencode_cmd, _parse_opencode),
 }
 
 
@@ -275,6 +395,10 @@ def run_harness(
     if mode not in MODES:
         return {"error": f"mode muss eine von {MODES} sein"}
     timeout_s = max(30, min(int(timeout_s or DEFAULT_TIMEOUT), MAX_TIMEOUT))
+    if harness == "opencode":
+        ok, why = opencode_allowed(model)
+        if not ok:
+            return {"error": why, "code": "model_not_allowed", "harness": harness}
 
     run_cwd = cwd or str(WORKSPACE)
     if not os.path.isabs(run_cwd) or not os.path.isdir(run_cwd):
@@ -332,6 +456,22 @@ def list_models(harness: str) -> dict:
         p = _spawn([_find_bin("grok"), "models"], 60, str(WORKSPACE))
         ids = [l.strip().lstrip("*- ").split()[0] for l in p.stdout.splitlines() if l.strip().startswith(("*", "-"))]
         return {"harness": harness, "raw": p.stdout.strip(), "models": [{"id": i} for i in ids]}
+    if harness == "copilot":
+        # Copilot CLI cannot list models non-interactively (only /model inside a session): configured list.
+        ids = [m.strip() for m in os.environ.get("HARNESS_COPILOT_MODELS", "auto,claude-sonnet-5.5").split(",") if m.strip()]
+        return {"harness": harness, "models": [{"id": i} for i in ids],
+                "note": "Each call uses one premium request of the signed-in Copilot plan."}
+    if harness == "opencode":
+        try:
+            live = _opencode_free_ids()
+        except Exception as exc:  # noqa: BLE001
+            return {"harness": harness, "error": str(exc)}
+        models = []
+        for i in live:
+            if opencode_allowed(i)[0]:
+                kind, note = OPENCODE_FREE_DATA.get(i, ("undocumented", "Data handling not documented."))
+                models.append({"id": i, "data_handling": kind, "note": note})
+        return {"harness": harness, "models": models}
     if harness == "claude":
         # Abo-Aliase; echte IDs hängen am Plan (settings.json: ANTHROPIC_MODEL).
         return {"harness": harness, "models": [
@@ -372,8 +512,11 @@ def status() -> dict:
         "grok": [home / ".grok" / "auth.json"],
         # Antigravity 1.6 keeps its OAuth token under ~/.gemini/antigravity-cli; older builds used ~/.antigravitycli.
         "agy": [home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token-unified", home / ".antigravitycli"],
+        "copilot": [home / ".copilot" / "config.json"],
+        "opencode": [],      # free models need no login
     }
     for h, candidates in checks.items():
         # Presence only: the file's content is never read.
         out[h]["profile_present"] = any(f.exists() and (not f.is_file() or f.stat().st_size > 0) for f in candidates)
+    out["opencode"]["login_required"] = False
     return out
