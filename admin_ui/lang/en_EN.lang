@@ -1506,6 +1506,7 @@
   "mcp.servers_title": "MCP model servers (agent harnesses)",
   "mcp.servers_help": "MCP endpoints that expose a text-model tool (e.g. the harness bridge: /claude/mcp, /codex/mcp). Grant access per user with model_endpoint permissions such as *@name. Requests are always read-only and leave the system to the provider behind the harness, so local_only keys cannot use them.",
   "mcp.terms_notice": "Notice: these endpoints use vendor subscriptions. The vendors' terms restrict automated, shared or indirect use and can lead to suspension of the subscription. Use only your own subscriptions, only for your own work, and never grant them to other users. Details: docs/system/mcp-harness-models.md.",
+  "mcp.terms_research": "AI research on the vendors' terms (captured 2026-12-23)",
   "mcp.add": "Add MCP server",
   "mcp.name": "Name",
   "mcp.display_name": "Display name",

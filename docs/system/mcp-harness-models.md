@@ -106,6 +106,8 @@ select a `model@mcp-<server>` model to make the call visible.
 
 ## Subscription terms and operator responsibility
 
+> A detailed, dated reading of the vendors' terms is in [Subscription terms for MCP model endpoints: AI-assisted research](mcp-subscription-terms-research.md) (captured 2026-12-23).
+
 **This is not legal advice, and it is not an endorsement of any particular use.**
 MoE Sovereign does not obtain, store or share subscription credentials; the
 harness bridge runs each vendor's own, unmodified CLI in its headless mode

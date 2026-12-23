@@ -33,6 +33,9 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `MCP_MAX_CALLS_PER_HOUR` (300, HTTP 429 with `Retry-After`) keep subscription CLIs at the pace of one person; `0`
   disables a limit. The admin server page shows a notice about vendor terms, and granting `*@mcp-…` to a user asks for
   confirmation.
+- **AI research on subscription terms.** New page `docs/system/mcp-subscription-terms-research.md` (captured 2026-12-23,
+  not legal advice): findings per vendor, limits of the research, dated sources. Linked from the README disclaimer, the
+  MCP model endpoints page and the notice on the admin server page.
 - **Power management starts collapsed.** The section under Configuration in MoE Admin is closed by default.
 
 ### Fixed

@@ -428,6 +428,7 @@ flowchart LR
 use the same native context policy, API permissions and Live Monitoring as other endpoints, and never satisfy
 `local_only`. Using a vendor subscription this way may violate the vendor's terms; read
 [MCP model endpoints](https://docs.moe-sovereign.org/system/mcp-harness-models/#subscription-terms-and-operator-responsibility)
+(with the [AI research on the vendors' terms, captured 2026-12-23](https://docs.moe-sovereign.org/system/mcp-subscription-terms-research/))
 before enabling it.
 
 ---
@@ -487,6 +488,7 @@ Full documentation: **[docs.moe-sovereign.org](https://docs.moe-sovereign.org)**
 | [Expert Templates](https://docs.moe-sovereign.org/guide/templating-guide/) | Template design and LLM routing |
 | [Agent Profiles](https://docs.moe-sovereign.org/guide/agent-profiles/) | Claude Code, OpenCode, Aider, Continue.dev |
 | [MCP Model Endpoints](https://docs.moe-sovereign.org/system/mcp-harness-models/) | Agent harness bridge, monitoring, subscription-terms disclaimer |
+| [MCP Subscription Terms Research](https://docs.moe-sovereign.org/system/mcp-subscription-terms-research/) | AI-assisted reading of vendor terms, captured 2026-12-23 |
 | [GPU Monitoring](https://docs.moe-sovereign.org/deployment/gpu-monitoring/) | Node-exporter + Grafana for inference nodes |
 | [Import / Export](https://docs.moe-sovereign.org/reference/import-export/) | Templates, profiles, and knowledge bundles |
 | [Deployment](https://docs.moe-sovereign.org/deployment/) | LXC, Docker, Podman, Kubernetes, OpenShift |
@@ -589,7 +591,9 @@ consumer or prosumer subscription (for example Anthropic, Google, OpenAI, xAI, G
 automated, shared or indirect use of such plans, and may suspend accounts for it. Storing and re-serving their output through
 the knowledge base and cache goes further than relaying a single answer. MoE Sovereign makes no statement that any
 such use is permitted. You are responsible for checking the current terms and for the consequences; see
-[the details and sources](docs/system/mcp-harness-models.md#subscription-terms-and-operator-responsibility).
+[the details and sources](docs/system/mcp-harness-models.md#subscription-terms-and-operator-responsibility)
+and the [AI-assisted research on the vendors' terms, captured 2026-12-23](docs/system/mcp-subscription-terms-research.md)
+(not legal advice, not an audit).
 
 ---
 

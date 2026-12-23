@@ -1505,6 +1505,7 @@
   "mcp.servers_title": "MCP-Modellserver (Agent-Harnesses)",
   "mcp.servers_help": "MCP-Endpunkte mit einem Textmodell-Tool (z. B. die Harness-Bridge: /claude/mcp, /codex/mcp). Freigabe pro User über model_endpoint-Rechte wie *@name. Anfragen laufen immer read-only und gehen an den Anbieter hinter dem Harness; local_only-Keys können sie deshalb nicht nutzen.",
   "mcp.terms_notice": "Hinweis: Diese Endpunkte nutzen Abo-Zugänge der Anbieter. Die Bedingungen der Anbieter schränken automatisierte, geteilte oder indirekte Nutzung ein und können zur Sperre des Abos führen. Nur eigene Abos, nur für eigene Arbeit, nie für andere Nutzer freigeben. Details: docs/system/mcp-harness-models.md.",
+  "mcp.terms_research": "KI-Recherche zu den Anbieterbedingungen (Stand 23.12.2026)",
   "mcp.add": "MCP-Server hinzufügen",
   "mcp.name": "Name",
   "mcp.display_name": "Anzeigename",
