@@ -36,6 +36,15 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **AI research on subscription terms.** New page `docs/system/mcp-subscription-terms-research.md` (captured 2026-12-23,
   not legal advice): findings per vendor, limits of the research, dated sources. Linked from the README disclaimer, the
   MCP model endpoints page and the notice on the admin server page.
+- **Quota, rate limit and cost of MCP model calls.** The harness bridge returns `meta` (cost, premium requests, quota
+  windows: Claude 5 h / 7 d from the CLI's rate-limit event, Codex from its session log). MoE passes it on as
+  `X-MoE-Cost-USD`, `X-MoE-Premium-Requests`, `X-MoE-Quota`, a `moe` object in the Chat Completions body and the final
+  usage chunk, and `GET /v1/moe/meta?model=<model>@<server>` (quota, hourly call limit, last call, loaded context).
+  Only what the backend reports is returned. OpenCode shows it after each answer with
+  `integrations/opencode/moe-meta-tui.js`. Documented in `docs/system/mcp-model-metadata.md`.
+- **Real context windows in `/v1/models`.** Ollama models report the allocation they are loaded with, or were last seen
+  loaded with (`context_source`), not the GGUF maximum; MCP models report their prompt limit
+  (`MCP_NATIVE_MAX_PROMPT_CHARS` / 4 tokens), because MoE drops older turns beyond it. Clients can compact in time.
 - **Copilot and OpenCode free models in the harness bridge.** `/copilot/mcp` and `/opencode/mcp`, registered as
   `mcp-copilot-agent` and `mcp-opencode-agent`. OpenCode accepts only free models and by default only those whose provider
   documents "not used for training" (`HARNESS_OPENCODE_MODELS` widens that, with `data_handling` reported per model);

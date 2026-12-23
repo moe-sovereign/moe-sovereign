@@ -1,0 +1,58 @@
+# Metadata of MCP model calls and real context windows
+
+MoE Sovereign hands quota, rate-limit and cost information to the client **where the backend reports it**, and it
+reports the context window a model really runs with. A field that a backend does not provide is absent; nothing is
+estimated, except the prompt limit explained below.
+
+## What each backend reports
+
+| Backend | Quota windows | Cost | Other |
+|---|---|---|---|
+| Claude Code | 5-hour and 7-day utilisation with reset time (from the CLI's rate-limit event) | `total_cost_usd` (API-equivalent) | tokens |
+| Codex | primary and secondary window with reset time (from the CLI's session log) | not reported | tokens |
+| Grok Build | not reported | `total_cost_usd` | tokens |
+| Antigravity | not reported | not reported | tokens |
+| Copilot | not reported | not reported | premium requests used by the call |
+| OpenCode free models | not reported | `0` | the free tier answers HTTP 429 with a waiting time when it is used up |
+| Ollama nodes | not applicable | not applicable | loaded context window |
+
+The cost of a subscription call is what the vendor CLI computes for the call at API prices. It is not an invoice.
+
+## Where the client finds it
+
+- **Response headers** (also on streams, from the last observation): `X-MoE-Cost-USD`, `X-MoE-Premium-Requests`,
+  `X-MoE-Quota: five_hour=31.0%@<reset epoch>;seven_day=43.0%@<reset epoch>`.
+- **Chat Completions body**: a top-level `moe` object (`cost_usd`, `premium_requests`, `quota`); on streams it is part of the
+  final usage chunk (`stream_options.include_usage`).
+- **`GET /v1/moe/meta?model=<model>@<server>`** with the usual API key. For an MCP model: `quota`, `limits`
+  (`hourly_calls` with `limit`, `used`, `remaining`, `resets_at`; request rate; concurrency) and `last_call` of the calling
+  user. For an Ollama node: `context` with `length` and `source`. The key needs the grant for the model.
+
+The quota belongs to the subscription and is shared by everyone who uses that MCP server; `last_call` is per user.
+
+## Context window
+
+`GET /v1/models` reports `context_length` together with `context_source`:
+
+| `context_source` | Meaning |
+|---|---|
+| `loaded` | the allocation the model has in Ollama right now (`/api/ps`) |
+| `last-loaded` | the allocation MoE last saw this model loaded with (kept 30 days) |
+| `modelfile` | an explicit `num_ctx` of the Modelfile |
+| `prompt-limit` | MCP models: MoE flattens the conversation into one prompt of at most `MCP_NATIVE_MAX_PROMPT_CHARS` (default 100000) characters and drops the oldest turns beyond it, so a client has to compact at about a quarter of that many tokens |
+
+The GGUF training maximum is **not** reported as the context window. A model MoE has never seen loaded has no
+`context_length`; clients should then assume a small window.
+
+## OpenCode
+
+`integrations/opencode/moe-meta-tui.js` is a TUI plugin that shows quota, cost and the hourly call count after every
+answer of an MoE model. Register it in `~/.config/opencode/tui.jsonc`:
+
+```jsonc
+{ "plugin": ["./moe-meta-tui.js"] }
+```
+
+Copy the file next to that config. `MOE_META_TOAST=0` turns the notice off. The model discovery plugin that registers
+the MoE models should use `context_length` as the model's context limit and a small fallback (for example 32768) when it
+is missing, so that OpenCode compacts before the real limit is reached.

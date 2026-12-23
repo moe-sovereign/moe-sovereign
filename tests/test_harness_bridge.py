@@ -35,7 +35,7 @@ def test_codex_scratch_file_is_not_written_next_to_the_code(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("harness,expected", [
-    ("claude", ["-p", "hi", "--output-format", "json", "--allowedTools", "Read,Grep,Glob,LS,WebFetch"]),
+    ("claude", ["-p", "hi", "--output-format", "stream-json", "--verbose", "--allowedTools", "Read,Grep,Glob,LS,WebFetch"]),
     ("agy", ["-p", "hi", "--output-format", "json", "--mode", "plan"]),
 ])
 def test_read_only_commands_use_the_official_headless_flags(harness, expected):

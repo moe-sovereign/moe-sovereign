@@ -16,6 +16,7 @@ ob die Profildateien existieren.
 from __future__ import annotations
 
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -82,7 +83,7 @@ def _spawn(cmd: list[str], timeout_s: int, cwd: str, input_text: str | None = No
 # --------------------------------------------------------------------------
 
 def _claude_cmd(prompt, model, mode, session_id, max_turns, cwd, effort, extra):
-    cmd = [_find_bin("claude"), "-p", prompt, "--output-format", "json"]
+    cmd = [_find_bin("claude"), "-p", prompt, "--output-format", "stream-json", "--verbose"]
     if model:
         cmd += ["--model", model]
     if session_id:
@@ -155,6 +156,56 @@ def _codex_cmd(prompt, model, mode, session_id, max_turns, cwd, effort, extra):
 
 _PARSERS = {}
 
+_WINDOW_NAMES = {300: "five_hour", 10080: "seven_day"}
+
+
+def _quota_entry(window, used_pct, resets_at, status=""):
+    try:
+        entry = {"window": str(window)[:24], "used_pct": round(max(0.0, min(float(used_pct), 100.0)), 1)}
+    except (TypeError, ValueError):
+        return None
+    if isinstance(resets_at, (int, float)) and resets_at > 0:
+        entry["resets_at"] = int(resets_at)
+    if status:
+        entry["status"] = str(status)[:16]
+    return entry
+
+
+def _codex_quota(thread_id: str) -> list:
+    """Subscription windows the Codex CLI wrote into its session log (last token_count event). Read-only, no content."""
+    if not thread_id or not re.fullmatch(r"[0-9a-fA-F-]{8,64}", thread_id):
+        return []
+    root = Path(PROFILE_HOME) / ".codex" / "sessions"
+    try:
+        files = sorted(root.glob(f"*/*/*/rollout-*-{thread_id}.jsonl"), key=lambda f: f.stat().st_mtime)
+        if not files:
+            return []
+        with open(files[-1], "rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - 200_000))
+            tail = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    limits = None
+    for line in tail.splitlines():
+        if '"rate_limits"' in line:
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            found = (ev.get("payload") or {}).get("rate_limits") or ev.get("rate_limits")
+            if isinstance(found, dict):
+                limits = found
+    out = []
+    for key in ("primary", "secondary"):
+        w = (limits or {}).get(key)
+        if isinstance(w, dict):
+            name = _WINDOW_NAMES.get(w.get("window_minutes"), f"{w.get('window_minutes')}min")
+            e = _quota_entry(name, w.get("used_percent"), w.get("resets_at"))
+            if e:
+                out.append(e)
+    return out
+
 
 def _copilot_cmd(prompt, model, mode, session_id, max_turns, cwd, effort, extra):
     cmd = [_find_bin("copilot"), "-p", prompt, "--output-format", "json", "--no-ask-user",
@@ -223,10 +274,14 @@ def _opencode_cmd(prompt, model, mode, session_id, max_turns, cwd, effort, extra
 
 
 def _parse_claude(stdout: str, extra: dict) -> dict:
-    data = json.loads(stdout)
-    events = data if isinstance(data, list) else [data]
+    try:
+        data = json.loads(stdout)               # one JSON document (older output format)
+        events = data if isinstance(data, list) else [data]
+    except json.JSONDecodeError:
+        events = list(_jsonl(stdout))           # stream-json: one event per line
     result = None
     session = None
+    quota: list = []
     for ev in events:
         if not isinstance(ev, dict):
             continue
@@ -234,6 +289,11 @@ def _parse_claude(stdout: str, extra: dict) -> dict:
             result = ev
         if ev.get("session_id"):
             session = ev["session_id"]
+        if ev.get("type") == "rate_limit_event":
+            info = ev.get("rate_limit_info") or {}
+            windows = info.get("unifiedWindows") or {}
+            quota = [e for e in (_quota_entry(n, (w.get("utilization") or 0) * 100, w.get("resetsAt"), w.get("status"))
+                                 for n, w in windows.items() if isinstance(w, dict)) if e] or quota
     if result is None:
         raise ValueError(f"kein result-Objekt im claude-Output: {stdout[:300]}")
     return {
@@ -243,6 +303,7 @@ def _parse_claude(stdout: str, extra: dict) -> dict:
         "num_turns": result.get("num_turns"),
         "usage": result.get("usage"),
         "cost_usd": result.get("total_cost_usd"),
+        "meta": {"quota": quota} if quota else {},
     }
 
 
@@ -296,8 +357,9 @@ def _parse_copilot(stdout: str, extra: dict) -> dict:
             err = d.get("message") or str(d)[:200]
     if not text and err:
         raise ValueError(err)
+    premium = (usage or {}).get("premiumRequests")
     return {"result": text, "session_id": session, "is_error": bool(err and not text), "usage": usage,
-            "resolved_model": model}
+            "resolved_model": model, "meta": {"premium_requests": premium} if premium is not None else {}}
 
 
 def _parse_opencode(stdout: str, extra: dict) -> dict:
@@ -354,11 +416,13 @@ def _parse_codex(stdout: str, extra: dict) -> dict:
         result = texts[-1]
     if not result and err:
         raise ValueError(err)
+    quota = _codex_quota(thread_id)
     return {
         "result": result,
         "session_id": thread_id,
         "is_error": bool(err and not result),
         "usage": usage,
+        "meta": {"quota": quota} if quota else {},
     }
 
 
@@ -442,6 +506,10 @@ def run_harness(
         "duration_s": dur,
         "exit_code": proc.returncode,
     })
+    meta = dict(out.get("meta") or {})
+    if out.get("cost_usd") is not None:
+        meta["cost_usd"] = out["cost_usd"]
+    out["meta"] = meta
     if out.get("result"):
         out["result"] = _truncate(out["result"])
     return out

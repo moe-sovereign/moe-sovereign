@@ -137,6 +137,7 @@ nav:
     - Native Gateway: system/native-gateway.md
     - MCP Model Endpoints: system/mcp-harness-models.md
     - MCP Subscription Terms Research: system/mcp-subscription-terms-research.md
+    - MCP Model Metadata and Context: system/mcp-model-metadata.md
     - Adaptive Deliberation: system/deliberation.md
     - Debate Analysis: system/debate-analysis.md
     - Data Flow: system/dataflow.md

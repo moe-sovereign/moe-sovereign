@@ -49,9 +49,12 @@ def test_parse_models_accepts_bridge_and_plain_lists():
 
 
 def test_parse_ask_result_maps_errors_and_plain_text():
-    assert client.parse_ask_result("plain answer") == {"result": "plain answer", "usage": {}}
+    assert client.parse_ask_result("plain answer") == {"result": "plain answer", "usage": {}}  # no meta without JSON
     ok = client.parse_ask_result(json.dumps({"result": "hi", "usage": {"input_tokens": 3}, "session_id": "s"}))
-    assert ok == {"result": "hi", "usage": {"input_tokens": 3}, "session_id": "s"}
+    assert ok == {"result": "hi", "usage": {"input_tokens": 3}, "session_id": "s", "meta": {}}
+    withmeta = client.parse_ask_result(json.dumps({"result": "hi", "meta": {"cost_usd": 0.5}}))
+    assert withmeta["meta"] == {"cost_usd": 0.5}
+    assert client.parse_ask_result(json.dumps({"result": "hi", "cost_usd": 0.25}))["meta"] == {"cost_usd": 0.25}
     with pytest.raises(client.McpModelError) as exc:
         client.parse_ask_result(json.dumps({"error": "timeout nach 30s"}))
     assert exc.value.code == "mcp_model_error"
