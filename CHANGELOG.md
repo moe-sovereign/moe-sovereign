@@ -9,6 +9,20 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- **Model metadata indexer of the admin UI never ran** (`admin_ui/app.py`,
+  `scripts/index_models_metadata.py`, `admin_ui/templates/model_metadata.html`,
+  `docker-compose.yml`): the "Refresh" button on `/model-metadata` answered HTTP 404 because the
+  script was not inside the `moe-admin` container (it was looked up in `/scripts`), and the script
+  imported `admin_ui.database`, which does not exist there (the module is `/app/database.py`). The
+  button still showed "running", the output went to `/dev/null`, and `model_metadata` stayed stale
+  (last update 2026-11-29). Now: the script is mounted at `/app/scripts`, the import falls back to
+  `database`, output goes to `model-metadata-indexer.log` in the log directory, the button shows
+  the error, a second start while a run is active is rejected (HTTP 409, file lock), the models of
+  all active user connections are indexed as `model@connection` (the context window from the
+  connection's `models_cache` wins over the name heuristic), and tags set by hand or synced from
+  connections are merged instead of overwritten. Reported by a beta tester.
+  Note: `model_metadata` is global, so connection names of different users share rows.
+
 - **`mcp-precision` knowledge-graph tools were dead in the deployed image**
   (`mcp_server/Dockerfile`): `graph_rag/manager.py` imports eight constants from the
   root `config.py`, which the image never copied — `ModuleNotFoundError` made

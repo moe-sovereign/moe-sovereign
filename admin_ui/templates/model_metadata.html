@@ -42,6 +42,8 @@
     </div>
   </div>
 
+  <div id="mm-page-msg" class="alert alert-danger d-none" role="alert"></div>
+
   <!-- Table -->
   <div class="table-responsive">
     <table class="table table-sm table-hover align-middle" style="font-size:.83rem">
@@ -297,9 +299,23 @@ async function syncConnTags(btn) {
 async function triggerIndexer(btn) {
   btn.disabled = true;
   btn.innerHTML = '<i class="bi bi-hourglass-split me-1"></i>Gestartet…';
-  const res  = await fetch('/api/admin/refresh-model-metadata', { method: 'POST' });
-  const data = await res.json().catch(() => ({}));
-  btn.innerHTML = '<i class="bi bi-check-circle me-1"></i>Läuft';
+  let res, data = {};
+  try {
+    res  = await fetch('/api/admin/refresh-model-metadata', { method: 'POST' });
+    data = await res.json().catch(() => ({}));
+  } catch (e) {
+    res = { ok: false, status: 0 };
+    data = { detail: String(e) };
+  }
+  if (!res.ok) {
+    const pm = document.getElementById('mm-page-msg');
+    pm.textContent = 'Indexer: ' + (data.detail || ('HTTP ' + res.status));
+    pm.classList.remove('d-none');
+    btn.innerHTML = '<i class="bi bi-x-circle me-1"></i>Fehler';
+  } else {
+    document.getElementById('mm-page-msg').classList.add('d-none');
+    btn.innerHTML = '<i class="bi bi-check-circle me-1"></i>Läuft';
+  }
   setTimeout(() => {
     btn.disabled = false;
     btn.innerHTML = '<i class="bi bi-arrow-repeat me-1"></i>{{ t(request, "model_meta.btn_refresh") }}';

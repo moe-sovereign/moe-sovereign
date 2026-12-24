@@ -11299,20 +11299,53 @@ async def api_model_metadata_delete(model_id: str):
 async def api_refresh_model_metadata():
     """Trigger the model metadata indexer script as a background process.
 
-    The script probes all configured inference servers and stores metadata.
-    Returns immediately — check the model_metadata table for progress.
+    The script probes all configured inference servers and the models of all
+    active user connections and stores metadata. Output goes to
+    ``model-metadata-indexer.log`` in the log directory; a second start while a
+    run is active is rejected with 409.
     """
-    import subprocess, sys
-    script = Path(__file__).parent.parent / "scripts" / "index_models_metadata.py"
-    if not script.exists():
-        raise HTTPException(status_code=404, detail=f"Indexer script not found: {script}")
-    subprocess.Popen(
-        [sys.executable, str(script)],
-        start_new_session=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return {"ok": True, "message": "Indexer started in background — refresh page in ~30 s to see results."}
+    import fcntl, subprocess, sys
+    here = Path(__file__).resolve().parent
+    candidates = [
+        here / "scripts" / "index_models_metadata.py",         # moe-admin container: /app/scripts
+        here.parent / "scripts" / "index_models_metadata.py",  # repo checkout
+    ]
+    script = next((c for c in candidates if c.is_file()), None)
+    if script is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Indexer script not found (searched: " + ", ".join(str(c) for c in candidates) + ")",
+        )
+    log_dir = Path(os.environ.get("MODEL_INDEXER_LOG_DIR", "/app/logs"))
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = log_dir / "model-metadata-indexer.lock"
+        with open(lock_path, "a+") as probe:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise HTTPException(status_code=409, detail="Indexer is already running — see the log.")
+        log_path = log_dir / "model-metadata-indexer.log"
+        with open(log_path, "ab") as log_f:
+            log_f.write(f"\n=== indexer start {datetime.now(timezone.utc).isoformat()} ===\n".encode())
+            log_f.flush()
+            subprocess.Popen(
+                [sys.executable, str(script)],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                env={**os.environ, "PYTHONUNBUFFERED": "1", "MOE_INDEXER_LOCK": str(lock_path)},
+            )
+    except HTTPException:
+        raise
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not start indexer: {exc}")
+    return {
+        "ok": True,
+        "message": "Indexer started in background — refresh the page in a few minutes.",
+        "log": str(log_path),
+    }
 
 
 @app.post("/admin/features/{name}/toggle", dependencies=[Depends(require_admin)])

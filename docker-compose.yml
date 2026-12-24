@@ -610,6 +610,7 @@ services:
       - ./data:/app/data:rw
       - ./admin_ui/app.py:/app/app.py:ro
       - ./admin_ui/database.py:/app/database.py:ro
+      - ./scripts/index_models_metadata.py:/app/scripts/index_models_metadata.py:ro
       - ./admin_ui/templates:/app/templates:ro
       - ./admin_ui/lang:/app/lang:ro
       - ${CLAUDE_SKILLS_DIR:-./skills}:/app/skills:rw

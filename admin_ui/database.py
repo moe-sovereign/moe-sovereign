@@ -2840,6 +2840,50 @@ async def aggregate_connection_model_tags() -> dict[str, list[str]]:
     return {key: sorted(tags) for key, tags in buckets.items()}
 
 
+async def list_connection_models() -> dict[str, dict]:
+    """All models in the caches of active user connections, keyed ``model@connection``.
+
+    Same key format as :func:`aggregate_connection_model_tags` and the
+    model_metadata rows of local nodes. Several users may own a connection with
+    the same name; the first entry with a context window wins, tags are merged.
+
+    Returns {model_id@conn_name: {"context_window": int | None, "tags": [str]}}.
+    """
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT name, models_cache FROM user_api_connections WHERE is_active=TRUE"
+            )
+            rows = await cur.fetchall()
+    out: dict[str, dict] = {}
+    for row in rows:
+        conn_name = row.get("name", "")
+        try:
+            models = json.loads(row.get("models_cache") or "[]")
+        except Exception:
+            continue
+        for m in models if isinstance(models, list) else []:
+            if not isinstance(m, dict) or not m.get("id") or not conn_name:
+                continue
+            entry = out.setdefault(f"{m['id']}@{conn_name}", {"context_window": None, "tags": []})
+            ctx = m.get("context_window")
+            if entry["context_window"] is None and isinstance(ctx, (int, float)) and ctx > 0:
+                entry["context_window"] = int(ctx)
+            for t in m.get("tags") or []:
+                if isinstance(t, str) and t not in entry["tags"]:
+                    entry["tags"].append(t)
+    return out
+
+
+async def get_all_model_tags() -> dict[str, list[str]]:
+    """Current tags per model_id in model_metadata (for merging on re-index)."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT model_id, tags FROM model_metadata")
+            rows = await cur.fetchall()
+    return {r["model_id"]: list(r.get("tags") or []) for r in rows}
+
+
 async def log_dynamic_template_feedback(
     template_id: str,
     prompt: str,

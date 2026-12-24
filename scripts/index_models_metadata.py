@@ -4,11 +4,35 @@ import re
 import httpx
 import asyncio
 import json
+import fcntl
 
-# Add project root to python path
+# Add project root to python path (repo checkout: <root>/scripts/…; moe-admin
+# container: /app/scripts/…, where the module is /app/database.py)
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from admin_ui.database import init_db, close_db, upsert_model_metadata
+try:
+    from admin_ui.database import (
+        init_db, close_db, upsert_model_metadata,
+        list_connection_models, get_all_model_tags,
+    )
+except ImportError:  # moe-admin container: no admin_ui package
+    from database import (
+        init_db, close_db, upsert_model_metadata,
+        list_connection_models, get_all_model_tags,
+    )
+
+LOCK_PATH = os.getenv("MOE_INDEXER_LOCK", "/tmp/model-metadata-indexer.lock")
+
+
+def acquire_lock():
+    """Take an exclusive, non-blocking lock; return the handle or None if a run is active."""
+    fh = open(LOCK_PATH, "a+")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        return None
+    return fh
 
 # Derive OLLAMA endpoints from env (same source as dynamic_router.py / config.py)
 _inference_servers_raw = os.getenv("INFERENCE_SERVERS", "[]")
@@ -411,6 +435,10 @@ async def research_model_metadata_online(client: httpx.AsyncClient, model_name: 
     return merged
 
 async def main():
+    lock = acquire_lock()
+    if lock is None:
+        print("Indexer already running (lock held) — exiting.")
+        return
     print("Initializing Database...")
     await init_db()
 
@@ -429,8 +457,15 @@ async def main():
         print("\nFetching OpenRouter model metadata...")
         or_meta = await fetch_openrouter_models(client)
 
-        all_model_ids = set(local_meta.keys()) | cloud_models
-        print(f"\nTotal models to index: {len(all_model_ids)}")
+        # ── Models of all active user connections (model@connection) ──────────
+        conn_meta = await list_connection_models()
+        print(f"Discovered {len(conn_meta)} models in active user connections.")
+
+        existing_tags = await get_all_model_tags()
+
+        all_model_ids = set(local_meta.keys()) | cloud_models | set(conn_meta.keys())
+        print(f"\nTotal models to index: {len(all_model_ids)} "
+              f"(local {len(local_meta)}, cloud {len(cloud_models)}, connections {len(conn_meta)})")
         upsert_count = 0
 
         for model_id in sorted(all_model_ids):
@@ -451,6 +486,12 @@ async def main():
                     param_size, context, family, strengths, benchmarks, has_explicit_ctx = \
                         parse_model_params(base_name)
 
+                # A context window the connection itself reports beats every guess
+                conn_entry = conn_meta.get(model_id) or {}
+                if conn_entry.get("context_window"):
+                    context = int(conn_entry["context_window"])
+                    has_explicit_ctx = True
+
                 # Tags: strengths + OpenRouter
                 tags: list[str] = []
                 or_entry = or_meta.get(model_id) or or_meta.get(base_name) or {}
@@ -459,6 +500,7 @@ async def main():
                 if any(s in strengths for s in ("reasoning", "math")) and "reasoning" not in tags:
                     tags.append("reasoning")
                 if "code"      in strengths and "code"      not in tags: tags.append("code")
+                tags.extend(conn_entry.get("tags") or [])
                 tags = list(dict.fromkeys(tags))
 
                 # Online enrichment: Ollama Library → HuggingFace
@@ -473,6 +515,9 @@ async def main():
                         tags.append(t)
                 if or_entry.get("context_window") and not has_explicit_ctx:
                     context = or_entry["context_window"]
+
+                # Keep tags that were set by hand or synced from connections
+                tags = list(dict.fromkeys(tags + existing_tags.get(model_id, [])))
 
                 await upsert_model_metadata(
                     model_id         = model_id,
@@ -491,6 +536,7 @@ async def main():
     print(f"\nSuccessfully upserted {upsert_count} models to model_metadata.")
     print("Closing Database Connection...")
     await close_db()
+    lock.close()
     print("Metadata indexing job completed.")
 
 if __name__ == "__main__":
