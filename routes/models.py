@@ -24,7 +24,7 @@ from config import (
     INFERENCE_SERVERS_LIST, URL_MAP, TOKEN_MAP,
     MODES, _model_display_name,
 )
-from services import mcp_model_registry
+from services import mcp_meta, mcp_model_registry
 from services.auth import _extract_api_key, _validate_api_key
 from services.pipeline.native_proxy import mcp_connections_allowed
 from services.routing import _resolve_template_selection
@@ -161,6 +161,61 @@ async def _node_model_ids(node: str) -> list:
     return models
 
 
+_LOADED_CTX_KEY = "moe:loaded_ctx:{node}"
+_LOADED_CTX_KEEP_S = 30 * 86400
+_remembered_ctx_cache: dict = {}
+_REMEMBERED_TTL = 30.0
+
+
+async def _remember_loaded_ctx(node: str, loaded: dict) -> None:
+    """Keep the last context each model was seen loaded with, so a model that is unloaded right now still
+    reports what it will most likely be loaded with, not the GGUF training maximum. Never raises."""
+    import state as _state
+    cli = getattr(_state, "redis_client", None)
+    if not cli or not loaded:
+        return
+    try:
+        key = _LOADED_CTX_KEY.format(node=node)
+        await cli.hset(key, mapping={str(k): int(v) for k, v in loaded.items()})
+        await cli.expire(key, _LOADED_CTX_KEEP_S)
+        _remembered_ctx_cache.pop(node, None)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("remember loaded ctx failed for %s: %s", node, exc)
+
+
+async def _remembered_ctx(node: str) -> dict:
+    import state as _state
+    now = time.monotonic()
+    hit = _remembered_ctx_cache.get(node)
+    if hit and now - hit[0] < _REMEMBERED_TTL:
+        return hit[1]
+    out: dict = {}
+    cli = getattr(_state, "redis_client", None)
+    if cli:
+        try:
+            raw = await cli.hgetall(_LOADED_CTX_KEY.format(node=node)) or {}
+            for k, v in raw.items():
+                k = k.decode() if isinstance(k, bytes) else k
+                try:
+                    out[k] = int(v)
+                except (TypeError, ValueError):
+                    continue
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("read remembered ctx failed for %s: %s", node, exc)
+    _remembered_ctx_cache[node] = (now, out)
+    return out
+
+
+async def _actual_ctx(node: str, model: str) -> tuple[Optional[int], str]:
+    """(context, source): the allocation the model is loaded with now ("loaded") or was last seen loaded with
+    ("last-loaded"). (None, "") when MoE has never seen it loaded."""
+    ctx = (await _node_loaded_ctx(node)).get(model)
+    if ctx:
+        return ctx, "loaded"
+    ctx = (await _remembered_ctx(node)).get(model)
+    return (ctx, "last-loaded") if ctx else (None, "")
+
+
 async def _node_loaded_ctx(node: str) -> dict:
     """Return {model_name: allocated num_ctx} for models currently loaded on an Ollama node.
 
@@ -197,6 +252,7 @@ async def _node_loaded_ctx(node: str) -> dict:
     except Exception as exc:
         logger.debug("loaded-context lookup failed for node %s: %s", node, exc)
     _node_loaded_ctx_cache[node] = (now, loaded)
+    await _remember_loaded_ctx(node, loaded)
     return loaded
 
 
@@ -225,12 +281,15 @@ def _endpoint_allowed(allowed_endpoints: list, model_n: str, node: str) -> bool:
 
 async def _native_model_entry(model_n: str, node: str, created: int) -> Optional[dict]:
     """Build the /v1/models/{model@node} entry incl. the best-known context window."""
-    ctx = (await _node_loaded_ctx(node)).get(model_n) or await _context_window_for_model(f"{model_n}@{node}")
-    if not ctx:
-        api_type = {s["name"]: s.get("api_type", "ollama") for s in INFERENCE_SERVERS_LIST}.get(node, "ollama")
-        if api_type == "ollama":
-            from context_budget import fetch_ollama_native_ctx_max
-            ctx = await fetch_ollama_native_ctx_max(model_n, URL_MAP[node], TOKEN_MAP.get(node, "ollama")) or None
+    api_type = {s["name"]: s.get("api_type", "ollama") for s in INFERENCE_SERVERS_LIST}.get(node, "ollama")
+    ctx, source = await _actual_ctx(node, model_n)
+    if not ctx and api_type == "ollama":
+        # Explicit num_ctx of the Modelfile at most; the GGUF training maximum is not what a load allocates.
+        from context_budget import fetch_ollama_num_ctx
+        ctx = await fetch_ollama_num_ctx(model_n, URL_MAP[node], TOKEN_MAP.get(node, "ollama")) or None
+        source = "modelfile" if ctx else ""
+    if not ctx and api_type != "ollama":
+        ctx, source = await _context_window_for_model(f"{model_n}@{node}"), "metadata"
     entry: dict = {
         "id": f"{model_n}@{node}", "object": "model",
         "owned_by": "moe-sovereign", "created": created,
@@ -240,12 +299,23 @@ async def _native_model_entry(model_n: str, node: str, created: int) -> Optional
     if ctx:
         entry["context_length"] = ctx
         entry["context_window"] = ctx
+        entry["context_source"] = source
     return entry
 
 
+def _mcp_context_tokens(node: str = "") -> int:
+    """Context a client can use with an MCP model: MoE flattens the conversation into one prompt of at most
+    MCP_NATIVE_MAX_PROMPT_CHARS and drops the oldest turns beyond that, so this, not the vendor's window, is the
+    limit at which a client has to compact. About 4 characters per token."""
+    from services.pipeline.mcp_native import prompt_limit_chars
+    return max(1, prompt_limit_chars(node) // 4)
+
+
 def _mcp_entry(model_n: str, node: str, created: int, display: str = "") -> dict:
+    ctx = _mcp_context_tokens(node)
     return {"id": f"{model_n}@{node}", "object": "model", "owned_by": "moe-sovereign", "created": created,
-            "description": f"Via MCP {display or node}", "display_name": f"{model_n} ({display or node})"}
+            "description": f"Via MCP {display or node}", "display_name": f"{model_n} ({display or node})",
+            "context_length": ctx, "context_window": ctx, "context_source": "prompt-limit"}
 
 
 def _mcp_model_entries(user_ctx: dict, perms: dict, created: int) -> list[dict]:
@@ -288,6 +358,44 @@ def _mcp_model_entries(user_ctx: dict, perms: dict, created: int) -> list[dict]:
 
 
 router = APIRouter()
+
+
+@router.get("/v1/moe/meta")
+async def moe_meta(raw_request: Request, model: str = ""):
+    """What the client may show next to a model: loaded context window, and for MCP (subscription) models the
+    quota windows, cost of the last call and the pace limits MoE applies. Fields the backend does not report are
+    absent; nothing is estimated."""
+    raw_key = _extract_api_key(raw_request)
+    user_ctx = await _validate_api_key(raw_key) if raw_key else {"error": "missing_key"}
+    if "error" in user_ctx:
+        return JSONResponse(status_code=401, content={"error": {
+            "message": "Invalid or missing API key", "type": "invalid_request_error", "code": "invalid_api_key"}})
+    model_n, _, node = (model or "").rpartition("@")
+    if not model_n or not node:
+        return JSONResponse(status_code=400, content={"error": {
+            "message": "query parameter 'model' must be <model>@<server>", "type": "invalid_request_error",
+            "code": "invalid_model"}})
+    perms = json.loads(user_ctx.get("permissions_json", "{}") or "{}")
+    await mcp_model_registry.refresh()
+    if node in mcp_model_registry.snapshot():
+        if not _endpoint_allowed(perms.get("model_endpoint") or [], model_n, node):
+            return JSONResponse(status_code=403, content={"error": {
+                "message": "model not granted to this key", "type": "invalid_request_error", "code": "model_not_granted"}})
+        info = await mcp_meta.describe(user_ctx["user_id"], node)
+        info["backend"] = "mcp"
+    elif node in URL_MAP:
+        if not _endpoint_allowed(perms.get("model_endpoint") or [], model_n, node):
+            return JSONResponse(status_code=403, content={"error": {
+                "message": "model not granted to this key", "type": "invalid_request_error", "code": "model_not_granted"}})
+        ctx, source = await _actual_ctx(node, model_n)
+        info = {"backend": "node", "server": node}
+        if ctx:
+            info["context"] = {"length": ctx, "source": source}
+    else:
+        return JSONResponse(status_code=404, content={"error": {
+            "message": "unknown server", "type": "invalid_request_error", "code": "model_not_found"}})
+    info["model"] = model
+    return JSONResponse(info)
 
 
 @router.get("/v1/models/{model_id}")
@@ -507,9 +615,13 @@ async def list_models(raw_request: Request):
                                 "display_name": f"{_wc_m} ({node})",
                             }
                             _wc_ctx = _wc_loaded.get(_wc_m)
+                            _wc_src = "loaded"
+                            if not _wc_ctx:
+                                _wc_ctx, _wc_src = (await _remembered_ctx(node)).get(_wc_m), "last-loaded"
                             if _wc_ctx:
                                 _wc_entry["context_length"] = _wc_ctx
                                 _wc_entry["context_window"] = _wc_ctx
+                                _wc_entry["context_source"] = _wc_src
                             native_models.append(_wc_entry)
                 except Exception:
                     # Unreachable node: a powered-down host keeps listing its last known models.
@@ -518,19 +630,24 @@ async def list_models(raw_request: Request):
                     mid = f"{_wc_m}@{node}"
                     if mid not in seen and mid not in existing_ids:
                         seen.add(mid)
-                        native_models.append({
+                        _as_entry: dict = {
                             "id": mid, "object": "model",
                             "owned_by": "moe-sovereign", "created": _model_created,
                             "description": f"Direkt via {node}",
                             "display_name": f"{_wc_m} ({node})",
-                        })
+                        }
+                        _as_ctx = (await _remembered_ctx(node)).get(_wc_m)
+                        if _as_ctx:
+                            _as_entry["context_length"] = _as_entry["context_window"] = _as_ctx
+                            _as_entry["context_source"] = "last-loaded"
+                        native_models.append(_as_entry)
                 continue
             model_id = f"{model_n}@{node}" if node else model_n
             if model_id not in seen and model_id not in existing_ids:
                 seen.add(model_id)
-                _ctx_len = (
-                    (await _node_loaded_ctx(node)).get(model_n) if node else None
-                ) or await _context_window_for_model(model_id)
+                _ctx_len, _ctx_src = await _actual_ctx(node, model_n) if node else (None, "")
+                if not _ctx_len and _api_type_map.get(node, "ollama") != "ollama":
+                    _ctx_len, _ctx_src = await _context_window_for_model(model_id), "metadata"
                 _native_entry: dict = {
                     "id":           model_id,
                     "object":       "model",
@@ -542,6 +659,7 @@ async def list_models(raw_request: Request):
                 if _ctx_len:
                     _native_entry["context_length"] = _ctx_len
                     _native_entry["context_window"] = _ctx_len
+                    _native_entry["context_source"] = _ctx_src
                 native_models.append(_native_entry)
 
     _user_conns_m: dict = {}
@@ -577,7 +695,7 @@ async def list_models(raw_request: Request):
                 # Tags are appended to 'name' so users can filter by capability.
                 # 'id' stays clean (model@conn) so API calls remain valid.
                 _disp = f"{_base} [{', '.join(_tags)}]" if _tags else _base
-                conn_models.append({
+                _conn_entry = {
                     "id":           _mid,
                     "object":       "model",
                     "owned_by":     "moe-sovereign",
@@ -585,7 +703,14 @@ async def list_models(raw_request: Request):
                     "name":         _disp,          # Open-WebUI uses 'name' for display
                     "display_name": _disp,          # MoE-internal compat
                     "description":  f"Via {_conn_name}" + (f" [{', '.join(_tags)}]" if _tags else ""),
-                })
+                }
+                # The connection's own context window (models_cache), so clients compact at the real limit
+                # instead of falling back to a guess.
+                _conn_ctx = _cm.get("context_window") if isinstance(_cm, dict) else None
+                if isinstance(_conn_ctx, (int, float)) and _conn_ctx > 0:
+                    _conn_entry["context_length"] = _conn_entry["context_window"] = int(_conn_ctx)
+                    _conn_entry["context_source"] = "connection"
+                conn_models.append(_conn_entry)
 
     return {
         "object": "list",

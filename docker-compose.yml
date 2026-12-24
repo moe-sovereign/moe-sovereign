@@ -518,7 +518,7 @@ services:
           memory: 2G
 
   # --- Harness bridge (optional, profile "harness") ---
-  # Runs the official agent CLIs (Claude Code, Codex, Grok Build, Antigravity) headless and exposes them as MCP
+  # Runs the official agent CLIs (Claude Code, Codex, Grok Build, Antigravity, Copilot, OpenCode free models) headless and exposes them as MCP
   # endpoints; MoE Sovereign lists their models as model@mcp-<server>. The image holds no credentials: log in once
   # per CLI with scripts/harness-login.sh, the logins live in the harness-home volume. Not published on the host;
   # only the other containers reach harness-bridge:8792. Read docs/system/mcp-subscription-terms-research.md first.
@@ -536,7 +536,9 @@ services:
       - HARNESS_MCP_TOKEN=${HARNESS_MCP_TOKEN:-}
       - HARNESS_MCP_ALLOWED_HOSTS=harness-bridge:8792,127.0.0.1:8792,localhost:8792
       - HARNESS_CLAUDE_MODELS=${HARNESS_CLAUDE_MODELS:-claude-sonnet-5-5,claude-opus-5-5,claude-haiku-5-5}
-      - HARNESS_MCP_MAX_PROMPT=${HARNESS_MCP_MAX_PROMPT:-120000}
+      - HARNESS_MCP_MAX_PROMPT=${HARNESS_MCP_MAX_PROMPT:-1000000}
+      - HARNESS_COPILOT_MODELS=${HARNESS_COPILOT_MODELS:-auto,claude-sonnet-5.5}
+      - HARNESS_OPENCODE_MODELS=${HARNESS_OPENCODE_MODELS:-}
     volumes:
       - harness-home:/home/harness
     security_opt:

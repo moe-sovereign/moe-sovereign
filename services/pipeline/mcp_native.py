@@ -26,13 +26,14 @@ from starlette.responses import JSONResponse, StreamingResponse
 
 import state
 from config import (
-    MCP_MAX_CALLS_PER_HOUR, MCP_MAX_CONCURRENT, MCP_NATIVE_MAX_PROMPT_CHARS, MCP_RATE_LIMIT_BURST,
+    MCP_MAX_CALLS_PER_HOUR, MCP_MAX_CONCURRENT, MCP_NATIVE_ARGV_MAX_PROMPT_CHARS, MCP_NATIVE_MAX_PROMPT_CHARS, MCP_RATE_LIMIT_BURST,
     MCP_RATE_LIMIT_RPS, MCP_WRITEBACK_MODE, rate_limits_to_list,
 )
 from services import mcp_model_client
 from services.inference import _audit_complete, _audit_create
 from services.pipeline.native_context import enrich_native_messages
 from services.pipeline.native_writeback import NativeWriteback
+from services import mcp_meta
 from services.rate_limiter import throttle
 from services.tracking import (
     _deregister_active_request, _increment_user_budget, _log_usage_to_db, _record_stage, _register_active_request,
@@ -124,6 +125,14 @@ def _turns(body: dict, api: str) -> tuple[str, list[tuple[str, str]]]:
     return "\n\n".join(p for p in system_parts if p and p.strip()), turns
 
 
+def prompt_limit_chars(node: str = "") -> int:
+    """Prompt budget of an MCP model endpoint: stdin harnesses get the full budget, argv harnesses (Copilot, OpenCode) less."""
+    name = (node or "").lower()
+    if "copilot" in name or "opencode" in name:
+        return min(MCP_NATIVE_MAX_PROMPT_CHARS, MCP_NATIVE_ARGV_MAX_PROMPT_CHARS)
+    return MCP_NATIVE_MAX_PROMPT_CHARS
+
+
 def conversation_to_prompt(body: dict, api: str, max_chars: int = MCP_NATIVE_MAX_PROMPT_CHARS) -> str:
     """Flatten a client conversation into one prompt of at most ``max_chars``.
 
@@ -173,7 +182,7 @@ def normalize_usage(usage: dict, prompt: str, answer: str) -> tuple[int, int]:
 
 # ── Wire formats ─────────────────────────────────────────────────────────────
 
-def build_response(api: str, request_id: str, model: str, text: str, pt: int, ct: int) -> dict:
+def build_response(api: str, request_id: str, model: str, text: str, pt: int, ct: int, meta: dict | None = None) -> dict:
     now = int(time.time())
     if api == "anthropic":
         return {"id": f"msg_{request_id}", "type": "message", "role": "assistant", "model": model,
@@ -183,9 +192,12 @@ def build_response(api: str, request_id: str, model: str, text: str, pt: int, ct
         return {"id": f"resp_{request_id}", "object": "response", "created_at": now, "status": "completed",
                 "model": model, "output": [_responses_message(request_id, text)],
                 "usage": {"input_tokens": pt, "output_tokens": ct, "total_tokens": pt + ct}}
-    return {"id": f"chatcmpl-{request_id}", "object": "chat.completion", "created": now, "model": model,
+    body = {"id": f"chatcmpl-{request_id}", "object": "chat.completion", "created": now, "model": model,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}}
+    if meta:
+        body["moe"] = meta
+    return body
 
 
 def _responses_message(request_id: str, text: str) -> dict:
@@ -199,7 +211,7 @@ def _sse(data: dict, event: str | None = None) -> str:
 
 
 def stream_events(api: str, request_id: str, model: str, text: str, pt: int, ct: int,
-                  include_usage: bool) -> list[str]:
+                  include_usage: bool, meta: dict | None = None) -> list[str]:
     """Complete SSE event sequence for one finished answer."""
     if api == "anthropic":
         msg = build_response(api, request_id, model, "", pt, 0)
@@ -246,7 +258,7 @@ def stream_events(api: str, request_id: str, model: str, text: str, pt: int, ct:
     ]
     if include_usage:
         out.append(_sse({**base, "choices": [], "usage": {"prompt_tokens": pt, "completion_tokens": ct,
-                                                          "total_tokens": pt + ct}}))
+                                                          "total_tokens": pt + ct}, **({"moe": meta} if meta else {})}))
     out.append("data: [DONE]\n\n")
     return out
 
@@ -339,7 +351,7 @@ async def forward_mcp(request, body: dict, endpoint: dict, user_ctx: dict, permi
         body = await enrich_native_messages(body, model=endpoint["model"], user_id=user_id,
                                             permissions=permissions, api=api, trace_id=request_id)
     try:
-        prompt = conversation_to_prompt(body, api)
+        prompt = conversation_to_prompt(body, api, prompt_limit_chars(endpoint["node"]))
     except PromptTooLarge as exc:
         return JSONResponse(error_body(api, request_id, "prompt_too_large", str(exc)), status_code=413)
 
@@ -363,7 +375,9 @@ async def forward_mcp(request, body: dict, endpoint: dict, user_ctx: dict, permi
     headers = {"X-MoE-Native-Context": mode, "X-MoE-Backend": "mcp"}
     if body.get("tools"):
         headers["X-MoE-MCP-Tools"] = "ignored"
-    outcome: dict = {"status": "error", "text": "", "pt": 0, "ct": 0}
+    outcome: dict = {"status": "error", "text": "", "pt": 0, "ct": 0, "meta": {}}
+    # Known before the call: the subscription quota seen last and the hourly pace limit (streams cannot add headers later).
+    headers.update(mcp_meta.header_values({}, await mcp_meta.stored_quota(endpoint["node"])))
 
     async def call() -> dict:
         return await ask_limited(endpoint["node"], endpoint["url"], endpoint.get("token") or "",
@@ -380,6 +394,8 @@ async def forward_mcp(request, body: dict, endpoint: dict, user_ctx: dict, permi
                             session_id=session_id or "", api_key_id=key_id,
                             origin=f"mcp:{endpoint['node']}", promote=MCP_WRITEBACK_MODE == "full")
         pt, ct = outcome["pt"], outcome["ct"]
+        if outcome["status"] == "ok":
+            await mcp_meta.record(user_id, endpoint["node"], public_model, outcome["meta"], pt, ct)
         await _audit_complete(audit, {"usage": {"prompt_tokens": pt, "completion_tokens": ct}}, pt, ct,
                               "completed" if outcome["status"] == "ok" else outcome["status"])
         await _deregister_active_request(request_id)
@@ -392,6 +408,7 @@ async def forward_mcp(request, body: dict, endpoint: dict, user_ctx: dict, permi
     def settle(result: dict) -> None:
         outcome["text"] = result["result"]
         outcome["pt"], outcome["ct"] = normalize_usage(result.get("usage") or {}, prompt, result["result"])
+        outcome["meta"] = mcp_meta.clean_meta(result.get("meta"))
         outcome["status"] = "ok"
 
     if not body.get("stream"):
@@ -407,8 +424,9 @@ async def forward_mcp(request, body: dict, endpoint: dict, user_ctx: dict, permi
                                 status_code=_ERROR_STATUS.get(code, 502), headers=headers)
         finally:
             await asyncio.shield(account())
+        headers.update(mcp_meta.header_values(outcome["meta"]))
         return JSONResponse(build_response(api, request_id, public_model, outcome["text"], outcome["pt"],
-                                           outcome["ct"]), headers=headers)
+                                           outcome["ct"], outcome["meta"]), headers=headers)
 
     include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
 
@@ -427,7 +445,7 @@ async def forward_mcp(request, body: dict, endpoint: dict, user_ctx: dict, permi
                 yield _stream_error(api, request_id, code, message)
                 return
             for event in stream_events(api, request_id, public_model, outcome["text"], outcome["pt"],
-                                       outcome["ct"], include_usage):
+                                       outcome["ct"], include_usage, outcome["meta"]):
                 yield event
         except asyncio.CancelledError:
             outcome["status"] = "cancelled"

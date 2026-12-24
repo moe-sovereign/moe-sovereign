@@ -18,6 +18,8 @@ HARNESSES = (
     ("codex", "Codex Agent"),
     ("grok", "Grok Agent"),
     ("agy", "Antigravity Agent"),
+    ("copilot", "Copilot Agent"),
+    ("opencode", "OpenCode Free Agent"),
 )
 
 

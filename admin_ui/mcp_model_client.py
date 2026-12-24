@@ -235,7 +235,10 @@ def parse_ask_result(text: str) -> dict:
     if not isinstance(result, str):
         raise McpModelError("mcp_protocol_error", "ask result carries no text")
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-    return {"result": result, "usage": usage, "session_id": data.get("session_id")}
+    meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+    if meta.get("cost_usd") is None and isinstance(data.get("cost_usd"), (int, float)):
+        meta = {**meta, "cost_usd": data["cost_usd"]}
+    return {"result": result, "usage": usage, "session_id": data.get("session_id"), "meta": meta}
 
 
 async def ask(url: str, token: str, *, model: str, prompt: str, timeout: float,

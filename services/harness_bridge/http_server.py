@@ -12,6 +12,8 @@ One MCP endpoint per harness keeps the contract unambiguous for MoE:
     /codex/mcp    -> codex_ask,  harness_models
     /grok/mcp     -> grok_ask,   harness_models
     /agy/mcp      -> agy_ask,    harness_models
+    /copilot/mcp  -> copilot_ask, harness_models
+    /opencode/mcp -> opencode_ask, harness_models
 
 Plain HTTP helpers: ``GET /health`` (no auth, only {"status":"ok"}, used by the
 container health check) and ``GET /status`` (bearer auth: CLI versions and
@@ -23,7 +25,7 @@ Hardening compared with the stdio server (network callers are less trusted):
   refuses to start without a token of at least 32 characters.
 * Runs are always ``read-only`` and always use the bridge sandbox workspace;
   remote callers cannot choose ``mode`` or ``cwd``.
-* Prompts are capped (argv limit of the CLIs, default 120000 characters).
+* Prompts are capped (default 1000000 characters; Copilot and OpenCode still take the prompt as an argument and are limited to 100000).
 * DNS-rebinding protection with an explicit Host allowlist.
 
 Environment:
@@ -33,7 +35,7 @@ Environment:
     HARNESS_MCP_ALLOWED_HOSTS   comma list of Host headers (default: bind host,
                                 127.0.0.1, localhost, host.docker.internal, harness-bridge — each with port)
     HARNESS_MCP_HARNESSES       comma list of harnesses to expose (default all)
-    HARNESS_MCP_MAX_PROMPT      prompt cap in characters (default 120000)
+    HARNESS_MCP_MAX_PROMPT      prompt cap in characters (default 1000000)
     HARNESS_CLAUDE_MODELS       comma list of full Claude model IDs offered in
                                 addition to the CLI aliases
     HARNESS_HOME                home directory holding the login profiles (default /home/harness)
@@ -62,6 +64,8 @@ _TITLES = {
     "codex": "OpenAI Codex CLI (ChatGPT subscription)",
     "grok": "xAI Grok Build CLI (grok.com subscription)",
     "agy": "Google Antigravity CLI (subscription)",
+    "copilot": "GitHub Copilot CLI (Copilot subscription)",
+    "opencode": "OpenCode CLI (free Zen models)",
 }
 _EFFORT = {"", "low", "medium", "high", "xhigh", "max"}
 
@@ -70,7 +74,7 @@ def _env_list(name: str, default: str = "") -> list[str]:
     return [v.strip() for v in os.getenv(name, default).split(",") if v.strip()]
 
 
-MAX_PROMPT = int(os.getenv("HARNESS_MCP_MAX_PROMPT", "120000"))
+MAX_PROMPT = int(os.getenv("HARNESS_MCP_MAX_PROMPT", "1000000"))
 
 
 def list_models(harness: str) -> dict:

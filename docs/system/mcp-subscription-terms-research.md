@@ -49,7 +49,8 @@ Not used by the bridge, listed for orientation (terms read, no bridge exists in 
 
 | Vendor | Finding |
 |---|---|
-| GitHub Copilot | The CLI, ACP and headless use are documented by the vendor; one person per login. Lowest concern of those reviewed. |
+| GitHub Copilot | The CLI, ACP and headless use are documented by the vendor; one person per login. Lowest concern of those reviewed. Each call uses one premium request of the signed-in plan (the CLI reports it), so the quota, not the terms, is the practical limit. |
+| OpenCode free models (OpenCode Zen) | Not a subscription: the vendor offers a limited free tier through its own CLI. The [Zen documentation](https://opencode.ai/docs/zen/) (read 2026-12-23) states per model what happens to the data: some free models are documented as not used for training, others are retained and used to improve the model, and the NVIDIA trial endpoints ask not to submit personal or confidential data. The free tier has a usage limit (HTTP 429 with a waiting time). Whether a gateway may serve other people through that free tier was not assessed; the bridge serves one operator. |
 | Kimi Code | API-key use in third-party tools is supported; altering the User-Agent is forbidden. |
 | Z.ai (GLM Coding Plan) | Calls "from your own applications, bots … or other systems", proxying and multi-user use are barred. Highest concern of those reviewed. |
 | Qwen / Alibaba Coding Plan | Terms not found. No statement made. |

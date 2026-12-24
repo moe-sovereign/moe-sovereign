@@ -15,10 +15,10 @@ through MoE Sovereign.
 
 ## Purpose
 
-Agent CLIs such as Claude Code, Codex, Grok Build and Google Antigravity use
+Agent CLIs such as Claude Code, Codex, Grok Build, Google Antigravity, GitHub Copilot and OpenCode use
 their own subscription login. The *harness bridge* (`harness-mcp`, outside
 this repository) exposes each CLI as an MCP server with one text tool
-(`claude_ask`, `codex_ask`, `grok_ask`, `agy_ask`). MoE Sovereign can register
+(`claude_ask`, `codex_ask`, `grok_ask`, `agy_ask`, `copilot_ask`, `opencode_ask`). MoE Sovereign can register
 such an MCP server and offer its models as native `model@server` IDs, for
 example `claude-sonnet-5-5@mcp-claude-agent`.
 
@@ -39,7 +39,9 @@ harness models.
    key's `user_connections_json`.
 3. `services/pipeline/mcp_native.py` optionally enriches the conversation,
    flattens it into one bounded prompt (`MCP_NATIVE_MAX_PROMPT_CHARS`, default
-   100000 characters; oldest turns are dropped first), and calls the ask tool
+   800000 characters, about 200000 tokens; Copilot and OpenCode take the prompt as a
+   command-line argument and stay at `MCP_NATIVE_ARGV_MAX_PROMPT_CHARS`, 100000;
+   oldest turns are dropped first), and calls the ask tool
    through `services/mcp_model_client.py` (MCP Streamable HTTP).
 4. The answer is returned in the client's wire format (JSON or SSE with
    keep-alives), usage is logged (estimated when the harness reports none), and
