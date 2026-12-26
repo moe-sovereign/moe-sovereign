@@ -56,3 +56,20 @@ answer of an MoE model. Register it in `~/.config/opencode/tui.jsonc`:
 Copy the file next to that config. `MOE_META_TOAST=0` turns the notice off. The model discovery plugin that registers
 the MoE models should use `context_length` as the model's context limit and a small fallback (for example 32768) when it
 is missing, so that OpenCode compacts before the real limit is reached.
+
+
+## Model catalog: sources and free models
+
+`GET /v1/models` marks where each entry comes from in `moe.source`:
+
+| `moe.source` | Entries |
+|---|---|
+| `connection` | models of the caller's active API connections (`model@connection`) |
+| `endpoint` | `model@node` grants of the key |
+| `mcp` | models of MCP model servers (subscription agents) |
+| `mode` | MoE modes and expert templates |
+| `local` | key-less list: models of the configured inference nodes |
+
+Free models carry `tags: ["free"]` and `moe.free: true`. The flag comes from the tags in the connection's model list, from a `:free` or `-free` model id, or from the OpenCode bridge, which only offers free models. Nothing else is guessed.
+
+Without an API key only the local inference nodes are listed (`PUBLIC_MODELS_MODE`, default `local`); an invalid key returns 401. The OpenCode plugin can show a subset with `MOE_MODEL_SOURCES=connection,mcp` (comma separated, default all).

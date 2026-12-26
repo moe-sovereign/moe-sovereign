@@ -3,6 +3,8 @@
 import asyncio
 import hashlib
 import json
+import re
+import os
 import logging
 import time
 from typing import Optional
@@ -103,6 +105,11 @@ async def _get_public_models(created: int) -> list:
                 rows = await cur.fetchall()
         result = []
         for r in rows:
+            # model_metadata also holds model@connection rows of private user connections
+            # (the indexer covers them); without a key only global nodes may be listed.
+            suffix = r["model_id"].rsplit("@", 1)[1] if "@" in r["model_id"] else None
+            if suffix is not None and suffix not in URL_MAP:
+                continue
             entry: dict = {
                 "id":             r["model_id"],
                 "object":         "model",
@@ -115,6 +122,104 @@ async def _get_public_models(created: int) -> list:
     except Exception as _e:
         logger.warning("_get_public_models failed: %s", _e)
     return []
+
+_FREE_ID_SUFFIXES = (":free", "-free")
+_FREE_BADGE = re.compile(r"\[[^\]]*\bfree\b", re.I)
+
+
+def _is_free(model_id: str, tags) -> bool:
+    base = (model_id or "").rsplit("@", 1)[0]
+    return "free" in {str(t).lower() for t in tags or []} or base.endswith(_FREE_ID_SUFFIXES)
+
+
+def _tag_entry(entry: dict, source: str, tags=None) -> dict:
+    """Mark where a /v1/models entry comes from (moe.source: connection, endpoint, mcp, mode, local) and
+    whether it is free, so a client can filter. Free is taken from the tags of the connection's model cache
+    or from the model id (":free" / "-free"); it is never guessed otherwise."""
+    moe = entry.setdefault("moe", {})
+    moe["source"] = source
+    tag_list = [str(t) for t in (tags if tags is not None else entry.get("tags") or [])]
+    free = _is_free(entry.get("id", ""), tag_list)
+    if free and "free" not in {t.lower() for t in tag_list}:
+        tag_list.append("free")
+    if tag_list:
+        entry["tags"] = tag_list
+    if free:
+        moe["free"] = True
+        for key in ("display_name", "name"):
+            if entry.get(key) and not _FREE_BADGE.search(entry[key]):
+                entry[key] = f"{entry[key]} [free]"
+    return entry
+
+
+def _public_models_mode() -> str:
+    mode = os.getenv("PUBLIC_MODELS_MODE", "local").strip().lower()
+    return mode if mode in ("local", "none", "metadata") else "local"
+
+
+async def _public_local_models(created: int) -> list:
+    """Models served by the globally configured inference nodes (live), for callers without an API key.
+    Sleeping or unreachable nodes are left out; nothing from user connections or model_metadata."""
+    api_types = {s["name"]: s.get("api_type", "ollama") for s in INFERENCE_SERVERS_LIST}
+
+    async def one(node: str) -> list:
+        try:
+            if await _node_hidden(node):
+                return []
+            ids = await _node_model_ids(node)
+            loaded = await _node_loaded_ctx(node)
+        except Exception:  # noqa: BLE001 - an unreachable node simply has no public models
+            return []
+        remembered = await _remembered_ctx(node)
+        out = []
+        for name in ids:
+            entry: dict = {"id": f"{name}@{node}", "object": "model", "owned_by": "moe-sovereign",
+                           "created": created, "description": f"Direkt via {node}",
+                           "display_name": f"{name} ({node})"}
+            ctx, source = loaded.get(name), "loaded"
+            if not ctx:
+                ctx, source = remembered.get(name), "last-loaded"
+            if ctx:
+                entry["context_length"] = entry["context_window"] = ctx
+                entry["context_source"] = source
+            out.append(_tag_entry(entry, "local"))
+        return out
+
+    nodes = [n for n in URL_MAP if api_types.get(n, "ollama") != "mcp"]
+    return [e for part in await asyncio.gather(*(one(n) for n in nodes)) for e in part]
+
+
+async def _public_models_response(created: int) -> list:
+    """PUBLIC_MODELS_MODE: local (default) = local nodes only, none = empty, metadata = former model_metadata dump."""
+    mode = _public_models_mode()
+    if mode == "none":
+        return []
+    if mode == "metadata":
+        return await _get_public_models(created)
+    return await _public_local_models(created)
+
+
+def _connection_model_entry(conn_name: str, cm, created: int) -> Optional[dict]:
+    """One /v1/models entry of a user connection's models_cache (shared by the list and /v1/models/{id})."""
+    if isinstance(cm, dict):
+        raw, tags = cm.get("id") or "", cm.get("tags") or []
+    else:
+        raw, tags = str(cm), []
+    base = raw.rsplit("@", 1)[0] if "@" in raw else raw
+    if not base:
+        return None
+    disp = f"{base} [{', '.join(tags)}]" if tags else base
+    entry: dict = {
+        "id": f"{base}@{conn_name}", "object": "model", "owned_by": "moe-sovereign", "created": created,
+        "name": disp, "display_name": disp,
+        "description": f"Via {conn_name}" + (f" [{', '.join(tags)}]" if tags else ""),
+    }
+    ctx = cm.get("context_window") if isinstance(cm, dict) else None
+    if isinstance(ctx, (int, float)) and ctx > 0:
+        entry["context_length"] = entry["context_window"] = int(ctx)
+        entry["context_source"] = "connection"
+    return _tag_entry(entry, "connection", tags)
+
 
 # Per-node loaded-context cache: {node: (monotonic_ts, {model_name: num_ctx})}
 _node_loaded_ctx_cache: dict = {}
@@ -300,7 +405,7 @@ async def _native_model_entry(model_n: str, node: str, created: int) -> Optional
         entry["context_length"] = ctx
         entry["context_window"] = ctx
         entry["context_source"] = source
-    return entry
+    return _tag_entry(entry, "endpoint")
 
 
 def _mcp_context_tokens(node: str = "") -> int:
@@ -313,9 +418,11 @@ def _mcp_context_tokens(node: str = "") -> int:
 
 def _mcp_entry(model_n: str, node: str, created: int, display: str = "") -> dict:
     ctx = _mcp_context_tokens(node)
-    return {"id": f"{model_n}@{node}", "object": "model", "owned_by": "moe-sovereign", "created": created,
-            "description": f"Via MCP {display or node}", "display_name": f"{model_n} ({display or node})",
-            "context_length": ctx, "context_window": ctx, "context_source": "prompt-limit"}
+    entry = {"id": f"{model_n}@{node}", "object": "model", "owned_by": "moe-sovereign", "created": created,
+             "description": f"Via MCP {display or node}", "display_name": f"{model_n} ({display or node})",
+             "context_length": ctx, "context_window": ctx, "context_source": "prompt-limit"}
+    # The OpenCode bridge only offers free models.
+    return _tag_entry(entry, "mcp", ["free"] if "opencode" in node.lower() else [])
 
 
 def _mcp_model_entries(user_ctx: dict, perms: dict, created: int) -> list[dict]:
@@ -400,6 +507,10 @@ async def moe_meta(raw_request: Request, model: str = ""):
 
 @router.get("/v1/models/{model_id}")
 async def get_model(model_id: str, raw_request: Request):
+    return await _get_model(model_id, raw_request)
+
+
+async def _get_model(model_id: str, raw_request: Request):
     """Return info for a single model by ID (OpenAI-compatible).
 
     Hermes and other OpenAI-compatible clients call this endpoint to probe
@@ -458,6 +569,19 @@ async def get_model(model_id: str, raw_request: Request):
             if served or f"{model_n}@{node}" in allowed:
                 return await _native_model_entry(model_n, node, _created)
 
+    # Model of one of the user's active connections: the same set /v1/models lists.
+    if model_n:
+        try:
+            _conns = json.loads(user_ctx.get("user_connections_json", "{}") or "{}")
+        except Exception:  # noqa: BLE001
+            _conns = {}
+        _cfg = _conns.get(node)
+        if _cfg and _cfg.get("api_type") != "mcp":
+            for _cm in _cfg.get("models_cache", []):
+                _found = _connection_model_entry(node, _cm, _created)
+                if _found and _found["id"] == model_id:
+                    return _found
+
     # MCP model endpoint (agent harness bridge): admin server or private connection.
     if model_n:
         await mcp_model_registry.refresh()
@@ -493,6 +617,10 @@ async def _asleep_cached_models(node: str) -> list:
 
 @router.get("/v1/models")
 async def list_models(raw_request: Request):
+    return await _list_models(raw_request)
+
+
+async def _list_models(raw_request: Request):
     raw_key  = _extract_api_key(raw_request)
     # ── Diagnostic auth log ──────────────────────────────────────────────────
     # key_id is a truncated SHA-256 of the raw key — safe to log (see the
@@ -516,12 +644,17 @@ async def list_models(raw_request: Request):
         _origin_ip, _hdr_source, _key_id, _key_len, _is_moe_sk,
     )
     # ── End diagnostic block ───────────────────────────────────────────────
-    user_ctx = await _validate_api_key(raw_key) if raw_key else {"error": "missing_key"}
+    if not raw_key:
+        # No key: only what PUBLIC_MODELS_MODE allows (default: the local inference nodes).
+        return JSONResponse(content={"object": "list", "data": await _public_models_response(int(time.time()))})
+    user_ctx = await _validate_api_key(raw_key)
     if "error" in user_ctx:
-        # Unauthenticated: return public model list from model_metadata (for context-window discovery)
-        _pub_created = int(time.time())
-        _pub_models  = await _get_public_models(_pub_created)
-        return JSONResponse(content={"object": "list", "data": _pub_models})
+        # An invalid key is an error, not a reason to show another list.
+        return JSONResponse(status_code=401, content={"error": {
+            "message": "Invalid or missing API key",
+            "type":    "invalid_request_error",
+            "code":    "invalid_api_key",
+        }})
 
     user_perms        = json.loads(user_ctx.get("permissions_json", "{}"))
     allowed_modes     = user_perms.get("moe_mode")
@@ -677,40 +810,15 @@ async def list_models(raw_request: Request):
         if (_conn_cfg or {}).get("api_type") == "mcp":
             continue  # listed above, subject to the mcp_connections feature
         for _cm in _conn_cfg.get("models_cache", []):
-            # models_cache may contain rich dicts {id, ...} or legacy plain strings.
-            # Strip any existing @node suffix so we don't produce model@node@conn double-suffixes.
-            if isinstance(_cm, dict):
-                _raw  = _cm.get("id") or ""
-                _tags = _cm.get("tags") or []
-            else:
-                _raw  = str(_cm)
-                _tags = []
-            _base = _raw.rsplit("@", 1)[0] if "@" in _raw else _raw
-            if not _base:
-                continue
-            _mid = f"{_base}@{_conn_name}"
-            if _mid not in _seen_conn:
-                _seen_conn.add(_mid)
-                # 'name' is the field Open-WebUI displays in the model selector.
-                # Tags are appended to 'name' so users can filter by capability.
-                # 'id' stays clean (model@conn) so API calls remain valid.
-                _disp = f"{_base} [{', '.join(_tags)}]" if _tags else _base
-                _conn_entry = {
-                    "id":           _mid,
-                    "object":       "model",
-                    "owned_by":     "moe-sovereign",
-                    "created":      _model_created,
-                    "name":         _disp,          # Open-WebUI uses 'name' for display
-                    "display_name": _disp,          # MoE-internal compat
-                    "description":  f"Via {_conn_name}" + (f" [{', '.join(_tags)}]" if _tags else ""),
-                }
-                # The connection's own context window (models_cache), so clients compact at the real limit
-                # instead of falling back to a guess.
-                _conn_ctx = _cm.get("context_window") if isinstance(_cm, dict) else None
-                if isinstance(_conn_ctx, (int, float)) and _conn_ctx > 0:
-                    _conn_entry["context_length"] = _conn_entry["context_window"] = int(_conn_ctx)
-                    _conn_entry["context_source"] = "connection"
-                conn_models.append(_conn_entry)
+            _entry = _connection_model_entry(_conn_name, _cm, _model_created)
+            if _entry and _entry["id"] not in _seen_conn:
+                _seen_conn.add(_entry["id"])
+                conn_models.append(_entry)
+
+    for _lst, _src in ((main_models, "mode"), (user_tmpl_models, "mode"), (claude_models, "mode"),
+                       (native_models, "endpoint")):
+        for _e in _lst:
+            _tag_entry(_e, _src)
 
     return {
         "object": "list",
