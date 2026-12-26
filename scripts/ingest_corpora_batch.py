@@ -185,6 +185,7 @@ def ingest_into_neo4j(records: List[Dict[str, Any]], uri: str, user: str, passwo
         WITH item, c
         UNWIND item.entities AS entity_name
         MERGE (e:Entity {name: entity_name})
+          ON CREATE SET e.source = 'document'
         MERGE (c)-[:MENTIONS]->(e)
         """
         

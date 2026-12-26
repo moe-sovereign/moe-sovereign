@@ -23,7 +23,7 @@
 
 Commercial AI APIs process every request on infrastructure the customer neither owns nor can inspect. Training-data extraction, prompt logging, and retroactive policy changes are documented incidents. The European regulatory framework --- in particular GDPR Articles 25 and 32 --- mandates data protection by design, a requirement difficult to discharge with an opaque black box in a foreign jurisdiction.
 
-**MoE Sovereign** is a fully self-hosted multi-model orchestrator with template-based expert routing that runs entirely on your own hardware. No data leaves your network. No cloud dependency. No vendor lock-in.
+**MoE Sovereign** is a fully self-hosted multi-model orchestrator with template-based expert routing that runs entirely on your own hardware. In its default configuration no data leaves your network and there is no cloud dependency. Optional connections to external inference providers or agent CLIs (for example the MCP model endpoints) are off by default, policy-controlled and send the affected prompts to that provider; `local_only` keys never use them.
 
 ---
 
@@ -36,6 +36,17 @@ flowchart TD
         OW["Open WebUI"]
         API["Any OpenAI Client"]
     end
+
+    Facade{"API facade<br/>MoE mode / template<br/>or native model?"}
+
+    subgraph Gateway["Native Gateway (no planner, no experts)"]
+        Resolve["Resolve endpoint<br/><i>grants, own connections,<br/>pinned or floating</i>"]
+        Guards["Guards<br/><i>local_only, protocol,<br/>rate limit</i>"]
+        Enrich["Enrich (enriched keys)<br/><i>graph facts + agent cache</i>"]
+        Writeback["Write-back (enriched keys)<br/><i>judge-approved, then cache + graph</i>"]
+        Resolve --> Guards --> Enrich
+    end
+    NativeLLM["Native model<br/><i>one Ollama / OpenAI / Messages endpoint</i>"]
 
     subgraph Orchestrator["MoE Orchestrator (LangGraph)"]
         Cache{"L0/L1 Cache<br/>Valkey + ChromaDB"}
@@ -62,7 +73,15 @@ flowchart TD
         PG[("PostgreSQL<br/>Users & Checkpoints")]
     end
 
-    Clients -->|"/v1/chat/completions<br/>/v1/messages<br/>/v1/responses"| Cache
+    Clients -->|"/v1/chat/completions<br/>/v1/messages<br/>/v1/responses"| Facade
+    Facade -->|"moe-*, moe-auto, template"| Cache
+    Facade -->|"model or model@node"| Resolve
+    Enrich --> NativeLLM
+    Guards -->|"rejected: 403 / 422"| Clients
+    NativeLLM -->|"answer, streamed as it arrives"| Clients
+    NativeLLM -.->|"copy of the final answer"| Writeback
+    Enrich -.->|"read"| Neo4j
+    Writeback -.->|"ingest"| Kafka
     Cache -->|Miss| Planner
     Cache -->|Hit| Response
     Planner --> E1
@@ -77,15 +96,27 @@ flowchart TD
     GapCheck -->|"COMPLETE"| Response["Response"]
     GapCheck -->|"NEEDS_MORE_INFO"| Replan
     Replan -->|"inject gap context"| Planner
+    Response -->|"answer / SSE stream"| Clients
     Response -->|Ingest| Kafka
     Kafka --> Neo4j
     Response -->|Cache Write| Chroma
     Judge -.->|"Retry on<br/>low score"| Planner
 
     style Orchestrator fill:#f0f4ff,stroke:#4a6fa5
+    style Gateway fill:#f3e8ff,stroke:#7b4fa5
     style Experts fill:#e8f5e9,stroke:#388e3c
     style Storage fill:#fff8e1,stroke:#f9a825
 ```
+
+### Two paths: pipeline and Native Gateway
+
+A `moe-*` model, a template or `moe-auto` runs the LangGraph pipeline described below. A request for a **native
+model** (`model` or `model@node`, no template) skips planner and experts and passes through the **Native Gateway**
+instead: it resolves the endpoint from the key's grants and the user's own connections, enforces `local_only`,
+protocol and rate limits, and, for keys in *enriched* mode, attaches the user's recorded graph facts and agent-cache
+hits before the call and stores the judge-approved answer afterwards. This gives a single model persistent knowledge
+without a full orchestration round; it does not make the model more capable. Details:
+[Native Gateway](docs/system/native-gateway.md).
 
 ### Pipeline Stages
 
@@ -245,6 +276,7 @@ The orchestrator started as an 11 190-line monolith in `main.py`. A 14-phase spl
 | **47** | Trivial Low-Confidence T2 Rescue | `TRIVIAL_LOW_CONF_RESCUE_ENABLED` (default: `true`): when a query is cost-tier-limited to a single T1 expert (trivial complexity), the orchestrator still escalates to one T2 model if the T1 answer comes back low-confidence or empty. Medium/high T1 answers keep the cost saving — only genuine low-quality responses trigger the rescue. The decision is captured in `moe_tier_escalation_total` (`t1_cost_kept` vs `t2_escalated`). Set to `false` to restore strict "trivial tasks never touch T2" behaviour. |
 | **49** | Inference Server Dependency Provisioning | Adding a new inference server via the regular dashboard `/save` (not just the first-run setup wizard) now provisions all required dependencies automatically: `ontology_enabled` servers get a curator template cloned and their curator model pulled via the shared `_provision_added_servers()` helper (also used by `/setup/save`). If the new server's name matches previously-orphaned `model_endpoint` permissions, a log line reports how many become valid again (`scan_stale_model_endpoint_permissions` diff). `restart_orchestrator()` — already called by `/save` — refreshes `URL_MAP` and GPU semaphores for the new node. |
 | **50** | Augmented Tool Path for Agentic Clients | Opt-in enrichment layer (`agent_cache` / `agent_graphrag` / `agent_ingest`, settable per CC profile or Expert Template — Admin UI and User Portal) that sits between the tool-calling fast path (feature 44) and the tool model, invisible to the client. On the first turn of an agentic session (Claude Code CLI, OpenCode, any `tools`-array client): injects tenant-scoped Neo4j context into the tool model's system prompt (`agent_graphrag`), and serves confidence-gated cache hits for genuinely informational queries — never for tool-use decisions or mutation tasks, and never when `tool_choice: "required"` (`agent_cache`). On any clean session completion: writes the answer back at confidence 0.6 and publishes it to the same Kafka ingestion topic the interactive pipeline uses; an async judge re-score promotes it to 0.9 (unlocking future cache hits) or flags it as bad (`agent_ingest`). All three default off, fail open on timeout (300 ms cache / 2 s GraphRAG), and add zero latency to a passing-through request. See `docs/reference/expert-template-guide.md#augmented-tool-path-agentic-clients` for full operational details. (`services/agent_enrichment.py`, `services/pipeline/anthropic.py`, `services/pipeline/chat.py`) |
+| **51** | Host-centric Inference Inventory & Power Management | Inference servers are modelled as hosts (OS IP, optional BMC, Wake-on-LAN, SSH shutdown with key and ssh_config alias) that own instances (port + API settings). PostgreSQL is the source of truth; `INFERENCE_SERVERS` is a generated projection. A host is shut down only after **every** instance exceeded its keepalive **and** no model is loaded; requests prefer awake hosts and wake a sleeping one only when the model exists nowhere else, bounded by the request deadline. Last-known model lists are cached so sleeping hosts stay visible. Redfish power control verified on N07-M10 (shutdown ≤ 30 s, boot ≈ 122 s to SSH, 2026-12-15, single run). See [Inference Hosts & Power](docs/admin/inference-hosts.md). |
 
 ---
 
@@ -391,11 +423,19 @@ flowchart LR
 | **Continue.dev** | `/v1/chat/completions` or `/v1/responses` | Add in `.continue/config.json` |
 | **Open WebUI** | `/v1/chat/completions` | Add as OpenAI-compatible connection |
 
+**Subscription CLIs as models (optional, off by default).** An operator can register an agent harness bridge
+(Claude Code, Codex, Grok Build, Antigravity) as an MCP model server. Its models then appear as `model@mcp-<server>`,
+use the same native context policy, API permissions and Live Monitoring as other endpoints, and never satisfy
+`local_only`. Using a vendor subscription this way may violate the vendor's terms; read
+[MCP model endpoints](https://docs.moe-sovereign.org/system/mcp-harness-models/#subscription-terms-and-operator-responsibility)
+(with the [AI research on the vendors' terms, captured 2026-12-23](https://docs.moe-sovereign.org/system/mcp-subscription-terms-research/))
+before enabling it.
+
 ---
 
 ## Ecosystem & Integrations
 
-- [openDesk Edu](https://github.com/opendesk-edu/opendesk-edu) —
+- openDesk Edu —
   Educational digital workplace for universities, with planned
   integration of MoE Sovereign as a self-hosted AI orchestration layer.
 
@@ -447,6 +487,8 @@ Full documentation: **[docs.moe-sovereign.org](https://docs.moe-sovereign.org)**
 | [Architecture](https://docs.moe-sovereign.org/system/architecture/) | System design, data flow, pipeline |
 | [Expert Templates](https://docs.moe-sovereign.org/guide/templating-guide/) | Template design and LLM routing |
 | [Agent Profiles](https://docs.moe-sovereign.org/guide/agent-profiles/) | Claude Code, OpenCode, Aider, Continue.dev |
+| [MCP Model Endpoints](https://docs.moe-sovereign.org/system/mcp-harness-models/) | Agent harness bridge, monitoring, subscription-terms disclaimer |
+| [MCP Subscription Terms Research](https://docs.moe-sovereign.org/system/mcp-subscription-terms-research/) | AI-assisted reading of vendor terms, captured 2026-12-23 |
 | [GPU Monitoring](https://docs.moe-sovereign.org/deployment/gpu-monitoring/) | Node-exporter + Grafana for inference nodes |
 | [Import / Export](https://docs.moe-sovereign.org/reference/import-export/) | Templates, profiles, and knowledge bundles |
 | [Deployment](https://docs.moe-sovereign.org/deployment/) | LXC, Docker, Podman, Kubernetes, OpenShift |
@@ -543,6 +585,15 @@ MoE Sovereign is a research and productivity tool. AI-generated output may be in
 **Medical** and **legal** expert outputs do not constitute professional advice.
 All AI output should be verified independently.
 See [PRIVACY.md](docs/PRIVACY.md) for data handling details.
+
+**Third-party subscriptions.** The optional MCP model endpoints can route requests through CLIs that run under a
+consumer or prosumer subscription (for example Anthropic, Google, OpenAI, xAI, GitHub, Z.ai). These providers' terms restrict
+automated, shared or indirect use of such plans, and may suspend accounts for it. Storing and re-serving their output through
+the knowledge base and cache goes further than relaying a single answer. MoE Sovereign makes no statement that any
+such use is permitted. You are responsible for checking the current terms and for the consequences; see
+[the details and sources](docs/system/mcp-harness-models.md#subscription-terms-and-operator-responsibility)
+and the [AI-assisted research on the vendors' terms, captured 2026-12-23](docs/system/mcp-subscription-terms-research.md)
+(not legal advice, not an audit).
 
 ---
 

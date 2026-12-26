@@ -335,7 +335,7 @@ from metrics import (
     PROM_TOKENS, PROM_REQUESTS, PROM_BUDGET_EXCEEDED, PROM_EXPERT_CALLS,
     PROM_CONFIDENCE, PROM_CACHE_HITS, PROM_CACHE_MISSES,
     PROM_RESPONSE_TIME, PROM_SELF_EVAL, PROM_FEEDBACK, PROM_COMPLEXITY,
-    PROM_CHROMA_DOCS, PROM_GRAPH_ENTITIES, PROM_GRAPH_RELATIONS,
+    PROM_CHROMA_DOCS, PROM_CHROMA_KNOWLEDGE_DOCS, PROM_GRAPH_ENTITIES, PROM_GRAPH_RELATIONS, PROM_GRAPHRAG_ENABLED,
     PROM_GRAPH_DENSITY, PROM_SYNTHESIS_NODES, PROM_FLAGGED_RELS,
     PROM_SYNTHESIS_CREATED, PROM_LINTING_RUNS, PROM_LINTING_ORPHANS,
     PROM_LINTING_CONFLICTS, PROM_LINTING_DECAY, PROM_QUARANTINE_ADDED,
@@ -457,6 +457,12 @@ import state as _state_ref
 _state_ref.cache_collection = cache_collection
 _state_ref.route_collection = route_collection
 _state_ref.agent_cache_collection = agent_cache_collection
+if not _EDGE_MODE:
+    try:
+        _state_ref.question_collection = chroma_client.get_or_create_collection(
+            "moe_agent_questions", metadata={"hnsw:space": "cosine"}, embedding_function=None)
+    except Exception as _exc:  # optional index
+        logging.getLogger("MOE-SOVEREIGN").warning("question index unavailable: %s", type(_exc).__name__)
 
 # MODES, _MODEL_ID_TO_MODE imported from config.py
 from config import MODES, _MODEL_ID_TO_MODE
@@ -608,6 +614,12 @@ async def _kafka_consumer_loop() -> None:
                         # they write entities directly to Neo4j via ingest_synthesis
                         # and do not require a second extraction pass on the global judge.
                         if not _is_curator:
+                            # the extraction model may sit on a host that went to sleep since the answer
+                            from services import host_wake as _hw
+                            await _hw.wake_for_background(
+                                state.redis_client,
+                                os.getenv("GRAPH_INGEST_ENDPOINT") or os.getenv("JUDGE_ENDPOINT", ""),
+                                what="graph extraction")
                             await state.graph_manager.extract_and_ingest(
                                 payload.get("input", ""),
                                 payload.get("answer", ""),
@@ -619,6 +631,7 @@ async def _kafka_consumer_loop() -> None:
                                 expert_domain=_source_expert,
                                 tenant_id=payload.get("tenant_id"),
                                 redis_client=state.redis_client,
+                                evidence=str(payload.get("evidence") or ""),
                             )
                     # Detect ontology gaps: terms not present in Neo4j.
                     # Skip when the request came from an ontology curator template —
@@ -719,36 +732,90 @@ from graph import (
     hypothesis_verifier_node, _route_after_strategy_review,
 )
 
+_entity_index_task = None  # keeps the background sync referenced
+
+
+def _start_entity_index(driver) -> None:
+    """Build and maintain the semantic entity index next to the graph."""
+    global _entity_index_task
+    from config import ENTITY_INDEX_ENABLED
+    from graph_rag import entity_index
+    if not ENTITY_INDEX_ENABLED or _entity_index_task:
+        return
+    try:
+        collection = chroma_client.get_or_create_collection(
+            entity_index.COLLECTION, metadata={"hnsw:space": "cosine"}, embedding_function=None)
+    except Exception as exc:  # the index is optional
+        logger.warning("entity index unavailable: %s", type(exc).__name__)
+        return
+    _state_ref.entity_collection = collection
+    _entity_index_task = asyncio.create_task(entity_index.sync_forever(driver, collection))
+
+
+async def _connect_graph_rag() -> None:
+    """One connection attempt; raises on failure, sets state + gauges on success."""
+    global graph_manager
+    mgr = GraphRAGManager(NEO4J_URI, NEO4J_USER, NEO4J_PASS)
+    try:
+        await mgr.setup()
+        if CORRECTION_MEMORY_ENABLED:
+            await _ensure_correction_schema(mgr.driver)
+    except BaseException:
+        await mgr.close()  # sonst bleibt pro Fehlversuch ein Treiber offen
+        raise
+    graph_manager = mgr
+    import state as _state; _state.graph_manager = mgr
+    _start_entity_index(mgr.driver)
+    PROM_GRAPHRAG_ENABLED.set(1)
+    # Initiale Ontologie-Entity-Anzahl setzen
+    try:
+        from graph_rag.ontology import _ENTITIES
+        PROM_ONTOLOGY_ENTS.set(len(_ENTITIES))
+    except Exception:
+        pass
+
+
+async def _graph_rag_reconnect_loop(interval: float = 60.0) -> None:
+    """Keep trying after the startup retries are exhausted.
+
+    Without this, a Neo4j that comes up later than the orchestrator (staged
+    start, Neo4j restart, slow disk) leaves GraphRAG disabled until the
+    orchestrator itself is restarted.
+    """
+    attempt = 0
+    while True:
+        await asyncio.sleep(interval)
+        attempt += 1
+        try:
+            await _connect_graph_rag()
+            logger.info("✅ GraphRAG connected after background retry #%d", attempt)
+            return
+        except Exception as e:
+            logger.warning("⚠️ Neo4j still unreachable (background retry #%d): %s", attempt, e)
+
+
 async def _init_graph_rag() -> None:
     """Initialize the Neo4j GraphRAG Manager with retry logic.
 
     Skipped immediately when NEO4J_URI or NEO4J_PASS is empty — this is the
     intended state for lightweight deployments that don't include Neo4j.
+    After the startup retries are exhausted a background task keeps trying,
+    so the startup itself is never blocked longer than before.
     """
-    # state.graph_manager lives in state.py
+    PROM_GRAPHRAG_ENABLED.set(0)
     if not NEO4J_URI or not NEO4J_PASS:
         logger.info("ℹ️ Neo4j not configured (NEO4J_URI/NEO4J_PASS empty) — GraphRAG disabled")
         return
     for attempt in range(6):
         try:
-            mgr = GraphRAGManager(NEO4J_URI, NEO4J_USER, NEO4J_PASS)
-            await mgr.setup()
-            graph_manager = mgr
-            import state as _state; _state.graph_manager = mgr
-            if CORRECTION_MEMORY_ENABLED:
-                await _ensure_correction_schema(mgr.driver)
-            # Initiale Ontologie-Entity-Anzahl setzen
-            try:
-                from graph_rag.ontology import _ENTITIES
-                PROM_ONTOLOGY_ENTS.set(len(_ENTITIES))
-            except Exception:
-                pass
+            await _connect_graph_rag()
             return
         except Exception as e:
             wait = 10 * (attempt + 1)
             logger.warning(f"⚠️ Neo4j unreachable (attempt {attempt+1}/6): {e} — retry in {wait}s")
             await asyncio.sleep(wait)
-    logger.error("❌ Neo4j unreachable after 6 attempts — GraphRAG disabled")
+    logger.error("❌ Neo4j unreachable after 6 attempts — GraphRAG disabled, retrying in background every 60s")
+    state._graph_rag_reconnect_task = asyncio.create_task(_graph_rag_reconnect_loop())
 
 
 async def _load_mcp_tool_descriptions():
@@ -952,6 +1019,13 @@ async def _gauge_updater_loop():
                 PROM_CHROMA_DOCS.set(cache_collection.count())
             except Exception as _e:
                 logger.debug("gauge: ChromaDB count failed: %s", _e)
+            # Uploaded/ingested documents live in their own collection, created by
+            # scripts/ingest_corpora_batch.py; it does not exist before the first ingest.
+            try:
+                PROM_CHROMA_KNOWLEDGE_DOCS.set(
+                    chroma_client.get_collection("moe_knowledge_corpora").count())
+            except Exception as _e:
+                logger.debug("gauge: knowledge corpora count unavailable: %s", _e)
             # Neo4j: entities, relations, synthesis nodes, flagged relations.
             # get_stats() does two full relationship scans — refresh only every 5th
             # cycle (~5 min) since graph size changes slowly; avoids hammering Neo4j.
@@ -967,7 +1041,7 @@ async def _gauge_updater_loop():
                     if _ents > 0:
                         PROM_GRAPH_DENSITY.set(round(_rels / _ents, 4))
                 except Exception as _e:
-                    logger.debug("gauge: Neo4j stats failed: %s", _e)
+                    logger.warning("gauge: Neo4j stats failed: %s", _e)
             # Valkey: planner patterns, ontology gaps, active request count
             if state.redis_client is not None:
                 try:
@@ -1189,6 +1263,11 @@ async def lifespan(app_: FastAPI):
     global app_graph
     state.redis_client = aioredis.from_url(REDIS_URL, decode_responses=True)  # expose to route modules via state.*
     logger.info("✅ Valkey client initialized")
+    try:  # open the document corpus and load its embedding model in the background (first query costs ~3 s on CPU)
+        from services.corpus_search import warm_up as _corpus_warm_up
+        asyncio.create_task(_corpus_warm_up())
+    except Exception as e:  # noqa: BLE001
+        logger.debug("corpus warm-up not started: %s", e)
     # Shared httpx client (connection-pooled, reused by background loops instead
     # of creating a fresh AsyncClient each cycle). Closed in the finally block.
     state.http_client = httpx.AsyncClient(timeout=10.0)
@@ -1323,6 +1402,9 @@ async def lifespan(app_: FastAPI):
     if state.kafka_producer is not None:
         await state.kafka_producer.stop()
         logger.info("🔌 Kafka Producer stopped")
+    _reconnect = getattr(state, "_graph_rag_reconnect_task", None)
+    if _reconnect is not None:
+        _reconnect.cancel()
     if state.graph_manager is not None:
         await state.graph_manager.close()
         logger.info("🔌 Neo4j connection closed")
@@ -1357,6 +1439,7 @@ from routes.codex_proxy      import router as _codex_proxy_router
 from routes.context_search   import router as _context_search_router
 from routes.embeddings       import router as _embeddings_router
 from routes.gates            import router as _gates_router
+from routes.verify           import router as _verify_router
 from routes.handover         import router as _handover_router
 from routes.kpi              import router as _kpi_router
 from routes.debate_analysis  import router as _debate_analysis_router
@@ -1378,6 +1461,7 @@ app.include_router(_anthropic_router)
 app.include_router(_codex_proxy_router)
 app.include_router(_context_search_router)
 app.include_router(_gates_router)
+app.include_router(_verify_router)
 app.include_router(_handover_router)
 app.include_router(_embeddings_router)
 app.include_router(_kpi_router)

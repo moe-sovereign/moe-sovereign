@@ -4,12 +4,16 @@ import json
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 
 import state
+from services.auth import require_admin_or_system
 
-router = APIRouter()
+# Every /graph/* route reads or writes the whole graph across all tenants (the
+# Cypher explorer and the export apply no tenant filter), so none of them may be
+# anonymous. The core port is published on all interfaces.
+router = APIRouter(dependencies=[Depends(require_admin_or_system)])
 
 
 from services.kafka import _kafka_publish

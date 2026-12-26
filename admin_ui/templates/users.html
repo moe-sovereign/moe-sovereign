@@ -403,7 +403,15 @@ function buildLLMGroupedDropdown(wrapperId, uid, models) {
   wrap.innerHTML = html;
 }
 
+function confirmMcpGrant(node) {
+  if (!String(node).startsWith('mcp-')) return true;
+  return confirm(`${node} runs a vendor subscription (Claude, Codex, Grok, Antigravity).\n\n` +
+    `The vendors' terms restrict shared, automated or indirect use of a subscription and can lead to its suspension. ` +
+    `Grant access only to the person who owns that subscription.\n\nGrant anyway?`);
+}
+
 async function grantNodeAll(uid, node, models) {
+  if (!confirmMcpGrant(node)) return;
   if (!confirm(`Grant all ${models.length} current models on ${node} for this user?`)) return;
   for (const ri of models) {
     await fetch(`/api/users/${uid}/permissions`, {
@@ -416,6 +424,7 @@ async function grantNodeAll(uid, node, models) {
 
 async function grantNodeWildcard(uid, wildcardPerm) {
   const node = wildcardPerm.replace('*@', '');
+  if (!confirmMcpGrant(node)) return;
   if (!confirm(`Grant all models on ${node} incl. future ones for this user?\n\nThis saves a wildcard entry (${wildcardPerm}).`)) return;
   const res = await fetch(`/api/users/${uid}/permissions`, {
     method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -927,6 +936,7 @@ async function openUserDetail(uid, name, activeTab = 'tab-budget') {
             for (const p of featurePerms) granted[p.resource_id] = p.id;
             const features = [
               {id:'connections', label:'API Connections', desc:'Create &amp; manage own API connections', icon:'bi-plug-fill'},
+              {id:'mcp_connections', label:'MCP Model Connections', desc:'Own MCP connections to agent harnesses (subscription models, cloud egress)', icon:'bi-diagram-3-fill'},
               {id:'templates',   label:'Expert Templates', desc:'Create &amp; manage own expert templates', icon:'bi-collection-fill'},
               {id:'cc_profiles', label:'CC Profiles', desc:'Create &amp; manage own CC profiles', icon:'bi-person-badge-fill'},
             ];
@@ -988,16 +998,23 @@ async function openUserDetail(uid, name, activeTab = 'tab-budget') {
   <!-- API Keys Tab -->
   <div class="tab-pane" id="tab-keys">
     <table class="table table-sm mb-2">
-      <thead class="table-light"><tr><th>Prefix</th><th>Label</th><th>Last used</th><th>Status</th><th></th></tr></thead>
+      <thead class="table-light"><tr><th>Prefix</th><th>Label</th><th>{{ t(request, 'portal.native_context') }}</th><th>Last used</th><th>Status</th><th></th></tr></thead>
       <tbody>
         ${keys.map(k=>`<tr>
           <td><code>${k.key_prefix}...</code></td>
           <td>${k.label||'—'}</td>
+          <td><select class="form-select form-select-sm" aria-label="{{ t(request, 'portal.native_context') }} · ${k.key_prefix}"
+                      data-url="/api/users/${encodeURIComponent(uid)}/keys/${encodeURIComponent(k.id)}/native-context"
+                      data-saved="${k.native_context_mode || ''}" onchange="saveNativeContext(this)">
+            ${k.native_context_mode ? '' : '<option value="" selected disabled>{{ t(request, "portal.native_legacy") }}</option>'}
+            <option value="raw"${k.native_context_mode === 'raw' ? ' selected' : ''}>{{ t(request, 'portal.native_raw') }}</option>
+            <option value="enriched"${k.native_context_mode === 'enriched' ? ' selected' : ''}>{{ t(request, 'portal.native_enriched') }}</option>
+          </select></td>
           <td><small class="text-muted">${k.last_used_at ? k.last_used_at.slice(0,16) : 'never'}</small></td>
           <td>${k.is_active ? '<span class="badge bg-success" style="font-size:.65rem">Active</span>' : '<span class="badge bg-danger" style="font-size:.65rem">Locked</span>'}</td>
           <td>${k.is_active ? `<button class="btn btn-xs btn-outline-danger" style="font-size:.7rem;padding:.1rem .4rem" onclick="revokeKey('${uid}','${k.id}')"><i class="bi bi-lock"></i></button>` : ''}</td>
         </tr>`).join('')}
-        ${keys.length===0 ? '<tr><td colspan="5" class="text-muted text-center small">No keys</td></tr>' : ''}
+        ${keys.length===0 ? '<tr><td colspan="6" class="text-muted text-center small">No keys</td></tr>' : ''}
       </tbody>
     </table>
     <div class="row g-2 align-items-end">
@@ -1315,6 +1332,8 @@ async function createKey(uid) {
     openUserDetail(uid, userName);
   }
 }
+
+{% include "native_context_script.html" %}
 
 async function revokeKey(uid, kid) {
   if (!confirm('Revoke API Key?')) return;

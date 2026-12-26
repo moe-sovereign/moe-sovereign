@@ -118,6 +118,9 @@ sudo docker compose exec moe-admin bash -c \
 sudo docker compose restart moe-admin
 ```
 
+Hosts and instances are stored in PostgreSQL (see [Inference Hosts & Power](../admin/inference-hosts.md));
+`INFERENCE_SERVERS` is only a generated projection. Finishing the wizard replaces the stored inventory.
+
 ---
 
 ## Minimum Viable Config Example

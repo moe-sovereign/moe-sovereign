@@ -9,6 +9,7 @@ import smtplib
 import email.mime.text
 import email.mime.multipart
 from contextlib import asynccontextmanager
+from urllib.parse import quote as _url_quote
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Optional
@@ -28,6 +29,7 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
 import database as db
+import mcp_model_client
 from debate_analysis_policy import (
     validate_debate_analysis_policy as _validate_debate_analysis_policy,
 )
@@ -438,7 +440,19 @@ async def _poll_and_record_gpu_history() -> None:
 async def lifespan(app: FastAPI):
     await db.init_db()
     await db.seed_initial_admin()
-    logger.info(f"User DB initialized: {db.DB_PATH}")
+    try:  # harness bridge (compose profile "harness"): register its MCP model servers, never blocks startup
+        from harness_bridge_seed import seed_harness_servers
+        await seed_harness_servers(db)
+    except Exception:
+        logger.exception("harness bridge seed skipped")
+    logger.info("User DB initialized: %s", _re.sub(r"://[^@/]*@", "://***@", str(db.DB_PATH)))
+    # Host-centric inventory: migrate the legacy flat INFERENCE_SERVERS list once.
+    try:
+        from services import host_inventory as _hi
+        await _hi.ensure_migrated(db, _get_inference_servers())
+    except Exception as exc:
+        logger.error("Host inventory migration failed: %s", exc)
+    asyncio.create_task(_host_controller_supervisor())
     # Migrate expert templates from .env to database (one-time) and populate cache
     await refresh_expert_templates_cache()
     asyncio.create_task(_budget_alert_loop())
@@ -449,6 +463,11 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(_sync_authentik_redirect_uris(read_env()))
     # Clean stale model_endpoint permissions on startup (non-blocking)
     asyncio.create_task(_startup_permission_cleanup())
+    # Re-project MCP model servers: Valkey is a cache, PostgreSQL the authority.
+    try:
+        await db.sync_mcp_model_servers_to_redis()
+    except Exception as exc:
+        logger.warning("MCP model server projection failed: %s", exc)
     # Daily retention cleanup for conversation audit logs
     asyncio.create_task(_daily_conversation_log_cleanup_loop())
     # Periodic GPU VRAM history sampling (per-instance cumulative usage over time)
@@ -472,10 +491,21 @@ async def _daily_conversation_log_cleanup_loop() -> None:
         await asyncio.sleep(86400)
 
 
+async def _active_endpoint_names() -> list:
+    """Names model_endpoint grants may reference: inference servers and MCP model servers."""
+    names = [s.get("name", "") for s in _get_inference_servers() if s.get("name")]
+    try:
+        names += [s["name"] for s in await db.list_mcp_model_servers()]
+    except Exception as exc:  # never treat MCP grants as stale because the lookup failed
+        logger.warning("MCP model server lookup failed: %s", exc)
+        raise
+    return names
+
+
 async def _startup_permission_cleanup() -> None:
     """Remove model_endpoint permissions that reference servers no longer in the config."""
     try:
-        active_names = [s.get("name", "") for s in _get_inference_servers() if s.get("name")]
+        active_names = await _active_endpoint_names()
         result = await db.cleanup_stale_model_endpoint_permissions(active_names, dry_run=False)
         if result["deleted"]:
             logger.info(
@@ -945,94 +975,59 @@ def _format_env_line(key: str, value: str) -> str:
     return f"{key}={value}\n"
 
 
-def rebuild_inference_servers(form) -> list:
-    """Reconstruct INFERENCE_SERVERS list from sequential form fields."""
-    # Load existing servers to preserve tokens when field is left blank
-    try:
-        existing = _safe_json(read_env().get("INFERENCE_SERVERS", ""), [])
-        existing_tokens = {s.get("name"): s.get("token", "ollama") for s in existing}
-    except (json.JSONDecodeError, Exception):
-        existing_tokens = {}
+async def apply_hosts_form(form) -> tuple:
+    """Apply the inventory submitted by the servers form (``hosts_json``).
 
-    servers = []
-    i = 0
+    Returns ``(servers, error)``: ``servers`` is the new projected list or None
+    when the form carried no inventory (nothing changes), ``error`` a message
+    when validation failed (nothing persisted).
+    """
+    raw = form.get("hosts_json")
+    if not raw:
+        return None, None
+    from services import host_inventory as _hi
+    try:
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError("hosts_json must be an object")
+        diff = await _hi.apply_inventory(db, payload, write_env)
+    except _hi.InventoryError as exc:
+        return None, "; ".join(exc.errors)
+    except (ValueError, json.JSONDecodeError) as exc:
+        return None, f"invalid inventory: {exc}"
+    try:
+        await _hi.mirror_to_valkey(await _get_provision_redis(), diff["hosts"], diff["instances"])
+    except Exception as exc:
+        logger.warning("Host mirror to Valkey failed: %s", type(exc).__name__)
+    return diff["servers"], None
+
+
+_host_controller = None
+
+
+async def _host_controller_supervisor() -> None:
+    """Start the idle/wake controller once Valkey is reachable; restart it on failure."""
+    global _host_controller
+    from services import host_controller as _hc, host_inventory as _hi
     while True:
-        name = form.get(f"srv_name_{i}")
-        if name is None:
-            break
-        url       = form.get(f"srv_url_{i}", "").strip()
-        gpu_count = form.get(f"srv_gpu_count_{i}", "1")
-        token_raw = form.get(f"srv_token_{i}", "").strip()
-        # Empty = keep existing token; fallback to "ollama" for new servers
-        token = token_raw if token_raw else existing_tokens.get(name.strip(), "ollama")
-        api_type  = form.get(f"srv_api_type_{i}", "ollama").strip() or "ollama"
-        timeout_raw = form.get(f"srv_timeout_{i}", "").strip()
-        if name.strip() and url:
-            try:
-                gpu_int = max(1, min(256, int(gpu_count)))
-            except (ValueError, TypeError):
-                gpu_int = 1
-            try:
-                timeout_val = int(timeout_raw) if timeout_raw else None
-            except (ValueError, TypeError):
-                timeout_val = None
-            cost_factor_raw = form.get(f"srv_cost_factor_{i}", "1.0").strip()
-            try:
-                cost_factor_val = float(cost_factor_raw) if cost_factor_raw else 1.0
-            except (ValueError, TypeError):
-                cost_factor_val = 1.0
-            vram_gb_raw = form.get(f"srv_vram_gb_{i}", "").strip()
-            try:
-                vram_gb_val = int(vram_gb_raw) if vram_gb_raw else None
-            except (ValueError, TypeError):
-                vram_gb_val = None
-            rate_limit_requests_raw = form.get(f"srv_rate_limit_requests_{i}", "").strip()
-            try:
-                rate_limit_requests_val = float(rate_limit_requests_raw) if rate_limit_requests_raw else None
-            except (ValueError, TypeError):
-                rate_limit_requests_val = None
-            rate_limit_period_amount_raw = form.get(f"srv_rate_limit_period_amount_{i}", "").strip()
-            try:
-                rate_limit_period_amount_val = float(rate_limit_period_amount_raw) if rate_limit_period_amount_raw else 1.0
-            except (ValueError, TypeError):
-                rate_limit_period_amount_val = 1.0
-            rate_limit_period_unit_val = form.get(f"srv_rate_limit_period_unit_{i}", "second").strip() or "second"
-            if rate_limit_period_unit_val not in RATE_LIMIT_UNIT_SECONDS:
-                rate_limit_period_unit_val = "second"
-            enabled = form.get(f"srv_enabled_{i}") == "1"
-            ontology_enabled = form.get(f"srv_ontology_enabled_{i}") == "1"
-            curator_model_val = (form.get(f"srv_curator_model_{i}", "") or "").strip()
-            entry = {
-                "name":        name.strip(),
-                "url":         url,
-                "gpu_count":   gpu_int,
-                "token":       token,
-                "api_type":    api_type,
-                "cost_factor": cost_factor_val,
-                "enabled":     enabled,
-            }
-            if timeout_val is not None:
-                entry["timeout"] = timeout_val
-            if vram_gb_val is not None:
-                entry["vram_gb"] = vram_gb_val
-            if rate_limit_requests_val is not None and rate_limit_requests_val > 0:
-                entry["rate_limit_requests"] = rate_limit_requests_val
-                entry["rate_limit_period_amount"] = rate_limit_period_amount_val
-                entry["rate_limit_period_unit"] = rate_limit_period_unit_val
-            if ontology_enabled:
-                entry["ontology_enabled"] = True
-            if curator_model_val:
-                entry["curator_model"] = curator_model_val
-            load_delay_raw = form.get(f"srv_load_delay_{i}", "").strip()
-            try:
-                load_delay_val = int(load_delay_raw) if load_delay_raw else None
-            except (ValueError, TypeError):
-                load_delay_val = None
-            if load_delay_val is not None:
-                entry["model_load_delay"] = load_delay_val
-            servers.append(entry)
-        i += 1
-    return servers
+        try:
+            redis_cli = await _get_provision_redis()
+            if redis_cli is None:
+                await asyncio.sleep(30)
+                continue
+            hosts, instances = await _hi.load_inventory(db)
+            await _hi.mirror_to_valkey(redis_cli, hosts, instances)
+            _host_controller = _hc.HostController(
+                db, redis_cli,
+                key_path=os.environ.get("HOST_POWER_SSH_KEY", "/app/data/host_power/id_ed25519"),
+                known_hosts=os.environ.get("HOST_POWER_KNOWN_HOSTS", "/app/data/host_power/known_hosts"),
+            )
+            await _host_controller.run()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Host controller stopped (%s) — restarting in 30s", type(exc).__name__)
+            await asyncio.sleep(30)
 
 
 # ─── Claude Code Profile Helpers ─────────────────────────────────────────────
@@ -1920,7 +1915,7 @@ async def dashboard(request: Request, _=Depends(require_login)):
     inference_servers = _safe_json(cfg.get("INFERENCE_SERVERS", ""), [])
     if not inference_servers:
         return RedirectResponse("/setup", status_code=302)
-    return TEMPLATES.TemplateResponse(request, "dashboard.html", build_template_ctx(request))
+    return TEMPLATES.TemplateResponse(request, "dashboard.html", await _dashboard_ctx(request))
 
 
 @app.get("/setup", response_class=HTMLResponse)
@@ -1935,6 +1930,7 @@ async def setup_wizard(request: Request, _=Depends(require_login)):
         "config": cfg,
         "csrf_token": get_csrf_token(request),
         "lang": get_lang(request),
+        "error": request.query_params.get("error", "")[:300],
     })
 
 
@@ -1949,7 +1945,11 @@ async def setup_wizard_save(request: Request, _=Depends(require_login)):
     server_diff: dict = {}
     if step == "2":
         old_servers = _get_inference_servers()
-        servers = rebuild_inference_servers(form)
+        servers, hosts_error = await apply_hosts_form(form)
+        if hosts_error:
+            return RedirectResponse(f"/setup?step=2&error={_url_quote(hosts_error[:200])}", status_code=303)
+        if servers is None:
+            servers = old_servers
         updates["INFERENCE_SERVERS"] = json.dumps(servers, ensure_ascii=False, separators=(",", ":"))
         old_names = {s.get("name") for s in old_servers if s.get("name")}
         new_names = {s.get("name") for s in servers if s.get("name")}
@@ -2048,7 +2048,14 @@ async def save_config(request: Request, _=Depends(require_login)):
     custom_prompts = rebuild_custom_prompts(form, list(EXPERT_CATEGORIES))
     custom_prompts_json = json.dumps(custom_prompts, ensure_ascii=False, separators=(",", ":"))
     old_servers    = _get_inference_servers()
-    servers        = rebuild_inference_servers(form)
+    servers, hosts_error = await apply_hosts_form(form)
+    if hosts_error:
+        ctx = await _dashboard_ctx(request)
+        ctx["flash"] = make_t(get_lang(request))("msg.invalid_servers", error=hosts_error)
+        ctx["flash_type"] = "danger"
+        return TEMPLATES.TemplateResponse(request, "dashboard.html", ctx, status_code=400)
+    if servers is None:
+        servers = old_servers
     servers_json   = json.dumps(servers, ensure_ascii=False, separators=(",", ":"))
     old_names      = {s.get("name") for s in old_servers if s.get("name")}
     new_names      = {s.get("name") for s in servers    if s.get("name")}
@@ -2140,7 +2147,7 @@ async def save_config(request: Request, _=Depends(require_login)):
     try:
         json.loads(servers_json)
     except json.JSONDecodeError as e:
-        ctx = build_template_ctx(request)
+        ctx = await _dashboard_ctx(request)
         ctx["flash"] = make_t(get_lang(request))("msg.invalid_servers", error=e)
         ctx["flash_type"] = "danger"
         return TEMPLATES.TemplateResponse(request, "dashboard.html", ctx, status_code=400)
@@ -2163,7 +2170,7 @@ async def save_config(request: Request, _=Depends(require_login)):
     asyncio.create_task(_sync_authentik_redirect_uris(read_env()))
     restart_orchestrator()
 
-    ctx = build_template_ctx(request)
+    ctx = await _dashboard_ctx(request)
     ctx["flash"] = make_t(get_lang(request))("msg.config_saved")
     ctx["flash_type"] = "success"
     return TEMPLATES.TemplateResponse(request, "dashboard.html", ctx)
@@ -3189,6 +3196,18 @@ async def _fetch_available_llms() -> list[str]:
                         results.add(f"{m}@{srv['name']}")
             except Exception:
                 pass
+    # MCP model servers: cached model list plus a "*@server" wildcard (pinned requests
+    # may name any model the harness accepts). No live call — CLI listings are slow.
+    try:
+        for srv in await db.list_mcp_model_servers():
+            if not srv.get("enabled", True):
+                continue
+            results.add(f"*@{srv['name']}")
+            for m in _safe_json(srv.get("models_cache", "[]"), []):
+                if isinstance(m, str) and m:
+                    results.add(f"{m}@{srv['name']}")
+    except Exception as exc:
+        logger.warning("MCP model servers not listed for permissions: %s", exc)
     # Fallback: include all known model@server grants from the database
     granted = await db.get_all_granted_model_endpoints()
     for ep in granted:
@@ -3302,6 +3321,8 @@ async def api_monitoring(request: Request, _=Depends(require_login)):
         _prom_query(f'sum by (model, reason) (increase(moe_expert_failures_total{_W}))'),  # 26
         _prom_query(f'histogram_quantile(0.50, rate(moe_thompson_sample_bucket[1h]))'),  # 27
         _prom_query('moe_ontology_gaps_eligible_total'),  # 28
+        _prom_query('moe_chroma_knowledge_docs_total'),  # 29
+        _prom_query('moe_graphrag_enabled'),  # 30
     )
 
     def _extract_vec(data: dict) -> list:
@@ -3331,12 +3352,15 @@ async def api_monitoring(request: Request, _=Depends(require_login)):
         "confidence_dist":      _extract_vec(results[12]),
         "system": {
             "chroma_docs":         _scalar(results[13]),
+            "chroma_knowledge_docs": _scalar(results[29]),
             "graph_entities":      _scalar(results[14]),
             "graph_relations":     _scalar(results[15]),
             "ontology_entities":   _scalar(results[16]),
             "planner_patterns":    _scalar(results[17]),
             "ontology_gaps":       _scalar(results[18]),
             "ontology_gaps_eligible": _scalar(results[28]),
+            # None = Orchestrator exportiert die Metrik nicht (aelterer Stand)
+            "graphrag_enabled":    (float(results[30]["result"][0]["value"][1]) if results[30].get("result") else None),
         },
         "self_eval_buckets":    _extract_vec(results[19]),
         "feedback_buckets":     _extract_vec(results[20]),
@@ -3372,6 +3396,228 @@ async def servers_page(request: Request, _=Depends(require_login)):
         "csrf_token":        get_csrf_token(request),
         "inference_servers": _get_inference_servers(),
     })
+
+
+# ─── MCP model servers (agent harness bridges) ───────────────────────────────
+# Global MCP endpoints that expose a text-model tool. Access per user/key is
+# granted with model_endpoint permissions ("*@<name>" or "<model>@<name>").
+
+_MCP_NAME_RE = r"[a-zA-Z0-9_-]{1,40}"
+_MCP_TOOL_RE = r"[a-zA-Z0-9_.-]{0,64}"
+
+
+def _mcp_server_safe(s: dict) -> dict:
+    entry = {k: v for k, v in s.items() if k != "token_enc"}
+    entry["has_token"] = bool(s.get("token_enc"))
+    entry["models_cache"] = _safe_json(s.get("models_cache", "[]"), [])
+    return entry
+
+
+def _mcp_server_fields(body: dict, name: str) -> dict:
+    url = (body.get("url") or "").strip().rstrip("/")
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="url must be an http(s) Streamable-HTTP MCP URL")
+    if name in URL_MAP_NAMES():
+        raise HTTPException(status_code=409, detail="name collides with an inference server")
+    fields = {
+        "display_name": (body.get("display_name") or name).strip()[:80],
+        "url": url,
+        "enabled": bool(body.get("enabled", True)),
+        "mcp_harness": (body.get("mcp_harness") or "").strip(),
+        "mcp_ask_tool": (body.get("mcp_ask_tool") or "").strip(),
+        "mcp_models_tool": (body.get("mcp_models_tool") or "").strip(),
+    }
+    for key in ("mcp_harness", "mcp_ask_tool", "mcp_models_tool"):
+        if not _re.fullmatch(_MCP_TOOL_RE, fields[key]):
+            raise HTTPException(status_code=400, detail=f"invalid {key}")
+    try:
+        fields["timeout_s"] = max(30, min(int(body.get("timeout_s") or 600), 3600))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="timeout_s must be an integer")
+    return fields
+
+
+def URL_MAP_NAMES() -> set:
+    return {s.get("name") for s in _get_inference_servers() if s.get("name")}
+
+
+async def _refresh_mcp_server(name: str) -> dict:
+    """Probe one server, persist the model cache and re-project to Valkey."""
+    srv = await db.get_mcp_model_server(name)
+    if not srv:
+        raise HTTPException(status_code=404, detail="MCP model server not found")
+    token = db.decrypt_api_key(srv["token_enc"]) if srv.get("token_enc") else ""
+    result = await _probe_mcp_models(srv["url"], token, {k: srv.get(k, "") for k in
+                                                         ("mcp_harness", "mcp_ask_tool", "mcp_models_tool")})
+    await db.store_mcp_probe(name, [m["id"] for m in result["models"]] if result["ok"] else None,
+                             result.get("error", ""))
+    await db.sync_mcp_model_servers_to_redis()
+    return result
+
+
+@app.get("/api/mcp-model-servers", dependencies=[Depends(require_login)])
+async def api_list_mcp_model_servers():
+    return [_mcp_server_safe(s) for s in await db.list_mcp_model_servers()]
+
+
+@app.post("/api/mcp-model-servers", dependencies=[Depends(require_login)])
+async def api_create_mcp_model_server(request: Request):
+    body = await request.json()
+    name = (body.get("name") or "").strip()
+    if not _re.fullmatch(_MCP_NAME_RE, name):
+        raise HTTPException(status_code=400, detail="name must be 1-40 chars: letters, digits, _ or -")
+    fields = _mcp_server_fields(body, name)
+    try:
+        await db.create_mcp_model_server(name, fields, (body.get("token") or "").strip())
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    audit_log.info("mcp-model-server created name=%s", name)
+    probe = await _refresh_mcp_server(name)
+    return {"ok": True, "server": _mcp_server_safe(await db.get_mcp_model_server(name)), "probe": probe}
+
+
+@app.put("/api/mcp-model-servers/{name}", dependencies=[Depends(require_login)])
+async def api_update_mcp_model_server(name: str, request: Request):
+    body = await request.json()
+    fields = _mcp_server_fields(body, name)
+    token = body.get("token")  # absent/None keeps, "" clears
+    srv = await db.update_mcp_model_server(name, fields, token.strip() if isinstance(token, str) else None)
+    if not srv:
+        raise HTTPException(status_code=404, detail="MCP model server not found")
+    audit_log.info("mcp-model-server updated name=%s", name)
+    probe = await _refresh_mcp_server(name)
+    return {"ok": True, "server": _mcp_server_safe(await db.get_mcp_model_server(name)), "probe": probe}
+
+
+@app.post("/api/mcp-model-servers/{name}/refresh", dependencies=[Depends(require_login)])
+async def api_refresh_mcp_model_server(name: str):
+    return await _refresh_mcp_server(name)
+
+
+@app.delete("/api/mcp-model-servers/{name}", dependencies=[Depends(require_login)])
+async def api_delete_mcp_model_server(name: str):
+    if not await db.delete_mcp_model_server(name):
+        raise HTTPException(status_code=404, detail="MCP model server not found")
+    revoked = await db.revoke_model_endpoints_for_node_all_users(name)
+    await db.sync_mcp_model_servers_to_redis()
+    for uid in revoked:
+        await db.sync_user_to_redis(uid)
+    audit_log.info("mcp-model-server deleted name=%s revoked_users=%d", name, len(revoked))
+    return {"ok": True, "revoked_users": len(revoked)}
+
+
+# ─── Host inventory API (hosts, instances, power) ────────────────────────────
+
+async def _host_states(host_ids: list) -> dict:
+    redis_cli = await _get_provision_redis()
+    states: dict = {}
+    for hid in host_ids:
+        states[hid] = {"state": "unknown", "since": None}
+        if redis_cli is None:
+            continue
+        try:
+            raw = await redis_cli.get(f"moe:host_state:{hid}")
+            if raw:
+                data = json.loads(raw)
+                states[hid] = {"state": data.get("state", "unknown"), "since": data.get("since"), "hold": data.get("hold", "")}
+        except Exception:
+            pass
+    return states
+
+
+async def _inventory_payload() -> dict:
+    """Admin view of the inventory: hosts, instances, power states, cached model counts."""
+    from services import host_inventory as _hi
+    hosts, instances = await _hi.load_inventory(db)
+    payload = _hi.admin_payload(hosts, instances)
+    payload["states"] = await _host_states([h["id"] for h in hosts])
+    cached: dict = {}
+    for row in await db.get_instance_models():
+        cached[row["instance_name"]] = cached.get(row["instance_name"], 0) + 1
+    payload["cached_models"] = cached
+    return payload
+
+
+async def _dashboard_ctx(request: Request, **extra) -> dict:
+    """Template context of the config dashboard incl. the inventory rendered synchronously."""
+    ctx = build_template_ctx(request)
+    ctx.update(extra)
+    try:
+        ctx["host_inventory"] = await _inventory_payload()
+    except Exception as exc:
+        logger.warning("inventory unavailable for dashboard: %s", type(exc).__name__)
+        ctx["host_inventory"] = None
+    return ctx
+
+
+@app.get("/api/hosts", dependencies=[Depends(require_login)])
+async def api_hosts_list():
+    """Inventory for the admin UI. Never contains BMC passwords or instance tokens."""
+    return await _inventory_payload()
+
+
+def _require_controller():
+    if _host_controller is None:
+        raise HTTPException(status_code=503, detail="host controller not running (Valkey unavailable?)")
+    return _host_controller
+
+
+@app.post("/api/hosts/{host_id}/wake", dependencies=[Depends(require_login)])
+async def api_host_wake(host_id: str):
+    ctl = _require_controller()
+    try:
+        rc, detail = await ctl.manual_wake(host_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"host {host_id} not found")
+    return {"ok": rc == 0, "detail": detail}
+
+
+@app.post("/api/hosts/{host_id}/shutdown", dependencies=[Depends(require_login)])
+async def api_host_shutdown(host_id: str, request: Request):
+    """Manual shutdown. Requires an explicit confirmation flag; protected hosts need a second one."""
+    body = await request.json()
+    ctl = _require_controller()
+    try:
+        host = await ctl._host(host_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"host {host_id} not found")
+    if not body.get("confirm"):
+        raise HTTPException(status_code=400, detail="confirmation required")
+    if host.get("power_protected") and not body.get("confirm_protected"):
+        raise HTTPException(status_code=409, detail="host is power-protected: second confirmation required")
+    rc, detail = await ctl.manual_shutdown(host_id)
+    return {"ok": rc == 0, "detail": detail}
+
+
+@app.post("/api/hosts/{host_id}/test", dependencies=[Depends(require_login)])
+async def api_host_test(host_id: str):
+    """Non-destructive connectivity checks (ports, SSH+sudo, BMC)."""
+    from services import host_power as _hp, host_controller as _hc
+    ctl = _require_controller()
+    try:
+        host = await ctl._host(host_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"host {host_id} not found")
+    instances = [i for i in await db.list_inference_instances() if i["host_id"] == host_id]
+    checks = await _hp.run_connection_checks(
+        host, [i["port"] for i in instances if i.get("port")],
+        db.decrypt_api_key(host.get("bmc_password_enc", "")),
+        key_path=ctl.key_path, known_hosts=ctl.known_hosts, tcp_probe=_hc._tcp_probe,
+        relay=await ctl.relay_for(host))
+    if host.get("plug_enabled"):
+        from services import ha_plug as _plug
+        try:
+            state = await _plug.get_state(*ctl._plug_args(host))
+            checks.append({"check": "socket", "ok": state in ("on", "off"),
+                           "detail": f"Home Assistant: switch is {state}"})
+        except _plug.PlugError as exc:
+            checks.append({"check": "socket", "ok": False, "detail": str(exc)})
+    return {"checks": checks}
+
+
+@app.get("/api/hosts/{host_id}/events", dependencies=[Depends(require_login)])
+async def api_host_events(host_id: str, limit: int = 50):
+    return await db.list_host_power_events(host_id, max(1, min(limit, 200)))
 
 
 @app.get("/api/servers/list", dependencies=[Depends(require_login)])
@@ -3541,7 +3787,7 @@ async def api_servers_models(request: Request, server: str, _=Depends(require_lo
                     return_exceptions=True,
                 )
 
-                return [
+                result = [
                     {
                         "name":           m.get("name", ""),
                         "size_gb":        round(m.get("size", 0) / 1e9, 1),
@@ -3552,8 +3798,36 @@ async def api_servers_models(request: Request, server: str, _=Depends(require_lo
                     }
                     for m, ctx in zip(models, ctx_results)
                 ]
+                # Remember the live list so it stays visible while the host sleeps.
+                try:
+                    await db.upsert_instance_models(server, [
+                        {"name": r["name"], "size_bytes": int(r["size_gb"] * 1e9),
+                         "parameter_size": r["parameter_size"], "quantization": r["quantization"],
+                         "context_window": r["context_window"]} for r in result])
+                except Exception as cache_exc:
+                    logger.warning("model cache update failed for %s: %s", server, type(cache_exc).__name__)
+                return result
     except Exception as exc:
+        cached = await _cached_models_for_admin(server)
+        if cached:
+            return cached
         raise HTTPException(status_code=502, detail=str(exc))
+
+
+async def _cached_models_for_admin(server: str) -> list:
+    """Last known models of an unreachable instance, flagged ``cached``."""
+    try:
+        rows = await db.get_instance_models(server)
+    except Exception:
+        return []
+    return [
+        {
+            "name": r["model_name"], "size_gb": round((r["size_bytes"] or 0) / 1e9, 1),
+            "modified": "", "parameter_size": r["parameter_size"], "quantization": r["quantization"],
+            "context_window": r["context_window"], "cached": True, "last_seen_at": r["last_seen_at"],
+        }
+        for r in rows
+    ]
 
 
 async def _fetch_server_models(srv: dict) -> list:
@@ -3603,23 +3877,10 @@ async def _get_provision_redis():
         return None
 
 
-def _update_server_flags(server_name: str, updates: dict) -> Optional[dict]:
-    """Patch one server entry in INFERENCE_SERVERS env. Returns the updated entry."""
-    servers = _get_inference_servers()
-    target = None
-    for s in servers:
-        if s.get("name") == server_name:
-            target = s
-            break
-    if target is None:
-        return None
-    for k, v in updates.items():
-        if v is None or v == "":
-            target.pop(k, None)
-        else:
-            target[k] = v
-    write_env({"INFERENCE_SERVERS": json.dumps(servers, ensure_ascii=False)})
-    return target
+async def _update_server_flags(server_name: str, updates: dict) -> Optional[dict]:
+    """Patch one instance's settings in the inventory DB and refresh the INFERENCE_SERVERS projection."""
+    from services import host_inventory as _hi
+    return await _hi.patch_instance_settings(db, server_name, updates, write_env)
 
 
 @app.post("/api/servers/{server_name}/ontology-toggle", dependencies=[Depends(require_login)])
@@ -3632,7 +3893,7 @@ async def api_ontology_toggle(server_name: str, request: Request):
     updates = {"ontology_enabled": True if enabled else None}
     if curator_model:
         updates["curator_model"] = curator_model
-    target = _update_server_flags(server_name, updates)
+    target = await _update_server_flags(server_name, updates)
     if target is None:
         raise HTTPException(status_code=404, detail=f"server {server_name} not found")
 
@@ -3705,7 +3966,7 @@ async def api_server_active_toggle(server_name: str, request: Request):
     """
     body = await request.json()
     active = bool(body.get("active", True))
-    target = _update_server_flags(server_name, {"enabled": active})
+    target = await _update_server_flags(server_name, {"enabled": active})
     if target is None:
         raise HTTPException(status_code=404, detail=f"server {server_name} not found")
     if active:
@@ -3842,7 +4103,7 @@ async def api_maintenance_ontology_status():
 async def api_maintenance_ontology_clear():
     """Proxy: delete failed/stale healer run entry from Redis."""
     try:
-        _headers = {"Authorization": f"Bearer {os.environ.get('SYSTEM_API_KEY', '')}"}
+        _headers = _system_headers()
         async with httpx.AsyncClient(timeout=10.0) as client:
             r = await client.delete(
                 f"{_maintenance.ORCH_URL.rstrip('/')}/v1/admin/ontology/status",
@@ -3861,7 +4122,7 @@ async def api_dedicated_healer_start(request: Request):
     except Exception:
         body = {}
     try:
-        _headers = {"Authorization": f"Bearer {os.environ.get('SYSTEM_API_KEY', '')}"}
+        _headers = _system_headers()
         async with httpx.AsyncClient(timeout=15.0) as client:
             r = await client.post(
                 f"{_maintenance.ORCH_URL.rstrip('/')}/v1/admin/ontology/dedicated/start",
@@ -3877,7 +4138,7 @@ async def api_dedicated_healer_start(request: Request):
 async def api_dedicated_healer_stop():
     """Proxy: stop the dedicated gap-healer loop."""
     try:
-        _headers = {"Authorization": f"Bearer {os.environ.get('SYSTEM_API_KEY', '')}"}
+        _headers = _system_headers()
         async with httpx.AsyncClient(timeout=15.0) as client:
             r = await client.post(
                 f"{_maintenance.ORCH_URL.rstrip('/')}/v1/admin/ontology/dedicated/stop",
@@ -3892,7 +4153,7 @@ async def api_dedicated_healer_stop():
 async def api_dedicated_healer_status():
     """Proxy: return current state of the dedicated healer loop."""
     try:
-        _headers = {"Authorization": f"Bearer {os.environ.get('SYSTEM_API_KEY', '')}"}
+        _headers = _system_headers()
         async with httpx.AsyncClient(timeout=10.0) as client:
             r = await client.get(
                 f"{_maintenance.ORCH_URL.rstrip('/')}/v1/admin/ontology/dedicated/status",
@@ -3907,7 +4168,7 @@ async def api_dedicated_healer_status():
 async def api_dedicated_healer_verify():
     """Proxy: verify that the dedicated healer PID is alive and has an active request."""
     try:
-        _headers = {"Authorization": f"Bearer {os.environ.get('SYSTEM_API_KEY', '')}"}
+        _headers = _system_headers()
         async with httpx.AsyncClient(timeout=10.0) as client:
             r = await client.get(
                 f"{_maintenance.ORCH_URL.rstrip('/')}/v1/admin/ontology/dedicated/verify",
@@ -3944,7 +4205,7 @@ async def api_maintenance_prometheus_reload():
 @app.get("/api/maintenance/permissions/scan", dependencies=[Depends(require_login)])
 async def api_maintenance_permissions_scan():
     """Return stale model_endpoint permissions (server no longer configured)."""
-    active_names = [s.get("name", "") for s in _get_inference_servers() if s.get("name")]
+    active_names = await _active_endpoint_names()
     return await db.scan_stale_model_endpoint_permissions(active_names)
 
 
@@ -3957,7 +4218,7 @@ async def api_maintenance_permissions_cleanup(request: Request):
         dry_run = bool(body.get("dry_run", False))
     except Exception:
         pass
-    active_names = [s.get("name", "") for s in _get_inference_servers() if s.get("name")]
+    active_names = await _active_endpoint_names()
     return await db.cleanup_stale_model_endpoint_permissions(active_names, dry_run=dry_run)
 
 
@@ -4165,18 +4426,9 @@ def _run_checkpoint_archive() -> None:
     # Dump
     dump_bytes = 0
     try:
-        result = subprocess.run(
-            ["pg_dump", "--format=custom", "-Z9", pg_url],
-            capture_output=True,
-            timeout=300,
-        )
-        if result.returncode == 0 and result.stdout:
-            archive.write_bytes(result.stdout)
-            dump_bytes = archive.stat().st_size
-        else:
-            logger.error("pg_dump failed: %s", result.stderr.decode()[:500])
+        dump_bytes = _pg_dump_to_file(pg_url, archive, timeout=300)
     except Exception as exc:
-        logger.error("pg_dump error: %s", exc)
+        logger.error("pg_dump failed: %s", "timed out" if "TimeoutExpired" in type(exc).__name__ else exc)
 
     # Prune via psycopg3
     rows_deleted = 0
@@ -4240,12 +4492,35 @@ def _run_rlsf_local_loop() -> None:
         r = httpx.post(
             f"{_maintenance.ORCH_URL.rstrip('/')}/v1/admin/rlsf/trigger",
             json={"batch_size": batch_size},
-            headers={"Authorization": f"Bearer {os.environ.get('SYSTEM_API_KEY', '')}"},
+            headers=_system_headers(),
             timeout=15.0
         )
         r.raise_for_status()
     except Exception as exc:
         logger.error("Failed to trigger rlsf_local_loop on orchestrator: %s", exc)
+
+
+def _pg_dump_to_file(url: str, archive: Path, timeout: int) -> int:
+    """Stream a compressed pg_dump straight into ``archive`` and return its size.
+
+    The dump must never pass through this process' memory: a database of about
+    1 GB exceeded the container limit and put moe-admin into an OOM restart loop.
+    A partial file is removed, so a failed dump is never mistaken for a backup.
+    """
+    import subprocess
+
+    partial = archive.with_name(f".{archive.name}.partial")
+    try:
+        result = subprocess.run(
+            ["pg_dump", "--format=custom", "-Z9", f"--file={partial}", url],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout,
+        )
+        if result.returncode != 0 or not partial.stat().st_size:
+            raise RuntimeError(result.stderr.decode(errors="replace")[:300] or "empty dump")
+        partial.replace(archive)
+        return archive.stat().st_size
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 def _run_system_backup() -> None:
@@ -4283,16 +4558,11 @@ def _run_system_backup() -> None:
             return 0
         archive = _BACKUP_DIR / f"{label}-{ts_file}.dump"
         try:
-            result = subprocess.run(
-                ["pg_dump", "--format=custom", "-Z9", url],
-                capture_output=True, timeout=600,
-            )
-            if result.returncode == 0 and result.stdout:
-                archive.write_bytes(result.stdout)
-                return archive.stat().st_size
-            warnings.append(f"pg_dump ({label}) failed: {result.stderr.decode(errors='replace')[:300]}")
+            return _pg_dump_to_file(url, archive, timeout=600)
         except Exception as exc:
-            warnings.append(f"pg_dump ({label}) error: {exc}")
+            # Never include the command line: it carries the database password.
+            detail = "timed out" if "TimeoutExpired" in type(exc).__name__ else str(exc)[:300]
+            warnings.append(f"pg_dump ({label}) failed: {detail}")
         return 0
 
     pg_bytes         = _dump_postgres("MOE_USERDB_URL", "postgres")
@@ -4305,7 +4575,7 @@ def _run_system_backup() -> None:
         r = httpx.post(
             f"{_maintenance.ORCH_URL.rstrip('/')}/v1/admin/backup/run",
             json={"filename": bundle_filename},
-            headers={"Authorization": f"Bearer {os.environ.get('SYSTEM_API_KEY', '')}"},
+            headers=_system_headers(),
             timeout=600.0,
         )
         r.raise_for_status()
@@ -5486,6 +5756,17 @@ async def api_upload_knowledge_documents(files: list[UploadFile] = File(...)):
     return {"ok": True, "uploaded": uploaded_records, "count": len(uploaded_records), "errors": errors}
 
 
+def _system_headers() -> dict:
+    """Authorization header for calls to the orchestrator's system routes.
+
+    An empty SYSTEM_API_KEY used to produce "Bearer " (an illegal header value), which
+    surfaced as an unreadable 500. Without a key no header is sent and the orchestrator
+    answers 401, which the callers report as such.
+    """
+    key = os.environ.get("SYSTEM_API_KEY", "").strip()
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
 @app.post("/api/knowledge/documents/trigger-cron", dependencies=[Depends(require_login)])
 async def api_trigger_cron_ingestion():
     """Proxy to the orchestrator's document-ingestion trigger.
@@ -5497,8 +5778,12 @@ async def api_trigger_cron_ingestion():
     the previous implementation never checked the subprocess result. The
     orchestrator has both; delegate to it instead (see routes/admin_knowledge_ingest.py).
     """
+    if not os.environ.get("SYSTEM_API_KEY", "").strip():
+        return JSONResponse(status_code=503, content={
+            "error": "SYSTEM_API_KEY is not set in the moe-admin container; the orchestrator "
+                     "rejects the ingestion trigger without it. Set it in .env and recreate the services."})
     try:
-        _headers = {"Authorization": f"Bearer {os.environ.get('SYSTEM_API_KEY', '')}"}
+        _headers = _system_headers()
         async with httpx.AsyncClient(timeout=15.0) as client:
             r = await client.post(f"{ORCHESTRATOR_URL}/v1/admin/knowledge/documents/ingest", headers=_headers)
             r.raise_for_status()
@@ -6117,6 +6402,7 @@ async def api_resources():
 
     feature_items = [
         {"id": "connections", "name": "API Connections (own)"},
+        {"id": "mcp_connections", "name": "MCP Model Connections (own, agent harness)"},
         {"id": "templates",   "name": "Expert Templates (own)"},
         {"id": "cc_profiles", "name": "CC Profiles (own)"},
     ]
@@ -7024,6 +7310,31 @@ async def user_update_key_local_only_routing(
     if not ok:
         raise HTTPException(status_code=404, detail="Key not found")
     return {"ok": True}
+
+
+@app.patch("/user/api/keys/{key_id}/native-context")
+async def user_update_key_native_context(
+    key_id: str, request: Request, user_id: str = Depends(require_user_login),
+):
+    """Update the native context mode ('raw' or 'enriched') for the logged-in user's API key."""
+    return await _update_key_native_context(key_id, user_id, request)
+
+
+@app.patch("/api/users/{user_id}/keys/{key_id}/native-context", dependencies=[Depends(require_login)])
+async def admin_update_key_native_context(user_id: str, key_id: str, request: Request):
+    """Update the native context mode ('raw' or 'enriched') for a user's API key as admin."""
+    return await _update_key_native_context(key_id, user_id, request)
+
+
+async def _update_key_native_context(key_id: str, user_id: str, request: Request):
+    """Validate and persist a native context mode change for a user's API key."""
+    body = await request.json()
+    mode = body.get("mode") if isinstance(body, dict) else None
+    if mode not in ("raw", "enriched"):
+        raise HTTPException(status_code=422, detail="Expected raw or enriched")
+    if not await db.set_api_key_native_context_mode(key_id, user_id, mode):
+        raise HTTPException(status_code=404, detail="Key not found")
+    return {"ok": True, "mode": mode}
 
 
 @app.patch("/user/api/keys/{key_id}/native-num-ctx")
@@ -8100,6 +8411,28 @@ async def _require_connections_access(user_id: str) -> dict:
     return user
 
 
+_CONNECTION_TYPES = ("openai", "ollama", "anthropic", "mcp")
+
+
+async def _has_mcp_connection_right(user_id: str) -> bool:
+    """Private MCP model connections need the admin role or the 'mcp_connections' feature."""
+    user  = await db.get_user(user_id)
+    perms = await db.get_permissions_map(user_id)
+    return bool(user and (user.get("is_admin") or user.get("role") == "admin")) \
+        or db.MCP_CONNECTIONS_FEATURE in perms.get("feature", [])
+
+
+async def _validate_connection_type(user_id: str, api_type: str, url: str) -> None:
+    if api_type not in _CONNECTION_TYPES:
+        raise HTTPException(status_code=400, detail="api_type must be one of: " + ", ".join(_CONNECTION_TYPES))
+    if api_type != "mcp":
+        return
+    if not await _has_mcp_connection_right(user_id):
+        raise HTTPException(status_code=403, detail="Feature 'mcp_connections' required for MCP connections")
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="MCP connections need an http(s) Streamable-HTTP URL")
+
+
 @app.get("/user/connections", response_class=HTMLResponse)
 async def user_connections_page(request: Request, user_id: str = Depends(require_user_login)):
     await _require_connections_access(user_id)
@@ -8119,6 +8452,7 @@ async def user_connections_page(request: Request, user_id: str = Depends(require
         "page":               "connections",
         "user":               user,
         "can_create_templates": True,
+        "can_mcp_connections": await _has_mcp_connection_right(user_id),
         "connections":        safe_conns,
         "csrf_token":         get_csrf_token(request),
     })
@@ -8156,8 +8490,7 @@ async def user_api_create_connection(request: Request, user_id: str = Depends(re
         raise HTTPException(status_code=400, detail="name and url are required")
     if not _re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", name):
         raise HTTPException(status_code=400, detail="name must be 1-32 chars: letters, digits, _ or -")
-    if api_type not in ("openai", "ollama", "anthropic"):
-        raise HTTPException(status_code=400, detail="api_type must be 'openai', 'ollama' or 'anthropic'")
+    await _validate_connection_type(user_id, api_type, url)
 
     try:
         conn = await db.create_user_connection(user_id, name, display_name, url, api_type, api_key)
@@ -8182,8 +8515,12 @@ async def user_api_update_connection(
 
     if not url:
         raise HTTPException(status_code=400, detail="url is required")
-    if api_type not in ("openai", "ollama", "anthropic"):
-        raise HTTPException(status_code=400, detail="api_type must be 'openai', 'ollama' or 'anthropic'")
+    existing = await db.get_user_connection(conn_id, user_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Connection not found")
+    # Changing an existing MCP connection also needs the right (e.g. after revocation).
+    await _validate_connection_type(user_id, "mcp" if existing.get("api_type") == "mcp" else api_type, url)
+    await _validate_connection_type(user_id, api_type, url)
 
     conn = await db.update_user_connection(conn_id, user_id, display_name, url, api_type,
                                            api_key_plain=api_key_plain)
@@ -8352,6 +8689,23 @@ async def api_available_llms_rich(user_id: str = Depends(require_user_login)):
     return result
 
 
+async def _probe_mcp_models(url: str, token: str, cfg: Optional[dict] = None) -> dict:
+    """Discover the ask/model tools of an MCP model endpoint and list its models.
+
+    Model listings of agent CLIs can take a few seconds (e.g. `agy models`).
+    The tool output is untrusted: only validated model IDs are kept.
+    """
+    try:
+        contract, models = await mcp_model_client.discover(url, token, cfg=cfg or {}, timeout=60.0)
+    except mcp_model_client.McpModelError as exc:
+        return {"ok": False, "error": str(exc)[:200], "error_code": exc.code, "models": []}
+    except Exception as exc:  # noqa: BLE001 - shown to the operator, never raised
+        return {"ok": False, "error": type(exc).__name__, "models": []}
+    return {"ok": True, "status_code": 200, "ask_tool": contract.ask_tool, "harness": contract.harness,
+            "models": [{"id": m["id"], "context_window": None, "param_size": None, "families": [],
+                        "size_gb": None, "tags": []} for m in models]}
+
+
 async def _probe_connection(conn: dict) -> dict:
     """Test connectivity and fetch model list with metadata from a user API connection.
 
@@ -8363,6 +8717,8 @@ async def _probe_connection(conn: dict) -> dict:
     api_type = conn.get("api_type", "openai")
     base_url = conn["url"].rstrip("/")
     headers  = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    if api_type == "mcp":
+        return await _probe_mcp_models(base_url, api_key)
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
             if api_type == "ollama":
@@ -8448,30 +8804,7 @@ async def user_api_refresh_connection_models(
         raise HTTPException(status_code=404, detail="Connection not found")
     result = await _probe_connection(conn)
     if result["ok"]:
-        # Build lookup from existing cache to preserve user-set tags
-        old_cache = _safe_json(conn.get("models_cache", "[]"), [])
-        old_tags: dict[str, list] = {
-            m["id"]: m.get("tags", [])
-            for m in old_cache
-            if isinstance(m, dict) and m.get("id")
-        }
-        # Fetch global model_metadata tags to auto-suggest for models with no existing tags
-        meta_tags: dict[str, list] = {}
-        try:
-            for row in await db.list_all_model_metadata():
-                meta_tags[row["model_id"]] = list(row.get("tags") or [])
-        except Exception:
-            pass
-
-        for m in result["models"]:
-            mid = m.get("id", "")
-            if mid in old_tags and old_tags[mid]:
-                m["tags"] = old_tags[mid]          # keep user-set tags
-            else:
-                base = mid.split(":")[0] if ":" in mid else mid
-                m["tags"] = meta_tags.get(mid) or meta_tags.get(base) or []
-
-        await db.update_connection_models_cache(conn_id, user_id, result["models"])
+        await _store_refreshed_models(conn, result["models"])
         await db.sync_user_to_redis(user_id)
     return result
 
@@ -8487,6 +8820,9 @@ import endpoint_monitor
 ENDPOINT_HEALTH_INTERVAL_S = int(os.getenv("ENDPOINT_HEALTH_INTERVAL_S", "300"))
 ENDPOINT_PROBE_TIMEOUT_S = float(os.getenv("ENDPOINT_PROBE_TIMEOUT_S", "30"))
 ENDPOINT_MONITOR_RETENTION_DAYS = int(os.getenv("ENDPOINT_MONITOR_RETENTION_DAYS", "14"))
+# Max age of a connection's models_cache before it is re-probed even when the model
+# count is unchanged (0 disables the age check; a count change always refreshes).
+MODELS_CACHE_MAX_AGE_S = int(os.getenv("MODELS_CACHE_MAX_AGE_S", "21600"))
 
 
 def _connection_safe_entry(c: dict) -> dict:
@@ -8496,6 +8832,62 @@ def _connection_safe_entry(c: dict) -> dict:
     entry["models_cache"] = _safe_json(c.get("models_cache", "[]"), [])
     entry["rate_limit_config"] = _safe_json(c.get("rate_limit_config") or "{}", {})
     return entry
+
+
+async def _store_refreshed_models(conn: dict, models: list) -> None:
+    """Persist a freshly probed model list, keeping user-set tags.
+
+    Models that survive keep their tags; new models get suggestions from
+    model_metadata (empty when none exist). Does not sync Redis - the caller
+    does that once per user.
+    """
+    old_cache = _safe_json(conn.get("models_cache", "[]"), [])
+    old_tags: dict[str, list] = {
+        m["id"]: m.get("tags", [])
+        for m in old_cache
+        if isinstance(m, dict) and m.get("id")
+    }
+    meta_tags: dict[str, list] = {}
+    try:
+        for row in await db.list_all_model_metadata():
+            meta_tags[row["model_id"]] = list(row.get("tags") or [])
+    except Exception:
+        pass
+    for m in models:
+        mid = m.get("id", "")
+        if mid in old_tags and old_tags[mid]:
+            m["tags"] = old_tags[mid]
+        else:
+            base = mid.split(":")[0] if ":" in mid else mid
+            m["tags"] = meta_tags.get(mid) or meta_tags.get(base) or []
+    await db.update_connection_models_cache(conn["id"], conn["user_id"], models)
+
+
+async def _auto_refresh_model_lists(conns: list, results: list) -> int:
+    """Refresh stale models_cache entries after a health pass; returns how many changed."""
+    by_id = {c["id"]: c for c in conns}
+    now = _time_mod.time()
+    touched_users: set[str] = set()
+    refreshed = 0
+    for r in results:
+        conn = by_id.get(r.get("conn_id"))
+        if not conn or not endpoint_monitor.models_cache_needs_refresh(conn, r, now, MODELS_CACHE_MAX_AGE_S):
+            continue
+        try:
+            probe = await _probe_connection(conn)
+            if not probe.get("ok") or not probe.get("models"):
+                continue
+            await _store_refreshed_models(conn, probe["models"])
+            touched_users.add(conn["user_id"])
+            refreshed += 1
+        except Exception as exc:
+            logger.warning("endpoint-monitor: model list refresh failed for %s: %s", conn.get("name"), exc)
+    for uid in touched_users:
+        try:
+            await db.sync_user_to_redis(uid)
+        except Exception as exc:
+            logger.warning("endpoint-monitor: Redis sync after model refresh failed: %s", exc)
+    return refreshed
 
 
 async def _run_health_checks(conns: list) -> list:
@@ -8515,6 +8907,14 @@ async def _run_health_checks(conns: list) -> list:
         except Exception as exc:
             logger.warning("endpoint-monitor: failed to persist health check for %s: %s",
                            c.get("name"), exc)
+        try:
+            # Read by the orchestrator's floating routing; unknown state counts as healthy there.
+            _r = await db._get_redis()
+            await _r.set(f"moe:conn_health:{c['user_id']}:{c.get('name', '')}",
+                         "1" if result.get("ok") else "0",
+                         ex=max(3 * ENDPOINT_HEALTH_INTERVAL_S, 900))
+        except Exception as exc:
+            logger.debug("endpoint-monitor: health flag not written for %s: %s", c.get("name"), exc)
         return {"conn_id": c["id"], "name": c.get("name", ""), **result}
 
     return list(await asyncio.gather(*(_one(c) for c in conns)))
@@ -8530,6 +8930,9 @@ async def _endpoint_health_poll_loop() -> None:
         try:
             conns = [c for c in await db.admin_list_all_connections() if c.get("is_active")]
             results = await _run_health_checks(conns)
+            _n_ref = await _auto_refresh_model_lists(conns, results)
+            if _n_ref:
+                logger.info("endpoint-monitor: refreshed model lists of %d connection(s)", _n_ref)
             down = [r["name"] for r in results if not r["ok"]]
             if down:
                 logger.warning("endpoint-monitor: %d/%d endpoints unhealthy: %s",
@@ -8666,6 +9069,8 @@ async def api_endpoint_monitoring_test_free_models(request: Request, _=Depends(r
         conns = [c for c in conns if c.get("is_active")]
     runs = []
     for c in conns:
+        if c.get("api_type") == "mcp":
+            continue  # subscription-backed harness: no free models, no chat URL
         models_cache = _safe_json(c.get("models_cache", "[]"), [])
         free, skipped = endpoint_monitor.select_free_models(models_cache)
         if not free:
@@ -8695,6 +9100,8 @@ async def api_endpoint_monitoring_test_rate_limit(request: Request, _=Depends(re
     conn = await db.admin_get_user_connection(conn_id)
     if not conn:
         raise HTTPException(status_code=404, detail="Connection not found")
+    if conn.get("api_type") == "mcp":
+        raise HTTPException(status_code=400, detail="Rate-limit tests are not available for MCP connections")
     config = _safe_json(conn.get("rate_limit_config") or "{}", {})
     models_cache = _safe_json(conn.get("models_cache", "[]"), [])
     free, _skipped = endpoint_monitor.select_free_models(models_cache)

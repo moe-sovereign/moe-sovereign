@@ -190,6 +190,8 @@ $$\text{Score}(M, C) = w_{\text{warmed}} \cdot \mathbb{I}(M_{\text{warm}}) + w_{
 
 ## 5. System Architecture — Full Pipeline
 
+**Native requests take a second path.** A request for a native model (`model` or `model@node`, no template) does not enter the pipeline: it passes through the Native Gateway (endpoint resolution, `local_only` and protocol guards, optional enrichment and judge-approved write-back for *enriched* keys) and is forwarded to one model. See [Native Gateway](native-gateway.md).
+
 ```mermaid
 flowchart TD
     CLIENT["☁ Client\n(Open WebUI, curl, SDK, Claude Code, Continue.dev)"]

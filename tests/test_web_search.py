@@ -17,6 +17,12 @@ from web_search import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _no_network_backends(monkeypatch):
+    import web_search
+    monkeypatch.setattr(web_search, "_DIRECT_ENABLED", False)
+
+
 # ── _domain_score ──────────────────────────────────────────────────────────────
 
 class TestDomainScore:

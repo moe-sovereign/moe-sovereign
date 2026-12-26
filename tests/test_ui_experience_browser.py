@@ -19,6 +19,20 @@ from playwright.sync_api import sync_playwright
 ADMIN = Path(__file__).resolve().parents[1] / 'admin_ui'
 
 
+def synthetic_inventory(names):
+    """Hosts/instances for fixtures: one documentation-range host, one instance per name."""
+    host = dict(id="host-a", name="Host A", os_ip="192.0.2.10", notes="", bmc_type="redfish", bmc_ip="",
+                bmc_mac="", bmc_user="", bmc_tls_verify=False, wol_mac="", wol_broadcast="", wol_port=9,
+                ssh_user="", ssh_port=22, ssh_shutdown_cmd="sudo systemctl poweroff", shutdown_method="none",
+                wake_method="none", power_mgmt_enabled=False, power_protected=False, idle_keepalive_s=None,
+                boot_timeout_s=900, min_uptime_s=600, bmc_password_set=False)
+    instances = [dict(name=n, host_id="host-a", port=11434 + i, scheme="http", path_suffix="/v1",
+                      url_override="", idle_keepalive_s=None, sort_order=i, token_set=False,
+                      settings=dict(gpu_count=1, cost_factor=1.0, api_type="ollama", enabled=True))
+                 for i, n in enumerate(names)]
+    return dict(hosts=[host], instances=instances, states={}, cached_models={})
+
+
 class FixtureHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
@@ -50,6 +64,7 @@ class UiExperienceBrowserTest(unittest.TestCase):
         env.globals.update(t=lambda request, key: lang.get(key, key), get_lang=lambda request: 'de_DE')
         cls.base = dict(csrf_token='synthetic', config={}, enabled_profiles_count=0, profiles=[], server_names=['alpha', 'beta'],
             inference_servers=[dict(name=n, url=f'https://{n}.example.test/v1', gpu_count=1) for n in ['alpha', 'beta']],
+            host_inventory=synthetic_inventory(['alpha', 'beta']),
             user=dict(display_name='Demo Nutzer', username='demo', email='demo@example.test'),
             redis=dict(daily_used=200, monthly_used=300, total_used=500, daily_input=100, daily_output=100),
             budget=dict(daily_limit=1000, monthly_limit=10000, total_limit=100000),

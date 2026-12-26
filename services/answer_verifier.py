@@ -76,8 +76,13 @@ async def score_answer(state_: Mapping, prompt: str, answer: str, cfg: Mapping, 
     timeout = remaining_timeout(state_, cfg["timeout_s"], stage="answer_verifier")  # raises RequestDeadlineExceeded when spent
     own = client is None
     http = client or httpx.AsyncClient(timeout=timeout)
+    headers = {}
+    # Forward optional internal bearer token when scripts/verifier_server.py enables auth.
+    internal_token = os.getenv("VERIFIER_INTERNAL_TOKEN", "").strip()
+    if internal_token:
+        headers["Authorization"] = f"Bearer {internal_token}"
     try:
-        r = await http.post(f"{cfg['url']}/score", json={"items": [{"prompt": prompt, "answer": answer}]}, timeout=timeout)
+        r = await http.post(f"{cfg['url']}/score", json={"items": [{"prompt": prompt, "answer": answer}]}, headers=headers or None, timeout=timeout)
         r.raise_for_status()
         return float(r.json()["scores"][0]), "ok"
     except httpx.TimeoutException:

@@ -159,7 +159,7 @@ sudo docker compose up -d
 
 # 3. Check status
 curl http://localhost:8002/v1/models
-curl http://localhost:8002/graph/stats
+curl -H "Authorization: Bearer $SYSTEM_API_KEY" http://localhost:8002/graph/stats   # needs the system key
 ```
 
 **Endpoint:** `http://<host>:8002/v1`
@@ -202,8 +202,8 @@ The `response_id` is in the `id` field of each chat response.
 ### Graph API
 
 ```bash
-curl http://localhost:8002/graph/stats
-curl "http://localhost:8002/graph/search?q=Ibuprofen"
+curl -H "Authorization: Bearer $SYSTEM_API_KEY" http://localhost:8002/graph/stats
+curl -H "Authorization: Bearer $SYSTEM_API_KEY" "http://localhost:8002/graph/search?q=Ibuprofen"
 ```
 
 ### OpenAI-compatible clients (Continue.dev, Open WebUI, curl)

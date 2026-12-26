@@ -83,80 +83,46 @@
     <div class="card-body">
       <p class="text-muted small mb-3">{{ t(request, 'wizard.step2.hint') }}</p>
 
+      {% if error %}<div class="alert alert-danger py-2 small" role="alert">{{ error }}</div>{% endif %}
       <form method="post" action="/setup/save" id="wizard-server-form">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="step" value="2">
+        <input type="hidden" name="hosts_json" id="wizard-hosts-json" value="">
 
+        {% if inference_servers %}
+        <div class="alert alert-info py-2 small">{{ t(request, 'wizard.step2.configured') }}</div>
+        {% else %}
+        <div class="row g-2 mb-3">
+          <div class="col-md-5">
+            <label class="form-label small mb-0" for="wiz-host-name">{{ t(request, 'host.name') }}</label>
+            <input type="text" id="wiz-host-name" class="form-control form-control-sm" placeholder="gpu-server-1" required>
+          </div>
+          <div class="col-md-5">
+            <label class="form-label small mb-0" for="wiz-host-ip">{{ t(request, 'host.os_ip') }}</label>
+            <input type="text" id="wiz-host-ip" class="form-control form-control-sm font-monospace" placeholder="192.168.1.10" required>
+          </div>
+        </div>
+        <p class="text-muted small mb-2">{{ t(request, 'wizard.step2.instances') }}</p>
         <div class="table-responsive">
           <table class="table table-sm align-middle" id="wizard-server-table">
             <thead class="table-light">
               <tr>
                 <th>Name</th>
-                <th>URL</th>
+                <th style="width:110px">Port</th>
+                <th>URL (OpenAI / Anthropic)</th>
                 <th style="width:70px">GPUs</th>
-                <th style="width:90px">API Type</th>
+                <th style="width:150px">API Type</th>
                 <th>API Key / Token</th>
                 <th style="width:36px"></th>
               </tr>
             </thead>
-            <tbody id="wizard-server-tbody">
-              {% for srv in inference_servers %}
-              <tr>
-                <td><input type="text" name="srv_name_{{ loop.index0 }}"
-                           value="{{ srv.name }}" class="form-control form-control-sm font-monospace"
-                           placeholder="RTX" required></td>
-                <td><input type="url" name="srv_url_{{ loop.index0 }}"
-                           value="{{ srv.url }}" class="form-control form-control-sm font-monospace"
-                           placeholder="http://...:11434/v1" required></td>
-                <td><input type="number" name="srv_gpu_count_{{ loop.index0 }}"
-                           value="{{ srv.gpu_count | default(1) }}"
-                           class="form-control form-control-sm" min="0" max="64"></td>
-                <td>
-                  <select name="srv_api_type_{{ loop.index0 }}" class="form-select form-select-sm">
-                    <option value="ollama" {% if srv.api_type == 'ollama' %}selected{% endif %}>Ollama</option>
-                    <option value="openai" {% if srv.api_type == 'openai' %}selected{% endif %}>OpenAI</option>
-                    <option value="anthropic" {% if srv.api_type == 'anthropic' %}selected{% endif %}>Anthropic Messages API</option>
-                  </select>
-                </td>
-                <td><input type="password" name="srv_token_{{ loop.index0 }}"
-                           class="form-control form-control-sm font-monospace"
-                           placeholder="{{ '••••••••' if srv.token and srv.token != 'ollama' else 'ollama' }}"
-                           autocomplete="new-password"></td>
-                <td><button type="button" class="btn btn-sm btn-outline-danger px-1"
-                            onclick="removeWizardServerRow(this)"><i class="bi bi-x"></i></button></td>
-              </tr>
-              {% endfor %}
-              {% if not inference_servers %}
-              <tr>
-                <td><input type="text" name="srv_name_0"
-                           class="form-control form-control-sm font-monospace"
-                           placeholder="MyServer" required></td>
-                <td><input type="url" name="srv_url_0"
-                           class="form-control form-control-sm font-monospace"
-                           placeholder="http://localhost:11434/v1" required></td>
-                <td><input type="number" name="srv_gpu_count_0" value="1"
-                           class="form-control form-control-sm" min="0" max="64"></td>
-                <td>
-                  <select name="srv_api_type_0" class="form-select form-select-sm">
-                    <option value="ollama">Ollama</option>
-                    <option value="openai">OpenAI</option>
-                    <option value="anthropic">Anthropic Messages API</option>
-                  </select>
-                </td>
-                <td><input type="password" name="srv_token_0"
-                           class="form-control form-control-sm font-monospace"
-                           placeholder="ollama" autocomplete="new-password"></td>
-                <td><button type="button" class="btn btn-sm btn-outline-danger px-1"
-                            onclick="removeWizardServerRow(this)"><i class="bi bi-x"></i></button></td>
-              </tr>
-              {% endif %}
-            </tbody>
+            <tbody id="wizard-server-tbody"></tbody>
           </table>
         </div>
-
         <button type="button" class="btn btn-sm btn-outline-success mb-3" onclick="addWizardServerRow()">
-          <i class="bi bi-plus me-1"></i>Add server
+          <i class="bi bi-plus me-1"></i>Add instance
         </button>
+        {% endif %}
 
         <div class="d-flex justify-content-between mt-2">
           <a href="/setup?step=1" class="btn btn-outline-secondary">
@@ -324,51 +290,63 @@
 
 {% block scripts %}
 <script>
-// ─── Wizard Server Table ─────────────────────────────────────────────────────
+// ─── Wizard: one host + its instances ────────────────────────────────────────
 
 function addWizardServerRow() {
   const tbody = document.getElementById('wizard-server-tbody');
-  const idx   = tbody.rows.length;
-  const tr    = document.createElement('tr');
+  if (!tbody) return;
+  const tr = document.createElement('tr');
   tr.innerHTML =
-    `<td><input type="text" name="srv_name_${idx}"
-               class="form-control form-control-sm font-monospace" placeholder="MyServer" required></td>
-     <td><input type="url" name="srv_url_${idx}"
-               class="form-control form-control-sm font-monospace"
-               placeholder="http://localhost:11434/v1" required></td>
-     <td><input type="number" name="srv_gpu_count_${idx}" value="1"
-               class="form-control form-control-sm" min="0" max="64"></td>
-     <td><select name="srv_api_type_${idx}" class="form-select form-select-sm">
+    `<td><input type="text" data-w="name" class="form-control form-control-sm font-monospace" placeholder="MyServer" required></td>
+     <td><input type="number" data-w="port" value="11434" min="1" max="65535" class="form-control form-control-sm"></td>
+     <td><input type="url" data-w="url" class="form-control form-control-sm font-monospace" placeholder="https://api.example.com/v1"></td>
+     <td><input type="number" data-w="gpu_count" value="1" min="0" max="64" class="form-control form-control-sm"></td>
+     <td><select data-w="api_type" class="form-select form-select-sm">
            <option value="ollama">Ollama</option>
            <option value="openai">OpenAI</option>
            <option value="anthropic">Anthropic Messages API</option>
          </select></td>
-     <td><input type="password" name="srv_token_${idx}"
-               class="form-control form-control-sm font-monospace"
+     <td><input type="password" data-w="token" class="form-control form-control-sm font-monospace"
                placeholder="ollama" autocomplete="new-password"></td>
      <td><button type="button" class="btn btn-sm btn-outline-danger px-1"
                  onclick="removeWizardServerRow(this)"><i class="bi bi-x"></i></button></td>`;
   tbody.appendChild(tr);
-  reindexWizardServerRows();
 }
 
 function removeWizardServerRow(btn) {
   btn.closest('tr').remove();
-  reindexWizardServerRows();
 }
 
-function reindexWizardServerRows() {
-  const tbody = document.getElementById('wizard-server-tbody');
-  if (!tbody) return;
-  Array.from(tbody.rows).forEach((row, i) => {
-    const inputs  = row.querySelectorAll('input');
-    const selects = row.querySelectorAll('select');
-    if (inputs[0]) inputs[0].name = `srv_name_${i}`;
-    if (inputs[1]) inputs[1].name = `srv_url_${i}`;
-    if (inputs[2]) inputs[2].name = `srv_gpu_count_${i}`;
-    if (inputs[3]) inputs[3].name = `srv_token_${i}`;
-    if (selects[0]) selects[0].name = `srv_api_type_${i}`;
-  });
+function wizSlug(v) {
+  return (v || '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 63) || 'host';
 }
+
+document.addEventListener('DOMContentLoaded', () => {
+  const form = document.getElementById('wizard-server-form');
+  const tbody = document.getElementById('wizard-server-tbody');
+  if (!form || !tbody) return;
+  addWizardServerRow();
+  form.addEventListener('submit', () => {
+    const hostName = document.getElementById('wiz-host-name').value.trim();
+    const hostId = wizSlug(hostName);
+    const hosts = [{id: hostId, name: hostName, os_ip: document.getElementById('wiz-host-ip').value.trim()}];
+    const instances = [];
+    let usesExternal = false;
+    Array.from(tbody.rows).forEach(row => {
+      const v = n => row.querySelector(`[data-w="${n}"]`).value.trim();
+      const apiType = v('api_type');
+      const external = apiType !== 'ollama';
+      usesExternal = usesExternal || external;
+      instances.push({
+        name: v('name'), host_id: external ? 'external' : hostId,
+        port: external ? null : parseInt(v('port'), 10) || null,
+        url_override: external ? v('url') : '', token: v('token'),
+        settings: {gpu_count: parseInt(v('gpu_count'), 10) || 0, cost_factor: 1.0, api_type: apiType, enabled: true},
+      });
+    });
+    if (usesExternal) hosts.push({id: 'external', name: 'External endpoints'});
+    document.getElementById('wizard-hosts-json').value = JSON.stringify({hosts, instances});
+  });
+});
 </script>
 {% endblock %}

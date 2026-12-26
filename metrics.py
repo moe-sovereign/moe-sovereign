@@ -37,6 +37,14 @@ PROM_ROUTING_BANDIT  = Counter('moe_routing_bandit_total',     'Routing-gate dec
 # error for write-back. path: anthropic | openai.
 PROM_AGENT_CACHE      = Counter('moe_agent_cache_total',       'Agent tool-path cache lookups', ['path', 'result'])
 PROM_AGENT_WRITEBACK  = Counter('moe_agent_writeback_total',   'Agent tool-path write-backs',   ['path', 'result'])
+# Agent knowledge write path, one count per outcome so a lost fact is explainable.
+# stage: publish | extract | store | judge; result: ok | empty | no_json | bad_json | error |
+# unscored | retry | dead_letter | skipped
+PROM_AGENT_INGEST     = Counter('moe_agent_ingest_total',      'Agent knowledge write-path outcomes', ['stage', 'result'])
+# backend: cache|searxng|github|arxiv|stackexchange|wikipedia|ddg; result: ok|empty|error|skipped|hit
+PROM_WEB_SEARCH       = Counter('moe_web_search_total', 'Web search backend outcomes', ['backend', 'result'])
+# action: retried | improved | unchanged | streaming (given up although facts were attached, not retried)
+PROM_NATIVE_UNKNOWN   = Counter('moe_native_unknown_answer_total', 'Native answers that gave up despite attached facts', ['action'])
 PROM_RESPONSE_TIME   = Histogram('moe_response_duration_seconds', 'Response duration',        ['mode'],
                                  buckets=[1, 2, 5, 10, 20, 30, 60, 120])
 # Nearest cache-entry cosine distance per lookup — the empirical distance
@@ -52,9 +60,11 @@ PROM_COMPLEXITY      = Counter('moe_complexity_routing_total', 'Request complexi
 # Knowledge graph
 # ---------------------------------------------------------------------------
 
-PROM_CHROMA_DOCS          = Gauge('moe_chroma_documents_total',          'Documents in ChromaDB cache')
+PROM_CHROMA_DOCS          = Gauge('moe_chroma_documents_total',          'Entries in the ChromaDB fact cache (moe_fact_cache)')
+PROM_CHROMA_KNOWLEDGE_DOCS = Gauge('moe_chroma_knowledge_docs_total',    'Chunks in the ChromaDB knowledge corpora (moe_knowledge_corpora)')
 PROM_GRAPH_ENTITIES       = Gauge('moe_graph_entities_total',            'Entities in Neo4j')
 PROM_GRAPH_RELATIONS      = Gauge('moe_graph_relations_total',           'Relations in Neo4j')
+PROM_GRAPHRAG_ENABLED     = Gauge('moe_graphrag_enabled',                '1 = GraphRAG/Neo4j connected, 0 = disabled (Neo4j unreachable or not configured)')
 PROM_GRAPH_DENSITY        = Gauge('moe_graph_density_ratio',             'Relations per entity (graph connectivity measure)')
 PROM_SYNTHESIS_NODES      = Gauge('moe_graph_synthesis_nodes_total',     'Synthesis-Nodes in Neo4j (:Synthesis)')
 PROM_FLAGGED_RELS         = Gauge('moe_graph_flagged_relations_total',   'Flagged relations in Neo4j (r.flagged=true)')

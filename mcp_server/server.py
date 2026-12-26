@@ -3285,7 +3285,7 @@ def web_search_domain(query: str, domain: str = "", max_results: int = 5) -> str
     try:
         resp = httpx.get(
             f"{_SEARXNG_URL}/search",
-            params={"q": full_query, "format": "json", "engines": "google,bing,duckduckgo"},
+            params={"q": full_query, "format": "json", "engines": "bing,mojeek,mwmbl,google,duckduckgo"},
             headers={"Accept": "application/json"},
             timeout=20,
         )

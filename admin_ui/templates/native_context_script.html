@@ -1,0 +1,17 @@
+async function saveNativeContext(select) {
+  select.disabled = true;
+  try {
+    const result = await fetch(select.dataset.url, {
+      method: 'PATCH',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': {{ csrf_token | tojson }}},
+      body: JSON.stringify({mode: select.value})
+    });
+    if (!result.ok) throw new Error();
+    select.dataset.saved = select.value;
+  } catch {
+    select.value = select.dataset.saved;
+    alert({{ t(request, 'portal.native_save_error') | tojson }});
+  } finally {
+    select.disabled = false;
+  }
+}

@@ -4,22 +4,28 @@
   verifier_server.py --model-dir <run>/final [--host 127.0.0.1 --port 8120 --batch 4 --max-len 5120]
 
   POST /score  {"items": [{"prompt": "...", "answer": "..."}]}  ->  {"scores": [p, ...]}   p = P(answer is correct), same order
-  GET  /health ->  {"status": "ok", "model": "<dir>"}
+  GET  /health ->  {"status": "ok", "model": "<dir>", "model_sha256": "<hex>"}
 
-The text format is `[TASK]\\n<prompt>\\n[ANSWER]\\n<answer>`, identical to prm/score_answers.py and services/answer_verifier.text_of
-(a test keeps the two in step). One GCD is enough for the 7B model in bf16 (~15 GB). Binds to loopback by default: the verifier is
-part of the deployment, not a public service. Torch, transformers and FastAPI are imported lazily so that the module can be
-imported (and tested) without them.
+Changes (joint_v1 / WP2): added VERIFIER_MODEL_DIR / VERIFIER_HOST / VERIFIER_PORT env fallbacks,
+deterministic `model_sha256` metadata in `/health`, and optional constant-time Bearer token auth
+via `VERIFIER_INTERNAL_TOKEN` while preserving existing CLI and `/score` contracts.
 """
 import argparse
+import hashlib
+import hmac
 import math
+import os
+from pathlib import Path
+from typing import Optional
 
 
 def text_of(prompt: str, answer: str) -> str:
+    """Format prompt and candidate answer identically to PRM training."""
     return f"[TASK]\n{prompt}\n[ANSWER]\n{answer}"
 
 
 def sigmoid(x: float) -> float:
+    """Numerically stable logistic sigmoid."""
     return 1.0 / (1.0 + math.exp(-x)) if x >= 0 else math.exp(x) / (1.0 + math.exp(x))
 
 
@@ -28,8 +34,44 @@ def length_order(texts: list) -> list:
     return sorted(range(len(texts)), key=lambda i: len(texts[i]), reverse=True)
 
 
-def build_app(score_fn, model_name: str):
-    from fastapi import FastAPI
+def compute_model_digest(model_dir: str) -> str:
+    """Compute a fast deterministic SHA-256 fingerprint from config metadata and weight shard listing."""
+    root = Path(model_dir)
+    if not root.exists():
+        return hashlib.sha256(model_dir.encode("utf-8")).hexdigest()
+    hasher = hashlib.sha256()
+    for name in ("config.json", "tokenizer_config.json"):
+        cfg = root / name
+        if cfg.is_file():
+            hasher.update(name.encode("utf-8"))
+            hasher.update(cfg.read_bytes())
+    for item in sorted(root.iterdir()):
+        if item.suffix in {".safetensors", ".bin"} and item.is_file():
+            stat = item.stat()
+            hasher.update(f"{item.name}:{stat.st_size}".encode("utf-8"))
+    return hasher.hexdigest()
+
+
+def verify_internal_token(authorization_header: str, *, internal_token: Optional[str] = None) -> bool:
+    """Constant-time check for optional Bearer VERIFIER_INTERNAL_TOKEN."""
+    expected = internal_token if internal_token is not None else os.getenv("VERIFIER_INTERNAL_TOKEN", "")
+    if not expected:
+        return True
+    if not authorization_header or not authorization_header.startswith("Bearer "):
+        return False
+    provided = authorization_header[len("Bearer "):].strip()
+    return hmac.compare_digest(provided, expected)
+
+
+def build_app(
+    score_fn,
+    model_name: str,
+    *,
+    model_sha256: Optional[str] = None,
+    internal_token: Optional[str] = None,
+):
+    """Build the FastAPI scoring app with optional Bearer auth and health digest reporting."""
+    from fastapi import FastAPI, HTTPException, Request
     from pydantic import BaseModel
 
     class Item(BaseModel):
@@ -40,19 +82,27 @@ def build_app(score_fn, model_name: str):
         items: list[Item]
 
     app = FastAPI(title="answer verifier")
+    resolved_digest = model_sha256 or compute_model_digest(model_name)
+
+    def _require_internal_auth(request: Request) -> None:
+        auth = request.headers.get("authorization", "")
+        if not verify_internal_token(auth, internal_token=internal_token):
+            raise HTTPException(status_code=401, detail="Invalid or missing internal verifier token")
 
     @app.get("/health")
     def health():
-        return {"status": "ok", "model": model_name}
+        return {"status": "ok", "model": model_name, "model_sha256": resolved_digest}
 
     @app.post("/score")
-    def score(req: Req):
+    def score(req: Req, request: Request):
+        _require_internal_auth(request)
         return {"scores": score_fn([text_of(i.prompt, i.answer) for i in req.items])}
 
     return app
 
 
 def load_scorer(model_dir: str, batch: int, max_len: int):
+    """Load the HF sequence-classification verifier onto GPU."""
     import torch
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
@@ -80,15 +130,24 @@ def load_scorer(model_dir: str, batch: int, max_len: int):
 
 
 def main() -> None:
+    """CLI entrypoint supporting both flags and environment variable defaults."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model-dir", required=True)
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=8120)
+    ap.add_argument("--model-dir", default=os.getenv("VERIFIER_MODEL_DIR", ""))
+    ap.add_argument("--host", default=os.getenv("VERIFIER_HOST", "127.0.0.1"))
+    ap.add_argument("--port", type=int, default=int(os.getenv("VERIFIER_PORT", "8120")))
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--max-len", type=int, default=5120)
     a = ap.parse_args()
+    if not a.model_dir:
+        ap.error("--model-dir or VERIFIER_MODEL_DIR is required")
     import uvicorn
-    uvicorn.run(build_app(load_scorer(a.model_dir, a.batch, a.max_len), a.model_dir), host=a.host, port=a.port, log_level="warning")
+    digest = compute_model_digest(a.model_dir)
+    uvicorn.run(
+        build_app(load_scorer(a.model_dir, a.batch, a.max_len), a.model_dir, model_sha256=digest),
+        host=a.host,
+        port=a.port,
+        log_level="warning",
+    )
 
 
 if __name__ == "__main__":

@@ -229,3 +229,13 @@ sovereignty-critical workloads.
 ## User-Owned Templates
 
 Users with the `expert` role can create their own templates in the User Portal. These are only visible to the respective user. Admins can view all user templates under `/user-content` and delete them if needed.
+
+
+## Floating for direct model requests
+
+A user who asks for `model` without `@node` and holds grants for the model on several admin hosts, or has private
+connections that list it, is routed by availability instead of by grant order: hosts that are blocked, floating-disabled,
+or lack the model are skipped; among the rest the warm, least loaded host (with sticky session) wins; private connections
+are used only when no admin host qualifies and rotate between healthy ones. `local_only` removes non-local endpoints
+first. Status: **current**, unit-tested, not yet exercised end to end. A failed upstream call is not retried on another
+endpoint.

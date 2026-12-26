@@ -99,6 +99,9 @@ services:
     read_only: true
     tmpfs:
       - /tmp:noexec,nosuid,size=64m
+    extra_hosts:
+      # reach the SearXNG container published on the Docker host (separate compose project)
+      - "host.docker.internal:host-gateway"
     env_file:
       - .env
     volumes:
@@ -269,6 +272,9 @@ services:
           memory: 6G
         reservations:
           memory: 512M
+    extra_hosts:
+      # reach the SearXNG container published on the Docker host (separate compose project)
+      - "host.docker.internal:host-gateway"
     env_file:
       - .env
     environment:
@@ -511,6 +517,39 @@ services:
           cpus: '${EMBED_CPU_LIMIT:-2.0}'
           memory: 2G
 
+  # --- Harness bridge (optional, profile "harness") ---
+  # Runs the official agent CLIs (Claude Code, Codex, Grok Build, Antigravity) headless and exposes them as MCP
+  # endpoints; MoE Sovereign lists their models as model@mcp-<server>. The image holds no credentials: log in once
+  # per CLI with scripts/harness-login.sh, the logins live in the harness-home volume. Not published on the host;
+  # only the other containers reach harness-bridge:8792. Read docs/system/mcp-subscription-terms-research.md first.
+  # Enable: HARNESS_MCP_TOKEN (>= 32 chars) and HARNESS_BRIDGE_URL=http://harness-bridge:8792 in .env, then
+  # docker compose --profile harness up -d --build harness-bridge
+  harness-bridge:
+    profiles: [harness]
+    build:
+      context: ./services/harness_bridge
+      dockerfile: Dockerfile
+    image: moe-harness-bridge:local
+    container_name: harness-bridge
+    restart: unless-stopped
+    environment:
+      - HARNESS_MCP_TOKEN=${HARNESS_MCP_TOKEN:-}
+      - HARNESS_MCP_ALLOWED_HOSTS=harness-bridge:8792,127.0.0.1:8792,localhost:8792
+      - HARNESS_CLAUDE_MODELS=${HARNESS_CLAUDE_MODELS:-claude-sonnet-5-5,claude-opus-5-5,claude-haiku-5-5}
+      - HARNESS_MCP_MAX_PROMPT=${HARNESS_MCP_MAX_PROMPT:-120000}
+    volumes:
+      - harness-home:/home/harness
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: '${HARNESS_CPU_LIMIT:-2.0}'
+          memory: ${HARNESS_MEMORY_LIMIT:-4G}
+          pids: 512
+
   # --- Local Inference Engine (Ollama) ---
   moe-ollama:
     image: ollama/ollama:latest
@@ -535,10 +574,12 @@ services:
   moe-prometheus:
     image: prom/prometheus:latest
     container_name: moe-prometheus
-    profiles: [monitoring]
+    # "monitoring" = full bundled stack; "prometheus" alone = only this
+    # instance (install.sh drops it when an existing Prometheus is used).
+    profiles: [monitoring, prometheus]
     restart: always
     ports:
-      - "127.0.0.1:${PROMETHEUS_HOST_PORT}:9090"
+      - "${MONITORING_BIND_ADDR:-127.0.0.1}:${PROMETHEUS_HOST_PORT}:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./prometheus/node_targets.yml:/etc/prometheus/node_targets.yml:ro
@@ -591,10 +632,13 @@ services:
       - ALL
     cap_add:
       - DAC_OVERRIDE  # required: write to host-mounted .env (owned by host user, not container root)
+    extra_hosts:
+      # probe MCP model servers on the Docker host (agent harness bridge)
+      - "host.docker.internal:host-gateway"
     env_file:
       - .env
     environment:
-      - PROMETHEUS_URL=http://moe-prometheus:9090
+      - PROMETHEUS_URL=${MOE_PROMETHEUS_URL:-http://moe-prometheus:9090}
       - REDIS_URL=redis://:${REDIS_PASSWORD:?missing — run scripts/install.sh (Linux) or scripts/bootstrap-macos.sh (macOS) first}@terra_cache:6379
       - MOE_USERDB_URL=postgresql://moe_admin:${MOE_USERDB_PASSWORD:?missing — run scripts/install.sh (Linux) or scripts/bootstrap-macos.sh (macOS) first}@terra_checkpoints:5432/moe_userdb
       - DOCKER_HOST=tcp://docker-socket-proxy:2375
@@ -611,6 +655,7 @@ services:
       - ./admin_ui/app.py:/app/app.py:ro
       - ./admin_ui/database.py:/app/database.py:ro
       - ./scripts/index_models_metadata.py:/app/scripts/index_models_metadata.py:ro
+      - ./admin_ui/harness_bridge_seed.py:/app/harness_bridge_seed.py:ro
       - ./admin_ui/templates:/app/templates:ro
       - ./admin_ui/lang:/app/lang:ro
       - ${CLAUDE_SKILLS_DIR:-./skills}:/app/skills:rw
@@ -655,7 +700,7 @@ services:
   moe-grafana:
     image: grafana/grafana:latest
     container_name: moe-grafana
-    profiles: [monitoring]
+    profiles: [monitoring, grafana]
     restart: always
     ports:
       - "${GRAFANA_HOST_PORT}:3000"
@@ -669,12 +714,15 @@ services:
       - GF_ANALYTICS_REPORTING_ENABLED=false
       - GF_ANALYTICS_CHECK_FOR_UPDATES=false
       - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/moe-operations.json
+      # Datasource URL (provisioning/datasources/prometheus.yml): the bundled
+      # moe-prometheus, or an existing Prometheus chosen in install.sh.
+      - MOE_PROMETHEUS_URL=${MOE_PROMETHEUS_URL:-http://moe-prometheus:9090}
     volumes:
       - ${GRAFANA_DATA_ROOT}/data:/var/lib/grafana
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ${GRAFANA_DATA_ROOT}/dashboards:/var/lib/grafana/dashboards
-    depends_on:
-      - moe-prometheus
+    # No depends_on moe-prometheus: with an existing Prometheus that service
+    # is not part of the deployment, and Grafana starts fine without it.
     deploy:
       resources:
         limits:
@@ -685,10 +733,10 @@ services:
   node-exporter:
     image: prom/node-exporter:latest
     container_name: node-exporter
-    profiles: [monitoring]
+    profiles: [monitoring, monitoring-core]
     restart: always
     ports:
-      - "127.0.0.1:${NODE_EXPORTER_HOST_PORT}:9100"
+      - "${MONITORING_BIND_ADDR:-127.0.0.1}:${NODE_EXPORTER_HOST_PORT}:9100"
     pid: host
     command:
       - '--path.procfs=/host/proc'
@@ -715,10 +763,10 @@ services:
   cadvisor:
     image: gcr.io/cadvisor/cadvisor:latest
     container_name: cadvisor
-    profiles: [monitoring]
+    profiles: [monitoring, monitoring-core]
     restart: unless-stopped
     ports:
-      - "127.0.0.1:${CADVISOR_HOST_PORT}:8080"
+      - "${MONITORING_BIND_ADDR:-127.0.0.1}:${CADVISOR_HOST_PORT}:8080"
     cap_add:
       - SYS_ADMIN
     # Podman rootless: same tmpfs /run fix as node-exporter (read-only rootfs).
@@ -775,7 +823,7 @@ services:
     environment:
       - DOCS_DIR=/app/docs
       - EXPERTS_PATH=/app/prompts/systemprompt
-      - PROMETHEUS_URL=http://moe-prometheus:9090
+      - PROMETHEUS_URL=${MOE_PROMETHEUS_URL:-http://moe-prometheus:9090}
       - DOCKER_HOST=tcp://docker-socket-proxy:2375
     command: >
       sh -c "while true; do python /app/sync_agent.py; sleep 900; done"
@@ -785,7 +833,7 @@ services:
   # --- Dozzle Init (generates bcrypt users.yml from .env credentials) ---
   moe-dozzle-init:
     image: python:3.12-alpine
-    profiles: [monitoring]
+    profiles: [monitoring, monitoring-core]
     restart: "no"
     env_file:
       - .env
@@ -800,7 +848,7 @@ services:
   moe-dozzle:
     image: amir20/dozzle:latest
     container_name: moe-dozzle
-    profiles: [monitoring]
+    profiles: [monitoring, monitoring-core]
     restart: unless-stopped
     env_file:
       - .env
@@ -824,7 +872,7 @@ services:
   moe-akhq:
     image: tchiotludo/akhq:latest
     container_name: moe-akhq
-    profiles: [monitoring, akhq]
+    profiles: [monitoring, monitoring-core, akhq]
     restart: unless-stopped
     env_file:
       - .env
@@ -876,8 +924,8 @@ services:
       - ${MOE_DATA_ROOT}/garage/data:/var/lib/garage/data
       - ${MOE_DATA_ROOT}/garage/etc/garage.toml:/etc/garage.toml:ro
     ports:
-      - "3900:3900"   # S3 API
-      - "3903:3903"   # admin API
+      - "${GARAGE_S3_HOST_PORT:-3900}:3900"      # S3 API
+      - "${GARAGE_ADMIN_HOST_PORT:-3903}:3903"   # admin API
     healthcheck:
       # Garage image is distroless (no shell/wget). Binary lives at /garage (not in PATH).
       # `garage status` exits 0 when the node is operational.
@@ -1027,9 +1075,69 @@ services:
     networks:
       - authentik_network
 
+  moe-verifier:
+    build:
+      context: .
+      dockerfile: Dockerfile.verifier
+    container_name: moe-verifier
+    profiles: [verifier]
+    restart: unless-stopped
+    environment:
+      VERIFIER_HOST: 0.0.0.0
+      VERIFIER_PORT: 8120
+      VERIFIER_MODEL_DIR: /models/verifier
+      VERIFIER_INTERNAL_TOKEN: ${VERIFIER_INTERNAL_TOKEN:-}
+    volumes:
+      - ${VERIFIER_MODEL_DIR:-./models/verifier}:/models/verifier:ro
+    ports:
+      - "127.0.0.1:${VERIFIER_HOST_PORT:-8120}:8120"   # loopback only; the orchestrator reaches it over the compose network
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8120/health',timeout=3).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - default
+
+  # Optional self-hosted web search (profile "searxng"). The orchestrator works without it:
+  # the search chain falls back to keyless direct APIs and DuckDuckGo. Enable with
+  #   COMPOSE_PROFILES=...,searxng   SEARXNG_SECRET=<random>   SEARXNG_URL=http://moe-searxng:8080
+  moe-searxng:
+    image: ${SEARXNG_IMAGE:-searxng/searxng:latest}
+    container_name: moe-searxng
+    profiles: [searxng]
+    restart: unless-stopped
+    environment:
+      # Set a random value when the profile is on. Not `:?` — compose interpolates every service,
+      # so a required variable would break installs that do not use this profile. Left empty,
+      # SearXNG still starts (verified), but without a deployment-specific key.
+      SEARXNG_SECRET: ${SEARXNG_SECRET:-}
+      SEARXNG_BASE_URL: http://moe-searxng:8080/
+      SEARXNG_LIMITER: "false"
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+    ports:
+      - "127.0.0.1:${SEARXNG_HOST_PORT:-8090}:8080"   # loopback only; containers use http://moe-searxng:8080
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - default
+
 volumes:
   caddy_data:
   caddy_config:
+  harness-home:
 
 
 networks:

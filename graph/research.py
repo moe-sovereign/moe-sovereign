@@ -88,7 +88,7 @@ from services.deadline import (
 )
 
 
-async def research_node(state_: AgentState):
+async def _research_web(state_: AgentState):
     if state_.get("cache_hit"):
         return {"web_research": ""}
     plan = state_.get("plan", [])
@@ -290,6 +290,26 @@ async def research_node(state_: AgentState):
                 )
             ],
         }
+
+
+async def research_node(state_: AgentState):
+    """Local document corpus first (uploaded knowledge), then live web research; both end up in ``web_research``."""
+    result = await _research_web(state_)
+    if state_.get("cache_hit"):
+        return result
+    try:
+        from services.corpus_search import search_corpus, render_corpus_block
+        hits = await search_corpus(state_.get("input") or "")
+        block = render_corpus_block(hits)
+    except Exception as exc:  # noqa: BLE001 - retrieval must never fail the request
+        logger.debug("corpus lookup failed: %s", exc)
+        return result
+    if not block:
+        return result
+    logger.info("Corpus search: %d chunk(s) from the local knowledge base", len(hits))
+    await _report(f"📚 Local knowledge base: {len(hits)} chunk(s)")
+    existing = result.get("web_research") or ""
+    return {**result, "web_research": block + ("\n\n" + existing if existing else "")}
 
 
 # ─── Domain Discovery ─────────────────────────────────────────────────────────

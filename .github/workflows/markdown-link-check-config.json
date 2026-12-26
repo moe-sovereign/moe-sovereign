@@ -9,6 +9,7 @@
     { "pattern": "^https?://host\\.docker\\.internal" },
     { "pattern": "\\.internal(:|/|$)" },
     { "pattern": "\\.intern(:|/|$)" },
+    { "pattern": "^https://x\\.ai/" },
     { "pattern": "^https?://[a-zA-Z0-9.-]+:(8000|8002|8003|8010|8080|8088|8090|9080|9090|9999|3000|3001|4000|5000|7474|7687|11434)(/|$)" }
   ],
   "timeout": "10s",

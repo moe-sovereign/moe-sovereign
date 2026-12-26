@@ -24,6 +24,38 @@ Run this on a fresh Debian system as root or with sudo:
 curl -sSL https://raw.githubusercontent.com/moe-sovereign/moe-sovereign/main/install.sh | bash
 ```
 
+### Host ports and existing monitoring
+
+The installer checks every host port the stack publishes (API, Admin UI,
+Prometheus, Grafana, node-exporter, cAdvisor, Dozzle, AKHQ, Garage, Neo4j,
+Ollama, Authentik, Codex). A port already held by another process is moved
+to the next free one and written to `.env`; the stack's own running
+containers are not counted as conflicts, and values already in `.env` are
+kept on a re-run.
+
+If Prometheus and/or Grafana are already running on the host, the installer
+asks for each of them:
+
+| Choice | Prometheus | Grafana |
+|---|---|---|
+| **[1] Integrate** | Writes `moe-sovereign-scrape.yml` next to the existing `prometheus.yml`, adds it via `scrape_config_files` (Prometheus ≥ 2.43), reloads and verifies the reload. A rejected configuration is rolled back from the backup `prometheus.yml.bak-moe-*`. | Creates the datasource `moe-prometheus` and imports all dashboards into the folder *MoE Sovereign* via the Grafana API (service account token or admin login, not stored). |
+| **[2] Separate instance** (default) | Bundled `moe-prometheus` on a suggested free port, which can be overridden. | Bundled `moe-grafana` on a suggested free port, which can be overridden. |
+
+If the existing `prometheus.yml` cannot be changed safely (no write access, a
+single-file bind mount, Prometheus < 2.43, or no way to reload and validate
+the change), nothing is modified. The scrape jobs are left in
+`prometheus/external/moe-sovereign-scrape.yml` for manual inclusion.
+
+Unattended installs use the separate instances unless preset, e.g.
+`MOE_PROMETHEUS_MODE=existing MOE_GRAFANA_MODE=existing MOE_GRAFANA_TOKEN=...`.
+The resulting mode is stored as `PROMETHEUS_MODE` / `GRAFANA_MODE` in `.env`.
+
+!!! note
+    With an existing instance, scrape jobs and dashboards that the Admin UI
+    later adds or regenerates only reach the bundled instances. To re-import
+    the dashboards into an existing Grafana, run
+    `MOE_GRAFANA_TOKEN=... python3 scripts/monitoring_integration.py grafana-import --url <grafana> --prometheus-url <prometheus> --dashboards grafana/dashboards`.
+
 ## macOS
 
 `install.sh` is Linux-only (it uses `apt-get`). On macOS use the

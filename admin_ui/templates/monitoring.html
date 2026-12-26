@@ -33,6 +33,7 @@
 {# ── System-Gauges ── #}
 <div class="row g-3 mb-4" id="gauges-row">
   {% set gauges = [
+    ("chroma_knowledge_docs", t(request, 'metric.chromadb_knowledge_docs'), "bi-journal-text", "primary"),
     ("chroma_docs",       t(request, 'metric.chromadb_docs'),     "bi-database",      "primary"),
     ("graph_entities",    t(request, 'metric.neo4j_entities'),    "bi-diagram-2",     "success"),
     ("graph_relations",   t(request, 'metric.neo4j_relations'),   "bi-bezier2",       "info"),
@@ -528,9 +529,16 @@ async function loadMetrics() {
     // Gauges
     const sys = d.system || {};
     document.getElementById('gauge-chroma_docs').textContent      = fmt(sys.chroma_docs);
-    document.getElementById('gauge-graph_entities').textContent   = fmt(sys.graph_entities);
-    document.getElementById('gauge-graph_relations').textContent  = fmt(sys.graph_relations);
-    document.getElementById('gauge-ontology_entities').textContent= fmt(sys.ontology_entities);
+    document.getElementById('gauge-chroma_knowledge_docs').textContent = fmt(sys.chroma_knowledge_docs);
+    // GraphRAG getrennt (Neo4j nicht erreichbar): '–' statt eines irrefuehrenden 0
+    const grOff = sys.graphrag_enabled === 0;
+    const grTip = grOff ? 'GraphRAG deaktiviert: Neo4j nicht erreichbar' : '';
+    ['graph_entities','graph_relations','ontology_entities'].forEach(k => {
+      document.getElementById('gauge-' + k).title = grTip;
+    });
+    document.getElementById('gauge-graph_entities').textContent   = grOff ? '–' : fmt(sys.graph_entities);
+    document.getElementById('gauge-graph_relations').textContent  = grOff ? '–' : fmt(sys.graph_relations);
+    document.getElementById('gauge-ontology_entities').textContent= grOff ? '–' : fmt(sys.ontology_entities);
     document.getElementById('gauge-planner_patterns').textContent = fmt(sys.planner_patterns);
     // Headline number is gaps actually eligible for classification (score
     // >= MIN_GAP_SCORE) — the total (sys.ontology_gaps) is dominated by

@@ -511,7 +511,7 @@ sudo docker logs langgraph-orchestrator 2>&1 | grep -i kafka
 curl http://localhost:8002/v1/models
 
 # GraphRAG status
-curl http://localhost:8002/graph/stats
+curl -H "Authorization: Bearer $SYSTEM_API_KEY" http://localhost:8002/graph/stats
 
 # MCP server
 curl http://localhost:8003/health

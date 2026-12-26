@@ -344,6 +344,10 @@ ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS dynamic_routing    BOOLEAN NOT NUL
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS local_only_routing BOOLEAN NOT NULL DEFAULT FALSE;
 -- Per-key Ollama num_ctx override for native model calls (0 = use model default)
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS native_num_ctx INTEGER NOT NULL DEFAULT 0;
+-- NULL retains the historical adapter behavior for existing keys.
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS native_context_mode TEXT
+    CHECK (native_context_mode IN ('raw', 'enriched'));
+ALTER TABLE api_keys ALTER COLUMN native_context_mode SET DEFAULT 'raw';
 -- Soft-archive: key is hidden from UI but kept for audit trail (only valid when is_active=FALSE)
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS is_archived BOOLEAN NOT NULL DEFAULT FALSE;
 
@@ -472,6 +476,110 @@ CREATE TABLE IF NOT EXISTS endpoint_probe_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_probe_runs_conn_kind
     ON endpoint_probe_runs(conn_id, kind, started_at DESC);
+-- ── Host-centric inference inventory ────────────────────────────────────────
+-- A host is one machine (one OS IP) with optional power management; instances
+-- (port + API settings) hang off a host. INFERENCE_SERVERS in .env is a
+-- projection of these tables, written by services/host_registry.py.
+CREATE TABLE IF NOT EXISTS inference_hosts (
+    id                  TEXT PRIMARY KEY,
+    name                TEXT NOT NULL DEFAULT '',
+    os_ip               TEXT NOT NULL DEFAULT '',
+    notes               TEXT NOT NULL DEFAULT '',
+    bmc_type            TEXT NOT NULL DEFAULT 'redfish',
+    bmc_ip              TEXT NOT NULL DEFAULT '',
+    bmc_mac             TEXT NOT NULL DEFAULT '',
+    bmc_user            TEXT NOT NULL DEFAULT '',
+    bmc_password_enc    TEXT NOT NULL DEFAULT '',
+    bmc_tls_verify      BOOLEAN NOT NULL DEFAULT FALSE,
+    wol_mac             TEXT NOT NULL DEFAULT '',
+    wol_broadcast       TEXT NOT NULL DEFAULT '',
+    wol_port            INTEGER NOT NULL DEFAULT 9,
+    wol_relay           TEXT NOT NULL DEFAULT '',
+    ssh_user            TEXT NOT NULL DEFAULT '',
+    ssh_host_alias      TEXT NOT NULL DEFAULT '',
+    ssh_key_path        TEXT NOT NULL DEFAULT '',
+    ssh_port            INTEGER NOT NULL DEFAULT 22,
+    ssh_shutdown_cmd    TEXT NOT NULL DEFAULT 'sudo -n systemctl poweroff',
+    shutdown_method     TEXT NOT NULL DEFAULT 'none',
+    wake_method         TEXT NOT NULL DEFAULT 'none',
+    power_mgmt_enabled  BOOLEAN NOT NULL DEFAULT FALSE,
+    power_protected     BOOLEAN NOT NULL DEFAULT FALSE,
+    idle_keepalive_s    INTEGER,
+    boot_timeout_s      INTEGER NOT NULL DEFAULT 900,
+    min_uptime_s        INTEGER NOT NULL DEFAULT 600,
+    plug_enabled        BOOLEAN NOT NULL DEFAULT FALSE,
+    plug_ha_url         TEXT NOT NULL DEFAULT '',
+    plug_entity_id      TEXT NOT NULL DEFAULT '',
+    plug_token_enc      TEXT NOT NULL DEFAULT '',
+    plug_off_delay_s    INTEGER NOT NULL DEFAULT 180,
+    plug_on_delay_s     INTEGER NOT NULL DEFAULT 30,
+    sort_order          INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS inference_instances (
+    name                TEXT PRIMARY KEY,
+    host_id             TEXT NOT NULL REFERENCES inference_hosts(id) ON UPDATE CASCADE,
+    port                INTEGER,
+    scheme              TEXT NOT NULL DEFAULT 'http',
+    path_suffix         TEXT NOT NULL DEFAULT '',
+    url_override        TEXT NOT NULL DEFAULT '',
+    token_enc           TEXT NOT NULL DEFAULT '',
+    idle_keepalive_s    INTEGER,
+    sort_order          INTEGER NOT NULL DEFAULT 0,
+    settings            JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+ALTER TABLE inference_hosts ADD COLUMN IF NOT EXISTS ssh_host_alias TEXT NOT NULL DEFAULT '';
+ALTER TABLE inference_hosts ADD COLUMN IF NOT EXISTS plug_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE inference_hosts ADD COLUMN IF NOT EXISTS plug_ha_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE inference_hosts ADD COLUMN IF NOT EXISTS plug_entity_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE inference_hosts ADD COLUMN IF NOT EXISTS plug_token_enc TEXT NOT NULL DEFAULT '';
+ALTER TABLE inference_hosts ADD COLUMN IF NOT EXISTS plug_off_delay_s INTEGER NOT NULL DEFAULT 180;
+ALTER TABLE inference_hosts ADD COLUMN IF NOT EXISTS plug_on_delay_s INTEGER NOT NULL DEFAULT 30;
+ALTER TABLE inference_hosts ADD COLUMN IF NOT EXISTS ssh_key_path  TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_inference_instances_host ON inference_instances(host_id);
+-- Last known model list per instance, so models of a sleeping host stay visible.
+CREATE TABLE IF NOT EXISTS instance_model_cache (
+    instance_name       TEXT NOT NULL,
+    model_name          TEXT NOT NULL,
+    size_bytes          BIGINT NOT NULL DEFAULT 0,
+    parameter_size      TEXT NOT NULL DEFAULT '',
+    quantization        TEXT NOT NULL DEFAULT '',
+    context_window      INTEGER,
+    last_seen_at        TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (instance_name, model_name)
+);
+CREATE TABLE IF NOT EXISTS host_power_events (
+    id                  BIGSERIAL PRIMARY KEY,
+    created_at          TEXT NOT NULL,
+    host_id             TEXT NOT NULL,
+    action              TEXT NOT NULL,
+    method              TEXT NOT NULL DEFAULT '',
+    trigger             TEXT NOT NULL DEFAULT '',
+    result              TEXT NOT NULL DEFAULT '',
+    detail              TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_host_power_events_host
+    ON host_power_events(host_id, created_at DESC);
+-- ── MCP model servers ───────────────────────────────────────────────────────
+-- Admin-managed MCP endpoints that expose a text-model tool (agent harness
+-- bridge: claude_ask, codex_ask, ...). Not part of INFERENCE_SERVERS: they are
+-- not GPU hosts and are used only for explicit native model@server requests.
+-- Projected to Valkey (moe:mcp_model_servers) for the orchestrator.
+CREATE TABLE IF NOT EXISTS mcp_model_servers (
+    name                TEXT PRIMARY KEY,
+    display_name        TEXT NOT NULL DEFAULT '',
+    url                 TEXT NOT NULL,
+    token_enc           TEXT NOT NULL DEFAULT '',
+    enabled             BOOLEAN NOT NULL DEFAULT TRUE,
+    mcp_harness         TEXT NOT NULL DEFAULT '',
+    mcp_ask_tool        TEXT NOT NULL DEFAULT '',
+    mcp_models_tool     TEXT NOT NULL DEFAULT '',
+    timeout_s           INTEGER NOT NULL DEFAULT 600,
+    models_cache        TEXT NOT NULL DEFAULT '[]',
+    last_probe_at       TEXT NOT NULL DEFAULT '',
+    last_probe_error    TEXT NOT NULL DEFAULT '',
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL
+);
 """
 
 
@@ -1075,7 +1183,7 @@ async def create_api_key(user_id: str, label: str = "") -> tuple[str, dict]:
     key_dict = {"id": kid, "user_id": user_id, "key_prefix": key_prefix,
                 "label": label, "is_active": True, "created_at": now,
                 "last_used_at": None, "expires_at": None, "cc_profile_id": None,
-                "dynamic_routing": False, "local_only_routing": False, "native_num_ctx": 0}
+                "dynamic_routing": False, "local_only_routing": False, "native_num_ctx": 0, "native_context_mode": "raw"}
     return raw, key_dict
 
 
@@ -1085,7 +1193,7 @@ async def list_api_keys(user_id: str) -> list[dict]:
         async with conn.cursor() as cur:
             await cur.execute(
                 "SELECT id,user_id,key_prefix,label,is_active,is_archived,created_at,last_used_at,expires_at,"
-                "cc_profile_id,dynamic_routing,local_only_routing,native_num_ctx "
+                "cc_profile_id,dynamic_routing,local_only_routing,native_num_ctx,native_context_mode "
                 "FROM api_keys WHERE user_id=%s AND is_archived=FALSE ORDER BY created_at DESC",
                 (user_id,),
             )
@@ -1141,7 +1249,7 @@ async def get_active_key_hashes(user_id: str) -> list[dict]:
     async with _get_pool().connection() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
-                "SELECT id, key_hash, cc_profile_id, dynamic_routing, local_only_routing, native_num_ctx "
+                "SELECT id, key_hash, cc_profile_id, dynamic_routing, local_only_routing, native_num_ctx, native_context_mode "
                 "FROM api_keys WHERE user_id=%s AND is_active=TRUE",
                 (user_id,),
             )
@@ -1231,6 +1339,29 @@ async def set_api_key_local_only_routing(key_id: str, user_id: str, enabled: boo
     if ok:
         await sync_user_to_redis(user_id)
     return ok
+
+
+async def set_api_key_native_context_mode(key_id: str, user_id: str, mode: str) -> bool:
+    """Set the native context policy ('raw' or 'enriched') for a non-archived API key.
+
+    Args:
+        key_id: Identifier of the target API key.
+        user_id: Owner user ID scoping the update.
+        mode: Native context mode ('raw' or 'enriched').
+
+    Returns:
+        True if a matching non-archived key row was updated and synced to Valkey.
+    """
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "UPDATE api_keys SET native_context_mode=%s WHERE id=%s AND user_id=%s AND NOT is_archived",
+                (mode, key_id, user_id),
+            )
+            updated = cur.rowcount > 0
+    if updated:
+        await sync_user_to_redis(user_id)
+    return updated
 
 
 async def set_api_key_native_num_ctx(key_id: str, user_id: str, num_ctx: int) -> bool:
@@ -1850,6 +1981,125 @@ async def update_connection_rate_limit(conn_id: str, user_id: str, rate_limit_co
     return await get_user_connection(conn_id, user_id)
 
 
+# ─── MCP model servers (admin) ────────────────────────────────────────────────
+
+MCP_SERVERS_REDIS_KEY = "moe:mcp_model_servers"
+MCP_CONNECTIONS_FEATURE = "mcp_connections"
+# A harness turn (agent CLI) is slower than a plain completion; the bridge caps runs at 3600 s.
+MCP_CONNECTION_TIMEOUT_S = 600
+_MCP_SERVER_FIELDS = ("display_name", "url", "enabled", "mcp_harness", "mcp_ask_tool", "mcp_models_tool", "timeout_s")
+
+
+async def list_mcp_model_servers() -> list:
+    """All MCP model servers; token_enc is returned and must be stripped by callers."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT * FROM mcp_model_servers ORDER BY name")
+            return await cur.fetchall()
+
+
+async def get_mcp_model_server(name: str) -> Optional[dict]:
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT * FROM mcp_model_servers WHERE name=%s", (name,))
+            return await cur.fetchone()
+
+
+async def create_mcp_model_server(name: str, fields: dict, token_plain: str) -> dict:
+    now = datetime.now(timezone.utc).isoformat()
+    values = [fields[f] for f in _MCP_SERVER_FIELDS]
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            try:
+                await cur.execute(
+                    "INSERT INTO mcp_model_servers (name, " + ", ".join(_MCP_SERVER_FIELDS)
+                    + ", token_enc, created_at, updated_at) VALUES (%s, "
+                    + ", ".join(["%s"] * len(_MCP_SERVER_FIELDS)) + ", %s, %s, %s)",
+                    (name, *values, encrypt_api_key(token_plain) if token_plain else "", now, now),
+                )
+            except psycopg.errors.UniqueViolation:
+                raise ValueError(f"MCP model server '{name}' already exists")
+    return await get_mcp_model_server(name)
+
+
+async def update_mcp_model_server(name: str, fields: dict, token_plain: Optional[str] = None) -> Optional[dict]:
+    """Update all editable fields; token_plain=None keeps the stored token, "" clears it."""
+    now = datetime.now(timezone.utc).isoformat()
+    assignments = ", ".join(f"{f}=%s" for f in _MCP_SERVER_FIELDS)
+    params: list = [fields[f] for f in _MCP_SERVER_FIELDS]
+    if token_plain is not None:
+        assignments += ", token_enc=%s"
+        params.append(encrypt_api_key(token_plain) if token_plain else "")
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(f"UPDATE mcp_model_servers SET {assignments}, updated_at=%s WHERE name=%s",
+                              (*params, now, name))
+            if cur.rowcount == 0:
+                return None
+    return await get_mcp_model_server(name)
+
+
+async def delete_mcp_model_server(name: str) -> bool:
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("DELETE FROM mcp_model_servers WHERE name=%s", (name,))
+            return cur.rowcount > 0
+
+
+async def revoke_model_endpoints_for_node_all_users(node_name: str) -> list:
+    """Delete every model_endpoint grant '<model>@<node_name>' (exact name). Returns affected user IDs."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "DELETE FROM permissions WHERE resource_type='model_endpoint' AND resource_id LIKE %s "
+                "RETURNING user_id",
+                ("%@" + node_name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"),),
+            )
+            rows = await cur.fetchall()
+    return sorted({r["user_id"] for r in rows})
+
+
+async def store_mcp_probe(name: str, models: Optional[list], error: str) -> None:
+    """Persist a probe result. models=None keeps the previous cache (failed probe)."""
+    now = datetime.now(timezone.utc).isoformat()
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            if models is None:
+                await cur.execute("UPDATE mcp_model_servers SET last_probe_at=%s, last_probe_error=%s WHERE name=%s",
+                                  (now, error[:300], name))
+            else:
+                await cur.execute(
+                    "UPDATE mcp_model_servers SET models_cache=%s, last_probe_at=%s, last_probe_error='' WHERE name=%s",
+                    (json.dumps(models), now, name))
+
+
+async def sync_mcp_model_servers_to_redis() -> bool:
+    """Project enabled MCP model servers (with decrypted tokens) to Valkey for the orchestrator."""
+    projection = {}
+    for s in await list_mcp_model_servers():
+        if not s.get("enabled", True):
+            continue
+        try:
+            models = [m.get("id") if isinstance(m, dict) else m for m in json.loads(s.get("models_cache") or "[]")]
+        except (json.JSONDecodeError, TypeError):
+            models = []
+        projection[s["name"]] = {
+            "url": s["url"], "token": decrypt_api_key(s.get("token_enc", "")) if s.get("token_enc") else "",
+            "display_name": s.get("display_name") or s["name"], "enabled": True,
+            "mcp_harness": s.get("mcp_harness", ""), "mcp_ask_tool": s.get("mcp_ask_tool", ""),
+            "mcp_models_tool": s.get("mcp_models_tool", ""), "timeout": s.get("timeout_s") or 600,
+            "models": [m for m in models if isinstance(m, str) and m],
+        }
+    r = await _get_redis()
+    if not r:
+        return False
+    try:
+        await r.set(MCP_SERVERS_REDIS_KEY, json.dumps(projection))
+        return True
+    finally:
+        await r.aclose()
+
+
 # ─── Valkey Sync ──────────────────────────────────────────────────────────────
 
 async def _get_redis():
@@ -1931,7 +2181,14 @@ async def sync_user_to_redis(user_id: str) -> None:
     # User-eigene API-Verbindungen cachen (mit entschlüsseltem Key für Orchestrator)
     user_conns_raw = await list_user_connections(user_id)
     user_conns_map = {}
+    # Private MCP model connections run a host CLI under a subscription: they are
+    # projected only while the owner still holds the admin role or the
+    # mcp_connections feature (the orchestrator re-checks per request).
+    mcp_allowed = bool(user.get("is_admin") or user.get("role") == "admin"
+                       or MCP_CONNECTIONS_FEATURE in perms.get("feature", []))
     for c in user_conns_raw:
+        if c.get("api_type") == "mcp" and not mcp_allowed:
+            continue
         if c.get("is_active", True):
             try:
                 rate_limit_config = json.loads(c.get("rate_limit_config") or "{}")
@@ -1945,6 +2202,8 @@ async def sync_user_to_redis(user_id: str) -> None:
                 "models_cache":      json.loads(c.get("models_cache", "[]")),
                 "rate_limit_config": rate_limit_config,
             }
+            if c.get("api_type") == "mcp":
+                user_conns_map[c["name"]]["timeout"] = MCP_CONNECTION_TIMEOUT_S
     user_connections_json = json.dumps(user_conns_map)
 
     r = await _get_redis()
@@ -1959,6 +2218,8 @@ async def sync_user_to_redis(user_id: str) -> None:
                     "user_id":                user_id,
                     "username":               user["username"],
                     "is_active":              "1",
+                    # "1" for admins, empty otherwise: callers test truthiness, so "0" would grant admin.
+                    "is_admin":               "1" if (user.get("is_admin") or user.get("role") == "admin") else "",
                     "permissions_json":       perms_json,
                     "user_templates_json":    user_templates_json,
                     "user_cc_profiles_json":   user_cc_profiles_json,
@@ -1973,6 +2234,7 @@ async def sync_user_to_redis(user_id: str) -> None:
                     "key_cc_profile_id":      rec.get("cc_profile_id") or "",
                     "dynamic_routing":        "1" if rec.get("dynamic_routing") else "0",
                     "local_only_routing":     "1" if rec.get("local_only_routing") else "0",
+                    "native_context_mode":    rec.get("native_context_mode") or "",
                     "native_num_ctx":         str(rec.get("native_num_ctx") or 0),
                 })
                 await r.expire(redis_key, 86400)
@@ -3089,3 +3351,142 @@ async def cleanup_endpoint_monitor_retention(retention_days: int) -> dict:
             )
             runs_deleted = cur.rowcount
     return {"health_deleted": health_deleted, "runs_deleted": runs_deleted}
+# ─── Host-centric inference inventory ────────────────────────────────────────
+
+HOST_COLUMNS = (
+    "id", "name", "os_ip", "notes", "bmc_type", "bmc_ip", "bmc_mac", "bmc_user",
+    "bmc_password_enc", "bmc_tls_verify", "wol_mac", "wol_broadcast", "wol_port",
+    "wol_relay", "ssh_user", "ssh_host_alias", "ssh_key_path", "ssh_port", "ssh_shutdown_cmd", "shutdown_method", "wake_method",
+    "power_mgmt_enabled", "power_protected", "idle_keepalive_s", "boot_timeout_s",
+    "min_uptime_s", "plug_enabled", "plug_ha_url", "plug_entity_id", "plug_token_enc",
+    "plug_off_delay_s", "plug_on_delay_s",
+)
+
+
+async def list_inference_hosts() -> list:
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                f"SELECT {', '.join(HOST_COLUMNS)} FROM inference_hosts ORDER BY sort_order, id"
+            )
+            return list(await cur.fetchall())
+
+
+async def list_inference_instances() -> list:
+    """All instances; ``token`` is decrypted plaintext (never expose it to the UI)."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT name, host_id, port, scheme, path_suffix, url_override, token_enc, "
+                "idle_keepalive_s, sort_order, settings FROM inference_instances "
+                "ORDER BY sort_order, name"
+            )
+            rows = await cur.fetchall()
+    out = []
+    for r in rows:
+        r = dict(r)
+        r["token"] = decrypt_api_key(r.pop("token_enc", "")) or "ollama"
+        if isinstance(r.get("settings"), str):
+            r["settings"] = json.loads(r["settings"])
+        out.append(r)
+    return out
+
+
+async def save_inference_inventory(hosts: list, instances: list) -> None:
+    """Replace the whole inventory atomically.
+
+    ``hosts[*].bmc_password_enc`` must already be resolved (encrypted or kept).
+    Instance ``token`` is plaintext and gets encrypted here.  Model-cache rows
+    of removed instances are pruned; cache rows of kept instances survive.
+    """
+    host_ids = [h["id"] for h in hosts]
+    names = [i["name"] for i in instances]
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("DELETE FROM inference_instances WHERE name <> ALL(%s)", (names,))
+            await cur.execute("DELETE FROM instance_model_cache WHERE instance_name <> ALL(%s)", (names,))
+            cols = ", ".join(HOST_COLUMNS) + ", sort_order"
+            marks = ", ".join(["%s"] * (len(HOST_COLUMNS) + 1))
+            updates = ", ".join(f"{c}=EXCLUDED.{c}" for c in HOST_COLUMNS if c != "id") + ", sort_order=EXCLUDED.sort_order"
+            for idx, h in enumerate(hosts):
+                await cur.execute(
+                    f"INSERT INTO inference_hosts ({cols}) VALUES ({marks}) "
+                    f"ON CONFLICT (id) DO UPDATE SET {updates}",
+                    [h.get(c) for c in HOST_COLUMNS] + [idx],
+                )
+            for inst in instances:
+                await cur.execute(
+                    "INSERT INTO inference_instances (name, host_id, port, scheme, path_suffix, "
+                    "url_override, token_enc, idle_keepalive_s, sort_order, settings) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                    "ON CONFLICT (name) DO UPDATE SET host_id=EXCLUDED.host_id, port=EXCLUDED.port, "
+                    "scheme=EXCLUDED.scheme, path_suffix=EXCLUDED.path_suffix, "
+                    "url_override=EXCLUDED.url_override, token_enc=EXCLUDED.token_enc, "
+                    "idle_keepalive_s=EXCLUDED.idle_keepalive_s, sort_order=EXCLUDED.sort_order, "
+                    "settings=EXCLUDED.settings",
+                    (inst["name"], inst["host_id"], inst.get("port"), inst.get("scheme") or "http",
+                     inst.get("path_suffix") or "", inst.get("url_override") or "",
+                     encrypt_api_key(inst.get("token") or ""), inst.get("idle_keepalive_s"),
+                     inst.get("sort_order", 0), json.dumps(inst.get("settings") or {})),
+                )
+            await cur.execute("DELETE FROM inference_hosts WHERE id <> ALL(%s)", (host_ids,))
+
+
+async def upsert_instance_models(instance_name: str, models: list) -> None:
+    """Persist the live model list of a *reachable* instance (replaces its cache)."""
+    now = now_iso()
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("DELETE FROM instance_model_cache WHERE instance_name=%s", (instance_name,))
+            for m in models:
+                if not m.get("name"):
+                    continue
+                await cur.execute(
+                    "INSERT INTO instance_model_cache (instance_name, model_name, size_bytes, "
+                    "parameter_size, quantization, context_window, last_seen_at) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (instance_name, model_name) DO UPDATE SET "
+                    "size_bytes=EXCLUDED.size_bytes, parameter_size=EXCLUDED.parameter_size, "
+                    "quantization=EXCLUDED.quantization, context_window=EXCLUDED.context_window, "
+                    "last_seen_at=EXCLUDED.last_seen_at",
+                    (instance_name, m["name"], int(m.get("size_bytes") or 0),
+                     m.get("parameter_size") or "", m.get("quantization") or "",
+                     m.get("context_window"), now),
+                )
+
+
+async def get_instance_models(instance_name: Optional[str] = None) -> list:
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            if instance_name:
+                await cur.execute(
+                    "SELECT * FROM instance_model_cache WHERE instance_name=%s ORDER BY model_name",
+                    (instance_name,),
+                )
+            else:
+                await cur.execute("SELECT * FROM instance_model_cache ORDER BY instance_name, model_name")
+            return list(await cur.fetchall())
+
+
+async def log_host_power_event(host_id: str, action: str, *, method: str = "",
+                               trigger: str = "", result: str = "", detail: str = "") -> None:
+    """Audit entry for a power action. ``detail`` must never contain secrets."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO host_power_events (created_at, host_id, action, method, trigger, result, detail) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (now_iso(), host_id, action, method, trigger, result, detail[:400]),
+            )
+
+
+async def list_host_power_events(host_id: Optional[str] = None, limit: int = 50) -> list:
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            if host_id:
+                await cur.execute(
+                    "SELECT * FROM host_power_events WHERE host_id=%s ORDER BY id DESC LIMIT %s",
+                    (host_id, limit),
+                )
+            else:
+                await cur.execute("SELECT * FROM host_power_events ORDER BY id DESC LIMIT %s", (limit,))
+            return list(await cur.fetchall())

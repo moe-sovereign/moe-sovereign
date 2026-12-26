@@ -5,6 +5,235 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [Unreleased] - 2026-12-23
+
+### Added
+
+- **MCP model endpoints (agent harness bridge).** Admin-managed MCP model servers (PostgreSQL `mcp_model_servers`,
+  Valkey projection `moe:mcp_model_servers`) and private MCP user connections (feature `mcp_connections`) expose the models of
+  a harness CLI as native `model@server` IDs, for example `claude-sonnet-5-5@mcp-claude-agent`. Requests are flattened
+  into one bounded prompt, optionally enriched with knowledge and written back, and answered in OpenAI, Anthropic or
+  Responses format. MCP endpoints never satisfy `local_only`. Phase 1: text only, client tools are not relayed.
+  Documented in `docs/system/mcp-harness-models.md`.
+- **MCP model calls appear in Live Monitoring.** They are registered like API requests: active in MoE Admin and in the
+  user portal, then in the process history (`moe_mode` `native_raw` / `native_enriched`, `backend_host` = server name).
+- **Disclaimer for subscription models.** README and `docs/system/mcp-harness-models.md` now state that routing
+  requests through subscriptions (Anthropic, Google, OpenAI, xAI, GitHub Copilot, Z.ai, Kimi, Qwen, Cursor / Grok Build)
+  can violate the vendors' terms, summarise what the terms say (read on 2026-12-23, with sources; xAI and the Alibaba
+  Coding Plan could not be verified), point out that cache and knowledge-base write-back stores and re-serves vendor
+  output, and list recommended practice. Not legal advice.
+- **Provenance and write-back mode for MCP answers.** Cache entries written from an MCP model answer carry
+  `origin=mcp:<server>`, graph edges `source_model=<model>@<server>`. New setting `MCP_WRITEBACK_MODE`
+  (`full` default, `no-serve`, `off`) controls whether such answers are stored and whether they may be served from the
+  cache later. `export_knowledge_bundle` (federation, community bundle) leaves MCP-derived relations and syntheses out
+  (`exclude_mcp`, default on; `scripts/moe_knowledge_bundle.py` backups keep them), and
+  `export_distillation_dataset.py` skips records of MCP models. Existing entries written before this change carry no
+  marker.
+- **Limits per MCP model server.** `MCP_RATE_LIMIT_RPS` (0.5), `MCP_RATE_LIMIT_BURST` (4), `MCP_MAX_CONCURRENT` (2) and
+  `MCP_MAX_CALLS_PER_HOUR` (300, HTTP 429 with `Retry-After`) keep subscription CLIs at the pace of one person; `0`
+  disables a limit. The admin server page shows a notice about vendor terms, and granting `*@mcp-…` to a user asks for
+  confirmation.
+- **AI research on subscription terms.** New page `docs/system/mcp-subscription-terms-research.md` (captured 2026-12-23,
+  not legal advice): findings per vendor, limits of the research, dated sources. Linked from the README disclaimer, the
+  MCP model endpoints page and the notice on the admin server page.
+- **Harness bridge as part of the stack.** New compose service `harness-bridge` (profile `harness`, `services/harness_bridge/`):
+  the official agent CLIs (Claude Code, Codex, Grok Build, Antigravity) headless behind an MCP HTTP server, as a container
+  without credentials in the image and without a host port. Log in once per CLI with `scripts/harness-login.sh`; the logins
+  live in the `harness-home` volume. The admin service registers `mcp-{claude,codex,grok,agy}-agent` at start when
+  `HARNESS_BRIDGE_URL` is set. `GET /health` is open, `GET /status` needs the token.
+- **README positioning.** The first sentence no longer claims that no data ever leaves the network; optional external
+  providers are named and off by default. The research page now quotes the Sign in with ChatGPT §3.1 sentence on
+  general-purpose API access and states why its scope for the Codex CLI is open.
+- **Power management starts collapsed.** The section under Configuration in MoE Admin is closed by default.
+
+### Fixed
+
+- **GraphRAG stayed off after a failed start.** If Neo4j was unreachable when the orchestrator started, GraphRAG was
+  disabled until the next restart. A background task now retries every 60 s and closes the driver of each failed
+  attempt. New gauge `moe_graphrag_enabled`; the monitoring tiles show "–" instead of zero while it is off.
+- **`/v1/models` took about 35 s.** Nodes were queried one after another and failures were not remembered, so each
+  call waited for about 15 unreachable or sleeping nodes. Listings are now fetched in parallel, failed or sleeping
+  nodes are skipped and remembered for 60 s. Measured on the same installation afterwards: 0.2 to 0.4 s.
+- **Live Monitoring history table.** One history entry with a 20 000-character model name stretched the model column
+  to about 150 000 px. The cell is now limited to 17 rem with the full value as tooltip, dates may wrap and the action
+  column stays visible. The backend host is also shown for `native_raw` / `native_enriched` requests (before only for
+  the exact mode `native`), without repeating a host that is already part of the model name.
+  Not fixed: the orchestrator still accepts model names of any length.
+
+## [Unreleased] - 2026-12-20
+
+### Added
+
+- **Statute questions are never classified "trivial".** `estimate_complexity` raises a question that cites a norm ("Art. 1 GG", "§ 242 StGB") to at least "moderate", so research stays on and the planner may use the `legal_*` tools. Before, a short GG question got a one-expert, no-research template, chose a research task without source and ended in a trust block (benchmark 20.12., one run).
+
+- **Model lists of private API connections refresh themselves.** The 5-minute health pass now re-probes a connection when its
+  model count differs from `models_cache` or the cache is older than `MODELS_CACHE_MAX_AGE_S` (default 21600, 0 = count
+  check only), keeps user-set tags, and syncs the user context. An unreachable provider keeps its old list. Before, the list
+  changed only through the manual "refresh models" action.
+- **Floating routing for a model offered through several endpoints.** A request for `model` (no `@node`) is no longer sent to
+  the first grant: candidates are filtered by `local_only`, the live model list and the connection health flag
+  (`moe:conn_health:<user>:<name>`, written by the health pass), admin hosts are chosen by the existing warm/load/sticky
+  selection, and private connections rotate. If nothing qualifies the old first-match behaviour applies. A pinned
+  `model@node` is unchanged. Not included: retry on another endpoint after a failed upstream call.
+- **`install.sh` installs only CI-built images.** Fresh install and update now pull from GHCR via `docker-compose.prebuilt.yml`
+  and never compile; a failed pull aborts without changes. `MOE_IMAGE_TAG` pins a release, `MOE_LOCAL_BUILD=1` keeps the
+  old local build for developers. The `build-images` workflow now also builds `moe-embed`, `moe-docs-sync`,
+  `moe-verifier` and both Rust sandboxes, so every Compose service has a published image. `MOE_PREBUILT_IMAGES` is obsolete.
+- **Architecture documentation shows the Native Gateway.** README diagram and a new page `docs/system/native-gateway.md`
+  describe the layer between the API facade and a native model (endpoint resolution, guards, enrichment, re-check,
+  judge-approved write-back, accounting) and how it differs from the LangGraph pipeline.
+
+- **Uploaded documents are now read at request time.** `moe_knowledge_corpora` was write-only: `research_node` now queries
+  it first (`services/corpus_search.py`, same default embedding function the ingest uses, so 384-dim vectors are
+  compared with 384-dim vectors) and puts matching chunks with their source file in front of the web results.
+  Settings: `CORPUS_SEARCH_ENABLED` (1), `CORPUS_SEARCH_TOP_K` (5), `CORPUS_SEARCH_MAX_DISTANCE` (1.1),
+  `CORPUS_SEARCH_TIMEOUT_S` (4), `CORPUS_SEARCH_COLD_START_S` (10, extra allowance until the first query succeeded; a
+  background warm-up at startup loads the collection and the embedding model), `CORPUS_SEARCH_MAX_CHARS` (6000), `CORPUS_SEARCH_EXCLUDE_TYPES` (`jsonl_record`: training data stays out of the
+  results). On a 19k-chunk collection an unfiltered query did not return freshly ingested chunks (a 1.5k-chunk collection did);
+  the filtered query does. Root cause in Chroma not found; a restart did not help. Limits: the lookup runs inside the research node (not
+  as a separate MCP tool), chunks are global (the ingest stores no tenant), and the distance threshold is a first value
+  that has not been tuned on a benchmark.
+- `docs/reference/api-clients.md`: the HTTP 202 hold of a non-streaming chat request and how to approve it,
+  that `/v1/context/search` searches a session and not the knowledge base, and the roles of user keys and `SYSTEM_API_KEY`.
+- Monitoring tile **Knowledge chunks** (`moe_chroma_knowledge_docs_total`, collection `moe_knowledge_corpora`).
+- **Optional bundled SearXNG** (compose profile `searxng`, `searxng/settings.yml`): service `moe-searxng` on the
+  compose network (`SEARXNG_URL=http://moe-searxng:8080`) plus a loopback port (`SEARXNG_HOST_PORT`, default 8090).
+  Bing, Mojeek and Mwmbl are enabled because the default general engines block data-centre IPs; availability depends on
+  the host's egress IP. Off by default; without it the search chain uses the direct APIs and DuckDuckGo. Smoke-tested
+  by starting the service alone and querying `/search?format=json` (63 results from bing and mwmbl); not tested inside
+  the full stack.
+- **Prebuilt container images**: workflow `build-images` builds the orchestrator, admin UI, `mcp-precision` and
+  `mcp-knowledge` images (linux/amd64) and pushes them to GHCR on every push to `main` and on `v*` tags; pull requests
+  that touch a build context build without pushing. `docker-compose.prebuilt.yml` points the services at those images
+  and `MOE_PREBUILT_IMAGES=1 ./install.sh` pulls them instead of compiling (falls back to a local build if the pull
+  fails). Details and limits: `docs/admin/prebuilt-images.md`.
+- **Joint v1 answer verifier endpoint** (`routes/verify.py`, `services/verifier_contract.py`, JSON schemas in
+  `schemas/joint_v1/`): `POST /v1/verify` returns a verification envelope for a question and an answer; it needs an
+  API key like every other `/v1` route. `scripts/verifier_server.py` serves the scoring model and reports a model
+  digest in `/health`. Optional service `moe-verifier` (compose profile `verifier`); its port is bound to
+  `127.0.0.1` and the orchestrator reaches it over the compose network. Optional `VERIFIER_INTERNAL_TOKEN` adds a
+  Bearer check (constant-time); without it the verifier accepts any caller on its network. Settings: `VERIFIER_*`
+  in `.env.example`. Default `VERIFIER_MODE=off`.
+- `benchmarks/common/state_manifest.py` and `zero_leak_harness.py`: run manifest over ten state surfaces with
+  secret redaction, used to detect state drift between benchmark runs. Calibration helper:
+  `benchmarks/orchestration_suite/prm/calibrate_verifier.py`.
+- The installer checks `VERIFIER_HOST_PORT` like the other host ports.
+
+### Fixed
+
+- **Document upload never ingested on a fresh install.** `install.sh` did not create `SYSTEM_API_KEY`, so `moe-admin`
+  sent the header `Bearer ` (illegal) and the trigger answered 500, while the orchestrator rejects the ingestion route
+  without the key. The installer now generates `moe-sys-…` (kept on re-runs), `.env.example` documents it, and
+  moe-admin sends no header when it is unset and answers 503 with an explanation. Found on a new Ubuntu 24.04 host.
+- **Admin user keys were never admin.** `is_admin` was not written to the key cache, so only `SYSTEM_API_KEY` passed
+  `require_admin_or_system`. It is now written for admins (`"1"`, empty otherwise, because callers test truthiness).
+- **"ChromaDB Documents" tile showed the fact cache.** The tile now reads "Fact cache entries"; the ingested chunks have
+  their own tile. Entities created by the document ingest now carry `source: document`, so `knowledge-stats` attributes them.
+- **Security: anonymous access to the knowledge graph.** The core port is published on all interfaces and several
+  routes had no authentication. All `/graph/*` routes (including the Cypher reader and the full export, neither of
+  which applies a tenant filter, and `/graph/knowledge/import`) and the `/v1/admin/*` statistics
+  (`knowledge-stats`, `ontology-gaps`, `planner-patterns`, `tool-eval`, `token-timeline`) now require
+  `SYSTEM_API_KEY` or an admin key. `POST /v1/memory/ingest` needs any valid API key and stores what it learns under
+  the caller's tenant `user:<id>`; before, it queued tenant-less facts that every user could read. Anonymous callers
+  get 401. Clients that called these routes without a key must send one. Regression tests:
+  `tests/test_route_authentication.py` (needs the real FastAPI, see its header).
+- **`mcp` pinned back to 1.30.0** (`mcp_knowledge/requirements.txt`, `mcp_server/requirements.lock.txt`; direct range
+  `>=1.30.0,<2.0.0`). Dependabot commit `5f7188ff` (a `filelock` group update) had raised `mcp` to 2.4.0, where
+  `mcp.server.fastmcp` no longer exists; `mcp-knowledge` and `mcp-precision` crash-looped on a fresh install. Both
+  Dockerfiles now import `FastMCP` at build time, and `lockfile-check` also installs `mcp_knowledge/requirements.txt` and
+  runs that import, so such a bump fails in the pull request. This also fixes the long-failing
+  `test_mcp_lock_is_exact_and_covers_direct_requirements`.
+- **`install.sh` without a terminal** no longer hangs at the admin password. `ADMIN_PASSWORD` (min 10 characters) and
+  `ADMIN_USER` from the environment are now honoured; they were reset before they were read. Without a terminal an
+  update keeps the existing password and a fresh install stops with a clear message instead of looping forever.
+- **Monitoring stack missing after a fresh install.** The installer passed only `--profile neo4j|caddy|authentik`;
+  an explicit `--profile` makes compose ignore `COMPOSE_PROFILES` from `.env`, so `monitoring` and `ollama` never
+  started. The flags now come from the `COMPOSE_PROFILES` value written to `.env`, as in the update path.
+- `services/quality_gate.py` called `run_dspy_teleprompter_gate`, which no longer exists, so a trace with assertion
+  tiers raised `NameError`. It now uses `check_trace_assertion_tiers`.
+
+## [Unreleased] - 2026-12-19
+
+### Added
+
+- **Web search chain** (`web_search.py`, `docs/reference/web-search.md`). Result cache, then SearXNG, then keyless
+  direct APIs (GitHub incl. latest release, arXiv, StackExchange, Wikipedia), then DuckDuckGo as the last resort,
+  with a per-backend circuit breaker in Valkey and the metric `moe_web_search_total{backend,result}`. Reason: all
+  general SearXNG engines were refused from a data-centre IP (0 of 30 test questions answered). After the change
+  30 of 30 were answered (2026-12-19, one instance, loose relevance check). Settings: `WEB_SEARCH_*`,
+  optional `GITHUB_TOKEN`. `langgraph-app` and `mcp-precision` map `host.docker.internal` to the host gateway.
+  Measurement script: `benchmarks/web_search_quality.py`.
+- **Native model requests per API key**: "Direct (1:1)" or "With cache and knowledge base" in the API-key table
+  (`docs/portal/keys.md`). The second mode attaches known facts as a reference and writes verified answers back.
+- **Fact expiry for one-value relations.** A newer `HAS_VERSION` value closes older extracted, unverified edges
+  (`valid_to`, `superseded_by`); an older value is stored as history. A pre-release (rc, alpha, beta, nightly)
+  never replaces a stable version. Facts of time-critical relations older than 30 days are marked
+  `may_be_outdated` and the reference text says so.
+- **Question index** (`services/question_cache.py`, collection `moe_agent_questions`). A re-worded question finds the
+  earlier one by embedding distance (`QUESTION_CACHE_MAX_DISTANCE`, default 0.30) and identifier checks; the judge
+  confirms the match in the background, after which the new wording is answered from the exact-match cache.
+  Switch: `QUESTION_CACHE_ENABLED`. Limit: a re-worded question hits from its second occurrence on.
+- **One re-ask on a give-up answer.** If facts were attached and the model still answers "unknown", the request is
+  repeated once with a pointer to the facts. Not-streamed responses only; streamed ones are counted in
+  `moe_native_unknown_answer_total`.
+- **Tenant-qualified entity names.** When another tenant owns a plain entity name, the new entity is stored as
+  `name @tenant` and shown without the suffix. No schema migration; a composite constraint is still open.
+- `benchmarks/opencode_knowledge`: benchmark of the knowledge loop (research, cache, graph, recall) through OpenCode.
+
+### Fixed
+
+- Short fact answers that name something ("loki is v3.7.11") are cached and extracted; a short reply without a
+  name, number or tool evidence skips the extraction call.
+- When the extraction model returns nothing twice for a plain "project X is at version Y" answer, one `HAS_VERSION`
+  fact is built from that answer. Ambiguous answers produce no fact.
+- `pg_dump` is streamed to disk, so backups no longer exhaust memory.
+- The MoE Admin startup log no longer contains the database password.
+
+## [Unreleased] - 2026-12-15
+
+### Added
+
+- **Host-centric inference inventory with power management** (`services/host_registry.py`,
+  `host_power.py`, `host_controller.py`, `host_inventory.py`, `host_wake.py`; MoE Admin → Configuration).
+  Hosts (OS IP, optional BMC via Redfish/IPMI, Wake-on-LAN, SSH shutdown) own instances; the instance URL is
+  derived from the host. PostgreSQL (`inference_hosts`, `inference_instances`, `instance_model_cache`,
+  `host_power_events`) is the source of truth and `INFERENCE_SERVERS` in `.env` is regenerated from it, so the
+  orchestrator reads the same flat list as before. Existing lists are migrated by IP; migrated hosts start with
+  power management off and protected.
+- **Idle shutdown and wake on demand.** A host powers off only when every enabled instance exceeded
+  `max(host keepalive, instance keepalive)`; a probe failure blocks the shutdown. A loaded but idle model does not
+  block it (see Fixed below).
+  Instance keepalive overrides must be greater than the host value. Requests prefer awake nodes and wake a sleeping host
+  only if the model is served nowhere else, within the request deadline (`HostAsleepError` otherwise).
+- **Cached model lists** keep models of sleeping hosts visible in `/servers`, `/v1/models` and routing (`cached`/asleep flag).
+- **Per-host SSH alias and key path** (`ssh_host_alias`, `ssh_key_path`): HostName/User/Port from the container's ssh config
+  (`HOST_POWER_SSH_CONFIG`), key overriding the global one. WoL can be sent through a relay host over SSH because
+  container broadcasts do not reach the LAN. The connection test never powers a host off.
+- Documentation: `docs/admin/inference-hosts.md`.
+- **Switched socket (Home Assistant)** per host: after a shutdown the socket is cut, at wake it is switched on
+  first (`services/ha_plug.py`, `docs/admin/inference-hosts.md`). The token is entered in MoE Admin only and stored
+  encrypted.
+- **Reason for a held-back shutdown** on the host card; it is written to the power log only when it changes.
+- **Background work wakes its host.** The judge and the graph extraction call their configured host; a sleeping host
+  is woken instead of the call failing with "All connection attempts failed".
+
+### Fixed
+
+- **Hosts no longer stay up because a model is loaded.** Ollama keeps a model for about 24 h by default, and the
+  former `model_loaded` rule held the shutdown back for that long (seen on two hosts). Activity now comes from
+  `last_used` and from `expires_at` changing. Limit: one generation longer than the keepalive is not detected.
+- Offline hosts without "shut down when idle / start on demand" are hidden from `/v1/models`.
+
+### Changed
+
+- **Power timeouts from measurements.** N07-M10 (Redfish, 2026-12-15, single idle run): shutdown to BMC `Off` ≤ 30 s,
+  `On` to reachable SSH ≈ 122 s. Stop grace reduced from 300 s to 180 s; boot timeout of N07 set to 420 s; the default
+  for not yet measured hosts stays 900 s.
+- Admin image installs `ipmitool`; the instance table has 15 columns (host select, port, keepalive override).
+
+### Notes
+
+- A BMC can report a stale `PowerState: Off` for a running host; host state is derived from instance port probes, not the BMC.
 ## [Unreleased] - 2026-11-25
 
 ### Fixed

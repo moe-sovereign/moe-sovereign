@@ -1,0 +1,45 @@
+# SearXNG settings for the optional `searxng` compose profile.
+# Layered on top of SearXNG's defaults (use_default_settings), so only deviations are listed.
+#
+# Why these engines: the general engines enabled by default (brave, duckduckgo, google,
+# startpage) block data-centre IPs (429 / CAPTCHA / access denied), which left a self-hosted
+# instance with zero results. Bing, Mojeek and Mwmbl answered in a measurement on 2026-12-19
+# (30 fixed questions, one run: bing 28/30, mwmbl 29/30, mojeek 9/30 hits). Engine
+# availability depends on the egress IP of the host; re-check with
+# benchmarks/web_search_quality.py after changes.
+use_default_settings: true
+
+general:
+  instance_name: "MoE Sovereign Search"
+  enable_metrics: false
+
+search:
+  safe_search: 0
+  formats:
+    - html
+    - json            # required: the orchestrator queries /search?format=json
+  # Shorter suspension so an engine that was blocked briefly is retried sooner
+  # (defaults: 24 h for CAPTCHA/denied, 1 h for 429).
+  suspended_times:
+    SearxEngineAccessDenied: 7200
+    SearxEngineCaptcha: 7200
+    SearxEngineTooManyRequests: 1800
+
+server:
+  # Internal service: reached only over the compose network and a loopback port.
+  # No public exposure, so the bot limiter (which needs Valkey) stays off.
+  limiter: false
+  public_instance: false
+  image_proxy: false
+  # secret_key is injected through SEARXNG_SECRET (see docker-compose.yml)
+
+outgoing:
+  request_timeout: 6.0
+
+engines:
+  - name: bing
+    disabled: false
+  - name: mojeek
+    disabled: false
+  - name: mwmbl
+    disabled: false

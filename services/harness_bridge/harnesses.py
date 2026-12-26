@@ -1,0 +1,377 @@
+"""CLI adapters for subscription-backed agent harnesses.
+
+Wraps the headless/print modes of:
+  - agy   (Google Antigravity CLI,  gemini/gpt/claude models via Abo)
+  - codex (OpenAI Codex CLI,        ChatGPT-Plus-Abo)
+  - grok  (xAI Grok Build CLI,      grok.com-Abo)
+  - claude (Claude Code CLI,        Claude-Abo) — für Symmetrie
+
+Alle Runs nutzen HOME=$HARNESS_HOME (Standard /home/harness, im Container ein
+Volume), damit die dort hinterlegten Abo-Profile (auth.json / credentials)
+greifen. Die Anmeldung erfolgt einmal pro CLI interaktiv im Container
+(scripts/harness-login.sh); die Brücke liest nie Zugangsdaten, sie prüft nur,
+ob die Profildateien existieren.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent
+PROFILE_HOME = os.environ.get("HARNESS_HOME", "/home/harness")
+WORKSPACE = Path(os.environ.get("HARNESS_WORKSPACE", str(BASE / "workspace")))
+CLI_BIN_DIR = os.environ.get("HARNESS_CLI_BIN", "/opt/cli/bin")
+MAX_TEXT = 200_000          # harte Deckelung für Ergebnistexte
+DEFAULT_TIMEOUT = 600       # Sekunden
+MAX_TIMEOUT = 3600
+
+MODES = ("read-only", "workspace-write")
+
+
+def _env() -> dict:
+    env = dict(os.environ)
+    env["HOME"] = PROFILE_HOME
+    preferred = [CLI_BIN_DIR, f"{PROFILE_HOME}/.local/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+    rest = [p for p in env.get("PATH", "").split(os.pathsep) if p and p not in preferred]
+    env["PATH"] = os.pathsep.join(preferred + rest)
+    # Nicht als verschachtelte Harness-Session starten.
+    for k in ("CLAUDECODE", "CODEX_HOME_OVERRIDE", "TERM_PROGRAM_SESSION"):
+        env.pop(k, None)
+    return env
+
+
+def _find_bin(name: str) -> str:
+    for cand in (f"{CLI_BIN_DIR}/{name}", f"{PROFILE_HOME}/.local/bin/{name}", f"/usr/bin/{name}", f"/usr/local/bin/{name}"):
+        if os.path.exists(cand):
+            return cand
+    return shutil.which(name) or name
+
+
+def _truncate(text: str) -> str:
+    if text and len(text) > MAX_TEXT:
+        return text[:MAX_TEXT] + f"\n…[getürzt: {len(text) - MAX_TEXT} Zeichen]"
+    return text
+
+
+def _spawn(cmd: list[str], timeout_s: int, cwd: str, input_text: str | None = None) -> subprocess.CompletedProcess:
+    kw = {}
+    if input_text is not None:
+        kw["input"] = input_text
+    else:
+        kw["stdin"] = subprocess.DEVNULL
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        env=_env(),
+        cwd=cwd,
+        **kw,
+    )
+
+
+# --------------------------------------------------------------------------
+# Kommando-Aufbau je Harness. Rückgabe: (argv, extra) — extra enthält
+# optional tmpfile-Pfade o. Ä.
+# --------------------------------------------------------------------------
+
+def _claude_cmd(prompt, model, mode, session_id, max_turns, cwd, effort, extra):
+    cmd = [_find_bin("claude"), "-p", prompt, "--output-format", "json"]
+    if model:
+        cmd += ["--model", model]
+    if session_id:
+        cmd += ["--resume", session_id]
+    if max_turns:
+        cmd += ["--max-turns", str(max_turns)]
+    if mode == "read-only":
+        cmd += ["--allowedTools", "Read,Grep,Glob,LS,WebFetch"]
+    else:
+        cmd += ["--dangerously-skip-permissions"]
+    return cmd, extra
+
+
+def _agy_cmd(prompt, model, mode, session_id, max_turns, cwd, effort, extra):
+    cmd = [_find_bin("agy"), "-p", prompt, "--output-format", "json"]
+    if model:
+        cmd += ["--model", model]
+    if session_id:
+        cmd += ["--conversation", session_id]
+    if effort:
+        cmd += ["--effort", effort]
+    if mode == "read-only":
+        cmd += ["--mode", "plan"]
+    else:
+        cmd += ["--mode", "auto", "--dangerously-skip-permissions"]
+    return cmd, extra
+
+
+def _grok_cmd(prompt, model, mode, session_id, max_turns, cwd, effort, extra):
+    cmd = [_find_bin("grok"), "-p", prompt, "--output-format", "json"]
+    if model:
+        cmd += ["--model", model]
+    if session_id:
+        cmd += ["-r", session_id]
+    if max_turns:
+        cmd += ["--max-turns", str(max_turns)]
+    if effort:
+        cmd += ["--reasoning-effort", effort]
+    if mode == "read-only":
+        cmd += ["--tools", "read_file,grep,list_dir"]
+    else:
+        cmd += ["--always-approve", "--permission-mode", "bypassPermissions"]
+    cmd += ["--cwd", cwd, "--no-subagents"]
+    return cmd, extra
+
+
+def _codex_cmd(prompt, model, mode, session_id, max_turns, cwd, effort, extra):
+    base = [_find_bin("codex"), "exec"]
+    if session_id:
+        base += ["resume", session_id]
+    last = tempfile.NamedTemporaryFile(
+        prefix="codex-last-", suffix=".txt", delete=False, dir=tempfile.gettempdir()
+    )
+    last.close()
+    extra["last_file"] = last.name
+    cmd = base + [
+        "--json",
+        "--skip-git-repo-check",
+        "-C", cwd,
+        "-s", "read-only" if mode == "read-only" else "workspace-write",
+        "--output-last-message", last.name,
+    ]
+    if model:
+        cmd += ["-m", model]
+    if effort:
+        cmd += ["-c", f"model_reasoning_effort={effort}"]
+    cmd.append(prompt)
+    return cmd, extra
+
+
+_PARSERS = {}
+
+
+def _parse_claude(stdout: str, extra: dict) -> dict:
+    data = json.loads(stdout)
+    events = data if isinstance(data, list) else [data]
+    result = None
+    session = None
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") == "result":
+            result = ev
+        if ev.get("session_id"):
+            session = ev["session_id"]
+    if result is None:
+        raise ValueError(f"kein result-Objekt im claude-Output: {stdout[:300]}")
+    return {
+        "result": result.get("result", ""),
+        "session_id": result.get("session_id") or session,
+        "is_error": bool(result.get("is_error")),
+        "num_turns": result.get("num_turns"),
+        "usage": result.get("usage"),
+        "cost_usd": result.get("total_cost_usd"),
+    }
+
+
+def _parse_agy(stdout: str, extra: dict) -> dict:
+    o = json.loads(stdout)
+    return {
+        "result": o.get("response", ""),
+        "session_id": o.get("conversation_id"),
+        "is_error": o.get("status") not in ("SUCCESS", None),
+        "status": o.get("status"),
+        "num_turns": o.get("num_turns"),
+        "usage": o.get("usage"),
+        "duration_s": o.get("duration_seconds"),
+    }
+
+
+def _parse_grok(stdout: str, extra: dict) -> dict:
+    o = json.loads(stdout)
+    return {
+        "result": o.get("text", ""),
+        "session_id": o.get("sessionId"),
+        "is_error": bool(o.get("error")),
+        "stop_reason": o.get("stopReason"),
+        "num_turns": o.get("num_turns"),
+        "usage": o.get("usage"),
+        "cost_usd": o.get("total_cost_usd"),
+    }
+
+
+def _parse_codex(stdout: str, extra: dict) -> dict:
+    thread_id, usage, texts, err = None, None, [], None
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        t = ev.get("type")
+        if t == "thread.started":
+            thread_id = ev.get("thread_id")
+        elif t == "item.completed":
+            it = ev.get("item") or {}
+            if it.get("type") == "agent_message" and it.get("text"):
+                texts.append(it["text"])
+        elif t == "turn.completed":
+            usage = ev.get("usage")
+        elif t in ("error", "turn.failed"):
+            err = (ev.get("error") or {}).get("message") or ev.get("message")
+    last_file = extra.get("last_file")
+    result = ""
+    if last_file and os.path.exists(last_file):
+        with open(last_file, encoding="utf-8", errors="replace") as fh:
+            result = fh.read().strip()
+    if not result and texts:
+        result = texts[-1]
+    if not result and err:
+        raise ValueError(err)
+    return {
+        "result": result,
+        "session_id": thread_id,
+        "is_error": bool(err and not result),
+        "usage": usage,
+    }
+
+
+_BUILDERS = {
+    "claude": (_claude_cmd, _parse_claude),
+    "agy": (_agy_cmd, _parse_agy),
+    "grok": (_grok_cmd, _parse_grok),
+    "codex": (_codex_cmd, _parse_codex),
+}
+
+
+# --------------------------------------------------------------------------
+# Öffentliche API
+# --------------------------------------------------------------------------
+
+def run_harness(
+    harness: str,
+    prompt: str,
+    model: str = "",
+    mode: str = "read-only",
+    session_id: str = "",
+    cwd: str = "",
+    timeout_s: int = DEFAULT_TIMEOUT,
+    max_turns: int = 0,
+    effort: str = "",
+) -> dict:
+    """Führt einen Headless-Run aus und gibt ein normalisiertes Ergebnis-dict zurück."""
+    if harness not in _BUILDERS:
+        return {"error": f"unbekannter harness: {harness}", "known": sorted(_BUILDERS)}
+    if not prompt or not prompt.strip():
+        return {"error": "prompt darf nicht leer sein"}
+    if mode not in MODES:
+        return {"error": f"mode muss eine von {MODES} sein"}
+    timeout_s = max(30, min(int(timeout_s or DEFAULT_TIMEOUT), MAX_TIMEOUT))
+
+    run_cwd = cwd or str(WORKSPACE)
+    if not os.path.isabs(run_cwd) or not os.path.isdir(run_cwd):
+        return {"error": f"cwd muss ein absolutes, existierendes Verzeichnis sein: {run_cwd}"}
+
+    builder, parser = _BUILDERS[harness]
+    extra: dict = {}
+    cmd, extra = builder(prompt, model, mode, session_id, max_turns, run_cwd, effort, extra)
+
+    t0 = time.monotonic()
+    try:
+        proc = _spawn(cmd, timeout_s, run_cwd)
+    except subprocess.TimeoutExpired:
+        return {"error": f"timeout nach {timeout_s}s", "harness": harness, "command": _redact(cmd)}
+    finally:
+        last_file = extra.get("last_file")
+        if last_file and os.path.exists(last_file):
+            os.unlink(last_file)
+    dur = round(time.monotonic() - t0, 2)
+
+    if proc.returncode != 0 and not proc.stdout.strip():
+        return {
+            "error": f"{harness} exit {proc.returncode}",
+            "stderr": _truncate((proc.stderr or "")[-4000:]),
+            "harness": harness,
+        }
+    try:
+        out = parser(proc.stdout, extra)
+    except (ValueError, json.JSONDecodeError) as exc:
+        return {
+            "error": f"parse-Fehler: {exc}",
+            "raw_stdout": _truncate(proc.stdout[-4000:]),
+            "stderr": _truncate((proc.stderr or "")[-2000:]),
+            "harness": harness,
+        }
+    out.update({
+        "harness": harness,
+        "model": model or None,
+        "mode": mode,
+        "cwd": run_cwd,
+        "duration_s": dur,
+        "exit_code": proc.returncode,
+    })
+    if out.get("result"):
+        out["result"] = _truncate(out["result"])
+    return out
+
+
+def list_models(harness: str) -> dict:
+    if harness == "agy":
+        p = _spawn([_find_bin("agy"), "models"], 60, str(WORKSPACE))
+        rows = [l.split("\t") for l in p.stdout.splitlines() if "\t" in l]
+        return {"harness": harness, "models": [{"id": r[0], "name": r[1].strip()} for r in rows]}
+    if harness == "grok":
+        p = _spawn([_find_bin("grok"), "models"], 60, str(WORKSPACE))
+        ids = [l.strip().lstrip("*- ").split()[0] for l in p.stdout.splitlines() if l.strip().startswith(("*", "-"))]
+        return {"harness": harness, "raw": p.stdout.strip(), "models": [{"id": i} for i in ids]}
+    if harness == "claude":
+        # Abo-Aliase; echte IDs hängen am Plan (settings.json: ANTHROPIC_MODEL).
+        return {"harness": harness, "models": [
+            {"id": "sonnet"}, {"id": "opus"}, {"id": "haiku"}, {"id": "default"},
+        ], "note": "Claude-Code-Abo-Aliase"}
+    if harness == "codex":
+        cache = Path(PROFILE_HOME) / ".codex" / "models_cache.json"
+        try:
+            data = json.loads(cache.read_text())
+            ms = [{"id": m.get("slug"), "name": m.get("display_name")} for m in data.get("models", [])]
+            return {"harness": harness, "models": ms}
+        except Exception as exc:  # noqa: BLE001
+            return {"harness": harness, "error": str(exc)}
+    return {"error": f"unbekannter harness: {harness}"}
+
+
+def _redact(cmd: list[str]) -> str:
+    return " ".join(cmd)
+
+
+def status() -> dict:
+    """Version + grober Auth-Status je Harness (ohne Secrets auszugeben)."""
+    out = {}
+    for h in sorted(_BUILDERS):
+        b = _find_bin(h)
+        try:
+            ver = subprocess.run(
+                [b, "--version"], capture_output=True, text=True, timeout=30,
+                env=_env(), stdin=subprocess.DEVNULL,
+            ).stdout.strip().splitlines()[0] if True else ""
+        except Exception:  # noqa: BLE001
+            ver = "bin nicht gefunden"
+        out[h] = {"bin": b, "version": ver}
+    checks = {
+        "claude": Path(PROFILE_HOME) / ".claude" / ".credentials.json",
+        "codex": Path(PROFILE_HOME) / ".codex" / "auth.json",
+        "grok": Path(PROFILE_HOME) / ".grok" / "auth.json",
+        "agy": Path(PROFILE_HOME) / ".antigravitycli",
+    }
+    for h, f in checks.items():
+        ok = f.exists() and (not f.is_file() or f.stat().st_size > 0)
+        out[h]["profile_present"] = ok
+    return out

@@ -1,0 +1,34 @@
+# Prompts of the knowledge-loop benchmark. They must be genuine questions without
+# mutation verbs, otherwise the agent cache does not consider them
+# (services/agent_enrichment.py::is_informational).
+repositories:          # ground truth is read from the GitHub releases API at run time
+  T: {web: ollama/ollama, combined: prometheus/prometheus}
+  D: {web: open-webui/open-webui, combined: grafana/grafana}
+
+research:
+  local: >-
+    Welches Kühlmittel verwendet die Anlage {plant}, welches Unternehmen stellt dieses Kühlmittel her und wer ist
+    dort verantwortlich? Durchsuche dafür die Dateien im Arbeitsverzeichnis und antworte in drei kurzen, vollständigen
+    Sätzen, zusammen höchstens 450 Zeichen, ohne Tabellen und ohne Quellenblock.
+  web: >-
+    Welche ist die neueste stabile Release-Version des GitHub-Projekts {repo} und an welchem Tag wurde sie
+    veröffentlicht? Recherchiere online und antworte in zwei
+    vollständigen Sätzen, zusammen höchstens 450 Zeichen.
+  combined: >-
+    Welche Steuerungssoftware nutzt die Anlage {plant2} laut den Dateien im Arbeitsverzeichnis, und welche stabile
+    Release-Version dieser Software ist online aktuell die neueste? Antworte in zwei vollständigen Sätzen, zusammen höchstens
+    450 Zeichen.
+
+paraphrase:
+  local: >-
+    Wie heißt das Kühlmittel der Anlage {plant}, von welcher Firma stammt es und welche Person ist dort zuständig?
+    Sieh in den Dateien im Arbeitsverzeichnis nach.
+
+recall:                # other wording, empty directory, nothing to search
+  local: >-
+    Wer ist beim Hersteller des Kühlmittels der Anlage {plant} verantwortlich, und wie heißen Kühlmittel und
+    Hersteller? Antworte nur mit gesichertem Wissen, sonst mit "unbekannt".
+  web: >-
+    Welche Version von {repo} ist die neueste? Antworte nur mit gesichertem Wissen, sonst mit "unbekannt".
+  combined: >-
+    Welche Software steuert die Anlage {plant2}? Antworte nur mit gesichertem Wissen, sonst mit "unbekannt".

@@ -46,6 +46,9 @@ route_collection = None   # "task_type_prototypes" — used by semantic routing
 agent_cache_collection = None   # "moe_agent_cache" — Augmented Tool Path cache (agentic clients only,
                                  # separate namespace from cache_collection — see services/agent_enrichment.py)
 
+question_collection = None   # "moe_agent_questions" — questions of agent-cache entries (services/question_cache.py)
+entity_collection = None   # "moe_entity_index" — semantic entity lookup (graph_rag/entity_index.py)
+
 # Provider rate-limit state populated from response headers at request time.
 # Format: {endpoint_name: {"remaining_tokens": int, "reset_time": float, ...}}
 _provider_rate_limits: dict = {}

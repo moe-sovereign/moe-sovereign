@@ -112,6 +112,8 @@ with open(args.out, "w", encoding="utf-8") as fout:
                     continue
             except ValueError:
                 pass
+            if "@mcp-" in str(rec.get("model") or ""):
+                continue  # answers of subscription CLIs behind MCP model endpoints are never training data
             q = _last_user_message(rec.get("messages") or []).strip()
             a = (rec.get("response") or "").strip()
             if not q or len(a) < args.min_answer_chars:

@@ -5,7 +5,7 @@ import json
 from datetime import datetime
 from typing import List, Optional
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
 import state
@@ -17,6 +17,7 @@ from config import (
     KAFKA_TOPIC_FEEDBACK,
     KAFKA_TOPIC_INGEST,
 )
+from services.auth import require_user_or_system
 from services.kafka import _kafka_publish
 
 router = APIRouter()
@@ -208,8 +209,13 @@ async def submit_feedback(req: FeedbackRequest):
 
 
 @router.post("/v1/memory/ingest")
-async def memory_ingest(request: Request, body: MemoryIngestRequest):
-    """Accept a session summary from external hooks and enqueue for GraphRAG ingest."""
+async def memory_ingest(request: Request, body: MemoryIngestRequest,
+                        auth: dict = Depends(require_user_or_system)):
+    """Accept a session summary from external hooks and enqueue for GraphRAG ingest.
+
+    Needs an API key. What is learned belongs to the key's user (tenant
+    ``user:<id>``); without a tenant it would be visible to every user.
+    """
     combined = body.session_summary
     if body.key_decisions:
         combined += "\n\nKey decisions:\n" + "\n".join(f"- {d}" for d in body.key_decisions)
@@ -222,5 +228,6 @@ async def memory_ingest(request: Request, body: MemoryIngestRequest):
         "confidence":        min(max(float(body.confidence), 0.0), 1.0),
         "knowledge_type":    "factual",
         "synthesis_insight": None,
+        "tenant_id":         None if auth.get("is_system") else f"user:{auth.get('user_id', '')}",
     }))
     return {"status": "queued", "domain": body.domain, "length": len(combined)}

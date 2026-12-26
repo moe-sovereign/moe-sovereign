@@ -168,7 +168,11 @@
           <i class="bi bi-inbox" style="font-size:1.5rem"></i>
           <div class="mt-1">{{ t(request, 'empty.no_procs') }}</div>
         </div>
-        <table class="table table-sm table-hover mb-0 d-none" id="history-table" style="font-size:.82rem">
+        <style>
+  #history-table .history-actions { position: sticky; right: 0; background: var(--bs-body-bg, #fff); box-shadow: -6px 0 6px -6px rgba(0,0,0,.25); }
+  #history-table thead .history-actions { background: var(--bs-tertiary-bg, #f8f9fa); }
+</style>
+<div class="table-responsive"><table class="table table-sm table-hover mb-0 d-none" id="history-table" style="font-size:.82rem">
           <thead class="table-light">
             <tr>
               <th>{{ t(request, 'table.started') }}</th>
@@ -182,11 +186,11 @@
               <th>{{ t(request, 'deliberation.title') }}</th>
               <th>{{ t(request, 'lbl.trust_verdict') }}</th>
               <th>{{ t(request, 'table.status') }}</th>
-              <th></th>
+              <th class="history-actions"></th>
             </tr>
           </thead>
           <tbody id="history-tbody"></tbody>
-        </table>
+        </table></div>
       </div>
     </div>
   </div>
@@ -310,7 +314,7 @@ function applyActiveFilter() {
         <td class="text-nowrap">${fmtDateTime(r.started_at)}</td>
         <td class="text-nowrap"><span class="${durationClass(r.duration_s)}">${fmtDuration(r.duration_s)}</span></td>
         <td>${escHtml(r.username || r.user_id || '–')}</td>
-        <td><code style="font-size:.8rem">${escHtml(r.model || '–')}${(r.moe_mode === 'native' && r.backend_host) ? `<span class="text-info" style="font-size:.8rem">@${escHtml(r.backend_host)}</span>` : ''}${(r.backend_model && r.backend_model !== (r.model || '')) ? `<span class="text-muted ms-1" style="font-size:.75rem">(${escHtml(r.backend_model)})</span>` : ''}</code></td>
+        <td style="max-width:17rem"><code class="d-inline-block text-truncate align-bottom" style="font-size:.8rem;max-width:100%" title="${escHtml(r.model || '')}">${escHtml(String(r.model || '–').slice(0, 200))}${(String(r.moe_mode || '').startsWith('native') && r.backend_host && !String(r.model || '').includes('@')) ? `<span class="text-info" style="font-size:.8rem">@${escHtml(r.backend_host)}</span>` : ''}${(r.backend_model && r.backend_model !== (r.model || '')) ? `<span class="text-muted ms-1" style="font-size:.75rem">(${escHtml(r.backend_model)})</span>` : ''}</code></td>
         <td><span class="badge bg-info text-dark">${escHtml(r.moe_mode || '–')}</span></td>
         <td>${escHtml(r.template_name || '–')}</td>
         <td><span class="badge ${r.type==='streaming'?'bg-primary':'bg-secondary'}">${escHtml(r.type || '–')}</span></td>
@@ -688,18 +692,18 @@ async function fetchCompletedRequests() {
       }
 
       return `<tr>
-        <td class="text-nowrap text-muted">${fmtDateTime(r.started_at)}</td>
-        <td class="text-nowrap text-muted">${fmtDateTime(r.ended_at)}</td>
+        <td class="text-muted" style="min-width:5.5rem">${fmtDateTime(r.started_at)}</td>
+        <td class="text-muted" style="min-width:5.5rem">${fmtDateTime(r.ended_at)}</td>
         <td class="text-nowrap">${dur}</td>
         <td>${escHtml(r.username || r.user_id || '–')}</td>
-        <td><code style="font-size:.78rem">${escHtml(r.model || '–')}${(r.moe_mode === 'native' && r.backend_host) ? `<span class="text-info" style="font-size:.78rem">@${escHtml(r.backend_host)}</span>` : ''}${(r.backend_model && r.backend_model !== (r.model || '')) ? `<span class="text-muted ms-1" style="font-size:.72rem">(${escHtml(r.backend_model)})</span>` : ''}</code></td>
+        <td style="max-width:17rem"><code class="d-inline-block text-truncate align-bottom" style="font-size:.78rem;max-width:100%" title="${escHtml(r.model || '')}">${escHtml(String(r.model || '–').slice(0, 200))}${(String(r.moe_mode || '').startsWith('native') && r.backend_host && !String(r.model || '').includes('@')) ? `<span class="text-info" style="font-size:.78rem">@${escHtml(r.backend_host)}</span>` : ''}${(r.backend_model && r.backend_model !== (r.model || '')) ? `<span class="text-muted ms-1" style="font-size:.72rem">(${escHtml(r.backend_model)})</span>` : ''}</code></td>
         <td><span class="badge bg-secondary" style="font-size:.6rem">${escHtml(r.moe_mode || '–')}</span></td>
         <td><span class="badge ${(r.type||'')===('streaming')?'bg-primary':'bg-secondary'}" style="font-size:.6rem">${escHtml(r.type || '–')}</span></td>
         <td>${r.key_label ? `<span class="badge bg-light text-dark border" style="font-size:.65rem;font-family:monospace" title="${escHtml(r.key_prefix||'')}...">${escHtml(r.key_label)}</span>` : (r.key_prefix ? `<code style="font-size:.7rem;color:#6c757d">…${escHtml(r.key_prefix.slice(-6))}</code>` : '<span class="text-muted">–</span>')}</td>
         <td title="${escHtml(r.deliberation_stop_reason || '')}">${deliberationHtml}</td>
         <td>${tvHtml}</td>
         <td>${statusBadge}</td>
-        <td class="text-nowrap">
+        <td class="text-nowrap history-actions">
           <button class="btn btn-xs btn-outline-primary py-0 px-1" style="font-size:.72rem"
                     title="Pipeline-Diagramm (Replay)"
                     onclick="openPipelineDiagram('${escHtml(r.chat_id||'')}', '/api/live/request-trace/')">

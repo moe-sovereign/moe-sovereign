@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://moe-sovereign.org/schemas/joint_v1/run_manifest.schema.json",
+  "title": "Joint Reproducible Run & State Manifest (joint_v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "platform",
+    "run_id",
+    "arm_id",
+    "phase",
+    "created_utc",
+    "seed",
+    "code_digest",
+    "feature_flags_digest",
+    "surfaces",
+    "initial_state_verified",
+    "unexpected_context_entries"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "joint_v1"
+    },
+    "platform": {
+      "type": "string",
+      "enum": ["ai_village_g2", "moe_sovereign"]
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "arm_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "phase": {
+      "type": "string",
+      "enum": ["pre", "post"]
+    },
+    "created_utc": {
+      "type": "string",
+      "minLength": 1
+    },
+    "seed": {
+      "type": "integer"
+    },
+    "code_digest": {
+      "type": "string",
+      "minLength": 1
+    },
+    "feature_flags_digest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "surfaces": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["kind", "count", "sha256", "namespace", "isolated"],
+        "properties": {
+          "kind": { "type": "string", "minLength": 1 },
+          "count": { "type": "integer", "minimum": 0 },
+          "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "namespace": { "type": "string" },
+          "isolated": { "type": "boolean" }
+        }
+      }
+    },
+    "initial_state_verified": {
+      "type": "boolean"
+    },
+    "unexpected_context_entries": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "model_digests": {
+      "type": ["object", "null"],
+      "additionalProperties": { "type": "string" }
+    },
+    "prompt_template_sha256": {
+      "type": ["string", "null"]
+    },
+    "kv_cache_mode": {
+      "type": ["string", "null"]
+    },
+    "external_cache_epoch": {
+      "type": ["string", "null"]
+    },
+    "notes": {
+      "type": ["string", "null"]
+    }
+  }
+}

@@ -96,6 +96,7 @@ from services.helpers import (
 from services.templates import _read_expert_templates, _read_cc_profiles
 from services.inference import _select_node as _select_node_svc, _get_available_models as _get_available_models_svc, _get_expert_score
 from services.model_capabilities import model_supports_native_tool_calling
+from services.pipeline.native_proxy import explicit_native_request, forward_native
 from services.rate_limiter import throttle as _throttle_endpoint
 from services.skills import _build_skill_catalog, _resolve_skill_secure
 from parsing import (
@@ -1983,7 +1984,7 @@ async def _anthropic_tool_handler(
                     f"user:{user_id}" if user_id and user_id != "anon" else None,
                     user_id, effective_model, session_id or "",
                     state.redis_client, state.agent_cache_collection,
-                    path="anthropic", api_key_id=api_key_id,
+                    path="anthropic", api_key_id=api_key_id, evidence=_agent_turn.evidence,
                 ))
 
         _llm_t0 = time.monotonic()
@@ -2232,7 +2233,7 @@ async def _anthropic_tool_handler(
                     f"user:{user_id}" if user_id and user_id != "anon" else None,
                     user_id, effective_model, session_id or "",
                     state.redis_client, state.agent_cache_collection,
-                    path="anthropic", api_key_id=api_key_id,
+                    path="anthropic", api_key_id=api_key_id, evidence=_agent_turn.evidence,
                 ))
 
         _llm_t0 = time.monotonic()
@@ -2592,7 +2593,7 @@ async def _anthropic_tool_handler(
                 f"user:{user_id}" if user_id and user_id != "anon" else None,
                 user_id, effective_model, session_id or "",
                 state.redis_client, state.agent_cache_collection,
-                path="anthropic", api_key_id=api_key_id,
+                path="anthropic", api_key_id=api_key_id, evidence=_agent_turn.evidence,
             ))
 
     if not do_stream:
@@ -3278,6 +3279,10 @@ async def anthropic_messages(request: Request):
     _user_id    = user_ctx.get("user_id", "anon")
     _api_key_id = user_ctx.get("key_id", "")
 
+    direct = await explicit_native_request(request, body, user_ctx, chat_id, session_id, api="anthropic")
+    if direct is not None:
+        return direct
+
     # ─── Resolve per-request CC session (profile, endpoint, template) ─────────
     _profile_ids = json.loads(user_ctx.get("permissions_json", "") or "{}").get("cc_profile", [])
     try:
@@ -3331,6 +3336,15 @@ async def anthropic_messages(request: Request):
         requires_precision_pipeline as _requires_precision_pipeline,
     )
     _force_precision_pipeline = _requires_precision_pipeline(body)
+
+    if (user_ctx.get("native_context_mode") in ("raw", "enriched") and session.mode == "native" and not session.expert_template_id
+            and session.tool_url and not _force_precision_pipeline):
+        endpoint = {
+            "url": session.tool_url, "token": session.tool_token, "model": session.tool_model,
+            "node": session.tool_endpoint, "timeout": session.tool_timeout, "api_type": session.tool_api_type,
+            "_user_conn": session.is_user_conn, "rate_limit_config": session.tool_rate_limit,
+        }
+        return await forward_native(request, body, endpoint, user_ctx, _user_perms_for_sovereignty, chat_id, session_id, api="anthropic")
 
     _cc_moe_mode = (
         "cc_moe"       if _force_precision_pipeline else

@@ -97,6 +97,8 @@ nav:
     - Expert Templates: admin/templates.md
     - Claude Code Profiles: admin/profiles.md
     - Skills: admin/skills.md
+    - Inference Hosts & Power: admin/inference-hosts.md
+    - Prebuilt Images: admin/prebuilt-images.md
     - Monitoring & Processes: admin/monitoring.md
     - Starfleet — Ambient Intelligence: system/starfleet.md
     - Maintenance & Disk Management: admin/maintenance.md
@@ -132,6 +134,9 @@ nav:
     - MoE Codex Extension: system/codex-extension.md
     - System Documentation: system/overview.md
     - Pipeline Details: system/pipeline.md
+    - Native Gateway: system/native-gateway.md
+    - MCP Model Endpoints: system/mcp-harness-models.md
+    - MCP Subscription Terms Research: system/mcp-subscription-terms-research.md
     - Adaptive Deliberation: system/deliberation.md
     - Debate Analysis: system/debate-analysis.md
     - Data Flow: system/dataflow.md
@@ -176,6 +181,7 @@ nav:
     - Self-Correction Journal: self_correction/journal.md
   - Reference:
     - Authentication: reference/auth.md
+    - API Client Notes: reference/api-clients.md
     - Runtime Entry Points (generated): generated/runtime-entrypoints.md
     - Import & Export (incl. Knowledge Bundles): reference/import-export.md
     - Expert Categories: reference/expert-categories.md
@@ -183,6 +189,7 @@ nav:
     - Expert Template Guide (Settings & Examples): reference/expert-template-guide.md
     - Expert Prompts: reference/expert-prompts.md
     - Knowledge Base MCP Service: reference/mcp-knowledge.md
+    - Web Search Chain: reference/web-search.md
     - Expert Overview (Live): experts/index.md
     - User Management (Technical): reference/user-management.md
   - Dokumentation (DE) — Teilübersetzung:

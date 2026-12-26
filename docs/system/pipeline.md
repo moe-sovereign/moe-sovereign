@@ -6,6 +6,8 @@ The MoE Sovereign pipeline is built on LangGraph to manage the entire request li
 
 ## 1. Request Lifecycle Flowchart
 
+**Native requests take a second path.** A request for a native model (`model` or `model@node`, no template) does not enter the pipeline: it passes through the Native Gateway (endpoint resolution, `local_only` and protocol guards, optional enrichment and judge-approved write-back for *enriched* keys) and is forwarded to one model. See [Native Gateway](native-gateway.md).
+
 With the integration of the **IMoE Gating Network** (June 2026), the request lifecycle is split into two phases: **1. Gate Phase** (dynamic template compilation) and **2. Execution Phase** (LangGraph execution).
 
 ```mermaid
