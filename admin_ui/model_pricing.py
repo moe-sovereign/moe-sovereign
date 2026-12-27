@@ -90,8 +90,31 @@ def extract_pricing(raw: Any) -> Optional[dict]:
     return None
 
 
-def classify_free(model_id: str, pricing: Optional[dict], tags=()) -> dict:
-    """{value: True | False | None, confidence: high | medium | None, source, conflict?}; ``None`` means unknown."""
+PAYMENT_CLASS = "payment_required"
+BILLING_MODES = ("unknown", "free_account", "prepaid", "postpaid")
+
+
+def conclusive_probe(probe) -> bool:
+    """A probe tells something about cost only if it succeeded or was refused for payment."""
+    return isinstance(probe, dict) and (probe.get("ok") is True or probe.get("error_class") == PAYMENT_CLASS)
+
+
+def classify_free(model_id: str, pricing: Optional[dict], tags=(), probe: Optional[dict] = None,
+                  free_account: bool = False) -> dict:
+    """{value: True | False | None, confidence: high | medium | None, source, conflict?}; ``None`` means unknown.
+
+    A chat probe counts only on an account declared as ``free_account`` (no credit, so a successful call cannot have
+    cost anything): success means free, "payment required" means paid, and the probe beats the price list because a
+    free tier does not appear there.
+    """
+    if free_account and conclusive_probe(probe):
+        if probe.get("ok") is True:
+            info = {"value": True, "confidence": "high", "source": "probe"}
+            listed = classify_free(model_id, pricing, ())
+            if listed.get("value") is False and listed.get("source") == "listing_price":
+                info["note"] = "usable on a free account although the list shows a price"
+            return info
+        return {"value": False, "confidence": "high", "source": "probe"}
     base = (model_id or "").rsplit("@", 1)[0].lower()
     name_hint = base.endswith(FREE_ID_SUFFIXES)
     tag_hint = "free" in {str(t).lower() for t in tags or []}
@@ -139,3 +162,69 @@ def user_disagrees(tags: list, info: Optional[dict]) -> bool:
     if not info or info.get("confidence") != "high" or info.get("value") is None:
         return False
     return ("free" in (tags or [])) != bool(info["value"])
+
+
+def apply_probe(entry: dict, result: dict, now: str) -> None:
+    """Store one chat-probe result in a models_cache entry and update verdict and tag (free account only)."""
+    last = {"ok": bool(result.get("ok")), "status_code": result.get("status_code"),
+            "error_class": result.get("error_class"), "checked_at": now}
+    entry["probe_last"] = last
+    if conclusive_probe(last):          # a timeout or a 429 must not wipe an earlier conclusive result
+        entry["probe"] = last
+    info = classify_free(entry.get("id", ""), entry.get("pricing"), entry.get("tags") or [],
+                         entry.get("probe"), True)
+    info["checked_at"] = now
+    entry["free_info"] = info
+    entry["tags"], entry["free_auto"] = apply_free_tag(entry.get("tags") or [], info,
+                                                      bool(entry.get("free_locked")), bool(entry.get("free_auto")))
+
+
+CHOICES = ("free", "not_free", "auto")
+
+
+def apply_choice(entry: dict, action: str) -> None:
+    """The user's decision for one model: ``free``, ``not_free`` or ``auto`` (follow the evidence again)."""
+    if action not in CHOICES:
+        raise ValueError(f"unknown action {action!r}")
+    tags = [t for t in (entry.get("tags") or []) if t != "free"]
+    info = entry.get("free_info") or {}
+    if action == "free":
+        tags.append("free")
+        entry["free_auto"] = False
+        entry["free_locked"] = user_disagrees(tags, info)
+    elif action == "not_free":
+        entry["free_auto"] = False
+        entry["free_locked"] = user_disagrees(tags, info)
+    else:
+        entry["free_locked"] = False
+        entry["free_auto"] = info.get("value") is True
+        if info.get("value") is True:
+            tags.append("free")
+    entry["tags"] = tags
+
+
+def row_view(entry: dict) -> dict:
+    """One model of a connection as the free-model screens show it."""
+    info = entry.get("free_info") if isinstance(entry.get("free_info"), dict) else {}
+    price = entry.get("pricing") if isinstance(entry.get("pricing"), dict) else {}
+    probe = entry.get("probe_last") or entry.get("probe")
+    note = info.get("conflict") or info.get("note")
+    if not note and "free" in (entry.get("tags") or []) and isinstance(probe, dict) and probe.get("error_class") == "not_found":
+        note = "flagged free, but the chat probe found no such model on this account"
+    return {
+        "id": entry.get("id", ""),
+        "free": "free" in (entry.get("tags") or []),
+        "tags": list(entry.get("tags") or []),
+        "verdict": info.get("value"),
+        "confidence": info.get("confidence"),
+        "source": info.get("source"),
+        "conflict": note,
+        "checked_at": info.get("checked_at"),
+        "price_input": price.get("input"),
+        "price_output": price.get("output"),
+        "locked": bool(entry.get("free_locked")),
+        "auto": bool(entry.get("free_auto")),
+        "probe": ({"ok": probe.get("ok"), "error_class": probe.get("error_class"),
+                   "checked_at": probe.get("checked_at")} if isinstance(probe, dict) else None),
+        "context_window": entry.get("context_window"),
+    }

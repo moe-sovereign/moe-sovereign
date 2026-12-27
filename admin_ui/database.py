@@ -353,6 +353,8 @@ ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS is_archived BOOLEAN NOT NULL DEFAU
 
 -- Connection-level rate limit config for tagged models (JSON: {max_requests, period_amount, period_unit, tagged})
 ALTER TABLE user_api_connections ADD COLUMN IF NOT EXISTS rate_limit_config TEXT NOT NULL DEFAULT '{}';
+-- free_account | prepaid | postpaid | unknown: only free_account allows chat probes to find free models
+ALTER TABLE user_api_connections ADD COLUMN IF NOT EXISTS billing_mode TEXT NOT NULL DEFAULT 'unknown';
 
 -- Global auto-detected tags on model metadata (free, vision, agentic, reasoning, code)
 ALTER TABLE model_metadata ADD COLUMN IF NOT EXISTS tags TEXT[] NOT NULL DEFAULT '{}';
@@ -1972,6 +1974,19 @@ async def update_model_tags_in_cache(conn_id: str, user_id: str, model_id: str, 
                 (json.dumps(models), now, conn_id, user_id),
             )
     return True
+
+
+async def set_connection_billing_mode(conn_id: str, user_id: str, mode: str) -> Optional[dict]:
+    """Declare how a connection is billed. Returns the updated row or None."""
+    now = datetime.now(timezone.utc).isoformat()
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "UPDATE user_api_connections SET billing_mode=%s, updated_at=%s "
+                "WHERE id=%s AND user_id=%s RETURNING *",
+                (mode, now, conn_id, user_id),
+            )
+            return await cur.fetchone()
 
 
 async def update_connection_rate_limit(conn_id: str, user_id: str, rate_limit_config: dict) -> Optional[dict]:

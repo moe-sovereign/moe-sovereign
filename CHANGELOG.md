@@ -9,6 +9,8 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Free-model list per connection** in the user portal and in MoE Admin: view the evidence, refresh the price list, run an optional chat probe (only for connections declared `free_account`), and mark models free / not free / automatic. New per-connection `billing_mode`; chat probes are refused on the server for every other mode. Probe results are evidence next to the price list and survive list refreshes.
+
 - **Free models are detected from the providers' price lists** (`admin_ui/model_pricing.py`, `_probe_connection`,
   `_store_refreshed_models`): the prices in `GET /models` (OpenRouter, DeepInfra, Hugging Face router) decide with `high`
   confidence whether a model is free or paid, without any chat call or token. A token price of 0 next to another price

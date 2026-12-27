@@ -105,3 +105,86 @@ def test_chat_probe_skips_models_the_listing_prices_as_paid():
     ]
     free, skipped = endpoint_monitor.select_free_models(cache)
     assert free == ["a:free", "c", "d"] and skipped == []   # b:free is not probed
+
+
+# ── chat-probe evidence, user choices, row view ──────────────────────────────
+
+def test_probe_counts_only_on_free_account():
+    ok = {"ok": True, "error_class": "ok"}
+    assert mp.classify_free("m", None, [], ok, free_account=False)["value"] is None
+    info = mp.classify_free("m", None, [], ok, free_account=True)
+    assert (info["value"], info["confidence"], info["source"]) == (True, "high", "probe")
+
+
+def test_probe_payment_required_is_paid_and_timeout_is_ignored():
+    paid = {"ok": False, "error_class": "payment_required"}
+    assert mp.classify_free("x:free", None, ["free"], paid, True)["value"] is False
+    for cls in ("timeout", "rate_limited", "server_error", "auth"):
+        info = mp.classify_free("m", None, [], {"ok": False, "error_class": cls}, True)
+        assert info["value"] is None, cls
+
+
+def test_probe_beats_price_list_on_free_account():
+    pricing = {"input": 1.0, "output": 2.0}
+    info = mp.classify_free("m", pricing, [], {"ok": True}, True)
+    assert info["value"] is True and "price" in info["note"]
+
+
+def test_apply_probe_tags_and_inconclusive_result_keeps_earlier_one():
+    entry = {"id": "m", "tags": ["code"]}
+    mp.apply_probe(entry, {"ok": True, "status_code": 200, "error_class": "ok"}, "t1")
+    assert "free" in entry["tags"] and entry["free_auto"] is True and entry["probe"]["ok"] is True
+    mp.apply_probe(entry, {"ok": False, "status_code": 429, "error_class": "rate_limited"}, "t2")
+    assert entry["probe"]["checked_at"] == "t1"          # earlier conclusive result stays
+    assert entry["probe_last"]["error_class"] == "rate_limited"
+    assert "free" in entry["tags"]
+    mp.apply_probe(entry, {"ok": False, "status_code": 402, "error_class": "payment_required"}, "t3")
+    assert "free" not in entry["tags"] and entry["free_auto"] is False and "code" in entry["tags"]
+
+
+def test_apply_probe_never_overrides_user_choice():
+    entry = {"id": "m", "tags": ["free"], "free_auto": False}
+    mp.apply_probe(entry, {"ok": False, "status_code": 402, "error_class": "payment_required"}, "t")
+    assert "free" in entry["tags"]                       # user tag stays, conflict reported
+    assert entry["free_info"]["value"] is False
+
+
+def test_apply_choice_free_not_free_auto():
+    entry = {"id": "m", "tags": ["code"], "free_info": {"value": False, "confidence": "high"}}
+    mp.apply_choice(entry, "free")
+    assert "free" in entry["tags"] and entry["free_locked"] is True and entry["free_auto"] is False  # against evidence
+    mp.apply_choice(entry, "not_free")
+    assert "free" not in entry["tags"] and "code" in entry["tags"] and entry["free_locked"] is False
+    entry["free_info"] = {"value": True, "confidence": "high"}
+    mp.apply_choice(entry, "not_free")
+    assert entry["free_locked"] is True                  # disagrees with evidence: remembered
+    mp.apply_choice(entry, "auto")
+    assert "free" in entry["tags"] and entry["free_locked"] is False and entry["free_auto"] is True
+    with pytest.raises(ValueError):
+        mp.apply_choice(entry, "bogus")
+
+
+def test_manual_choice_survives_a_refresh_decision():
+    entry = {"id": "m", "tags": [], "free_info": {"value": True, "confidence": "high"}}
+    mp.apply_choice(entry, "not_free")
+    info = {"value": True, "confidence": "high", "source": "listing_price"}
+    tags, auto = mp.apply_free_tag(entry["tags"], info, entry["free_locked"], entry["free_auto"])
+    assert "free" not in tags and auto is False
+
+
+def test_row_view_and_chat_model_filter():
+    entry = {"id": "m", "tags": ["free"], "pricing": {"input": 0, "output": 0},
+             "free_info": {"value": True, "confidence": "high", "source": "listing_price"},
+             "probe_last": {"ok": False, "error_class": "timeout", "checked_at": "t"}, "free_auto": True}
+    row = mp.row_view(entry)
+    assert row["free"] and row["verdict"] is True and row["auto"] and row["probe"]["error_class"] == "timeout"
+    assert row["price_input"] == 0
+    assert mp.row_view({"id": "z"})["verdict"] is None
+    assert endpoint_monitor.is_chat_model("llama-3.1-70b") and not endpoint_monitor.is_chat_model("nv-embed-v1")
+
+
+def test_row_view_flags_free_model_the_probe_cannot_find():
+    entry = {"id": "m", "tags": ["free"], "probe_last": {"ok": False, "error_class": "not_found", "checked_at": "t"}}
+    assert "no such model" in mp.row_view(entry)["conflict"]
+    entry["tags"] = []
+    assert mp.row_view(entry)["conflict"] is None

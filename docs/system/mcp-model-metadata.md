@@ -113,3 +113,29 @@ value, confidence, source, optional `conflict` and the check time) and shown in 
   `conflict`. Removing or adding the tag against a `high` verdict is remembered and never overridden.
 - An id that only looks free (`:free`) but is priced as paid loses the free flag. The endpoint monitor no longer sends
   chat probes to such a model.
+
+#### Viewing, scanning and editing the list
+
+Every connection has a **Free models** list, in the user portal (connection card, button *Free models*) and in MoE Admin
+(*Endpoint monitoring*, button *Free detection*, for every connection). It shows each model with its free flag, the
+verdict and what it is based on (price list, chat probe, model name, tag), the price in USD per 1M tokens, the last
+chat probe and a note on contradictions. Free models are listed first; the list can be searched and filtered
+(free, paid, unknown, conflicts, changed by me).
+
+- **Refresh price list** re-reads `GET /models` and re-evaluates the prices. It costs no tokens.
+- **Billing of this connection** is declared per connection: `unknown` (default), `free_account`, `prepaid`, `postpaid`.
+  Only `free_account` allows chat probes, because an account without credit cannot be charged. Every other mode
+  rejects probes on the server side (HTTP 400), not just in the interface.
+- **Price list + chat probe** (free accounts only) sends one tiny chat request per chat model (embeddings,
+  moderation, speech and reranking models are skipped; at most `FREE_SCAN_PROBE_CAP`, default 200, per run). Models whose
+  price list already proves them free are skipped. A success means free, "payment required" means paid;
+  a timeout, rate limit, server error or "not found" proves nothing and leaves the verdict unchanged. The run is a
+  background job with status polling; only one runs per connection.
+- **Editing:** *Mark as free*, *Not free* and *Automatic* act on the selection (or one model through the flag button).
+  A choice survives every later refresh; *Automatic* hands the flag back to the evidence.
+- A model flagged free whose chat probe finds no such model on the account is marked in the *Note* column.
+
+API (portal: `/user/api/connections/{id}/...`, admin: `/api/endpoint-monitoring/connections/{id}/...`; the portal
+only reaches the user's own connections, admin reaches all):
+`GET free-models`, `POST free-scan` (`{probe, model_ids?}`), `GET free-scan/runs/{run}`,
+`POST free-models/choice` (`{model_ids, action: free|not_free|auto}`), `PATCH billing-mode` (`{billing_mode}`).

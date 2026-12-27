@@ -61,6 +61,12 @@ _NON_CHAT_HINTS = (
     "rerank", "safety", "guard", "reward",
 )
 
+def is_chat_model(model_id: str) -> bool:
+    """False for embeddings, moderation, TTS/ASR, rerankers and safety models: a chat call would only fail."""
+    lowered = (model_id or "").lower()
+    return not any(hint in lowered for hint in _NON_CHAT_HINTS)
+
+
 RATE_LIMIT_UNIT_SECONDS = {"second": 1, "minute": 60, "hour": 3600}
 
 # Error classes (persisted; UI maps them to badges/translations)

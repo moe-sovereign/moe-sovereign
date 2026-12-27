@@ -3171,6 +3171,11 @@ const CSRF_TOKEN = "{{ csrf_token }}";
                 <button class="btn btn-outline-primary btn-sm" onclick="testConn('{{ conn.id }}')">
                   <i class="bi bi-wifi me-1"></i>{{ t(request, 'portal.btn_test_conn') }}
                 </button>
+                <button class="btn btn-outline-success btn-sm"
+                        data-label="{{ conn.display_name or conn.name }}"
+                        onclick="openFreeModels('{{ conn.id }}', this.dataset.label)">
+                  <i class="bi bi-gift me-1"></i>{{ t(request, 'fm.btn.open') }}
+                </button>
                 <button class="btn btn-outline-secondary btn-sm" onclick="refreshConnModels('{{ conn.id }}')">
                   <i class="bi bi-arrow-clockwise me-1"></i>{{ t(request, 'portal.btn_refresh_models') }}
                 </button>
@@ -3539,6 +3544,9 @@ const CSRF_TOKEN = "{{ csrf_token }}";
         }
       }
       </script>
+
+      {% set fm_base = '/user/api/connections/' %}
+      {% include 'free_models_modal.html' %}
 
       {% elif page == "audit_log" %}
       <!-- ─── Conversation Audit Log ─── -->

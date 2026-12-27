@@ -1,0 +1,314 @@
+{#- Free-model list of one connection: view, scan, edit. Shared by MoE Admin and the user portal.
+    Expects fm_base: URL prefix ending in "/" ; endpoints are  <fm_base><conn_id>/free-models  etc. -#}
+<div class="modal fade" id="fmModal" tabindex="-1" aria-labelledby="fmTitle" aria-hidden="true">
+  <div class="modal-dialog modal-xl modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="fmTitle"><i class="bi bi-gift me-2"></i><span id="fmTitleText"></span></h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t(request, 'fm.close') }}"></button>
+      </div>
+      <div class="modal-body">
+        <p class="text-muted small mb-2">{{ t(request, 'fm.intro') }}</p>
+
+        <div class="row g-2 align-items-end mb-3">
+          <div class="col-12 col-md-5">
+            <label class="form-label small mb-1" for="fmBilling">{{ t(request, 'fm.billing.label') }}</label>
+            <select class="form-select form-select-sm" id="fmBilling" onchange="fmSetBilling(this.value)">
+              <option value="unknown">{{ t(request, 'fm.billing.unknown') }}</option>
+              <option value="free_account">{{ t(request, 'fm.billing.free_account') }}</option>
+              <option value="prepaid">{{ t(request, 'fm.billing.prepaid') }}</option>
+              <option value="postpaid">{{ t(request, 'fm.billing.postpaid') }}</option>
+            </select>
+          </div>
+          <div class="col-12 col-md-7 d-flex gap-2 flex-wrap">
+            <button class="btn btn-sm btn-primary" id="fmScanBtn" onclick="fmScan(false)">
+              <i class="bi bi-arrow-clockwise me-1"></i>{{ t(request, 'fm.btn.scan') }}
+            </button>
+            <button class="btn btn-sm btn-outline-warning" id="fmProbeBtn" onclick="fmScan(true)">
+              <i class="bi bi-lightning-charge me-1"></i>{{ t(request, 'fm.btn.probe') }}
+            </button>
+          </div>
+        </div>
+        <div class="small text-muted mb-2" id="fmBillingHint"></div>
+        <div id="fmRun" class="mb-2" role="status" aria-live="polite"></div>
+        <div id="fmSummary" class="d-flex flex-wrap gap-2 mb-3"></div>
+
+        <div class="row g-2 mb-2 align-items-center">
+          <div class="col-12 col-md-4">
+            <input type="search" class="form-control form-control-sm" id="fmSearch" oninput="fmRender()"
+                   placeholder="{{ t(request, 'fm.search') }}" aria-label="{{ t(request, 'fm.search') }}">
+          </div>
+          <div class="col-6 col-md-3">
+            <select class="form-select form-select-sm" id="fmFilter" onchange="fmRender()" aria-label="{{ t(request, 'fm.filter.label') }}">
+              <option value="all">{{ t(request, 'fm.filter.all') }}</option>
+              <option value="free">{{ t(request, 'fm.filter.free') }}</option>
+              <option value="paid">{{ t(request, 'fm.filter.paid') }}</option>
+              <option value="unknown">{{ t(request, 'fm.filter.unknown') }}</option>
+              <option value="conflict">{{ t(request, 'fm.filter.conflict') }}</option>
+              <option value="manual">{{ t(request, 'fm.filter.manual') }}</option>
+            </select>
+          </div>
+          <div class="col-12 col-md-5 d-flex gap-1 flex-wrap justify-content-md-end">
+            <button class="btn btn-sm btn-outline-success" onclick="fmChoose('free')">{{ t(request, 'fm.bulk.free') }}</button>
+            <button class="btn btn-sm btn-outline-secondary" onclick="fmChoose('not_free')">{{ t(request, 'fm.bulk.not_free') }}</button>
+            <button class="btn btn-sm btn-outline-info" onclick="fmChoose('auto')">{{ t(request, 'fm.bulk.auto') }}</button>
+            <button class="btn btn-sm btn-outline-warning" id="fmProbeSel" onclick="fmScan(true, true)">{{ t(request, 'fm.bulk.probe') }}</button>
+          </div>
+        </div>
+
+        <div class="table-responsive border rounded" style="max-height:48vh;overflow-y:auto">
+          <table class="table table-sm table-hover align-middle mb-0" style="font-size:.82rem">
+            <thead class="sticky-top">
+              <tr>
+                <th style="width:2rem"><input type="checkbox" id="fmAll" onchange="fmToggleAll(this.checked)" aria-label="{{ t(request, 'fm.select_all') }}"></th>
+                <th>{{ t(request, 'fm.col.model') }}</th>
+                <th>{{ t(request, 'fm.col.flag') }}</th>
+                <th>{{ t(request, 'fm.col.verdict') }}</th>
+                <th class="text-end">{{ t(request, 'fm.col.price') }}</th>
+                <th>{{ t(request, 'fm.col.probe') }}</th>
+                <th>{{ t(request, 'fm.col.note') }}</th>
+              </tr>
+            </thead>
+            <tbody id="fmRows"></tbody>
+          </table>
+        </div>
+        <div class="small text-muted mt-2" id="fmCount"></div>
+      </div>
+      <div class="modal-footer justify-content-between">
+        <span class="small text-muted">{{ t(request, 'fm.footer') }}</span>
+        <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">{{ t(request, 'fm.close') }}</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  const BASE = {{ fm_base | tojson }};
+  const T = {
+    title: {{ t(request, 'fm.title') | tojson }},
+    verdict_free: {{ t(request, 'fm.verdict.free') | tojson }},
+    verdict_paid: {{ t(request, 'fm.verdict.paid') | tojson }},
+    verdict_unknown: {{ t(request, 'fm.verdict.unknown') | tojson }},
+    conf_high: {{ t(request, 'fm.conf.high') | tojson }},
+    conf_medium: {{ t(request, 'fm.conf.medium') | tojson }},
+    src_listing_price: {{ t(request, 'fm.src.listing_price') | tojson }},
+    src_probe: {{ t(request, 'fm.src.probe') | tojson }},
+    src_model_id: {{ t(request, 'fm.src.model_id') | tojson }},
+    src_tag: {{ t(request, 'fm.src.tag') | tojson }},
+    manual: {{ t(request, 'fm.manual') | tojson }},
+    auto: {{ t(request, 'fm.auto') | tojson }},
+    flag_on: {{ t(request, 'fm.flag.on') | tojson }},
+    flag_off: {{ t(request, 'fm.flag.off') | tojson }},
+    probe_ok: {{ t(request, 'fm.probe.ok') | tojson }},
+    probe_paid: {{ t(request, 'fm.probe.paid') | tojson }},
+    probe_fail: {{ t(request, 'fm.probe.fail') | tojson }},
+    none: {{ t(request, 'fm.none') | tojson }},
+    count: {{ t(request, 'fm.count') | tojson }},
+    sum_models: {{ t(request, 'fm.sum.models') | tojson }},
+    sum_free: {{ t(request, 'fm.sum.free') | tojson }},
+    sum_paid: {{ t(request, 'fm.sum.paid') | tojson }},
+    sum_unknown: {{ t(request, 'fm.sum.unknown') | tojson }},
+    sum_conflicts: {{ t(request, 'fm.sum.conflicts') | tojson }},
+    sum_probed: {{ t(request, 'fm.sum.probed') | tojson }},
+    hint_free_account: {{ t(request, 'fm.hint.free_account') | tojson }},
+    hint_other: {{ t(request, 'fm.hint.other') | tojson }},
+    run_running: {{ t(request, 'fm.run.running') | tojson }},
+    run_done: {{ t(request, 'fm.run.done') | tojson }},
+    run_error: {{ t(request, 'fm.run.error') | tojson }},
+    refreshed: {{ t(request, 'fm.refreshed') | tojson }},
+    confirm_probe: {{ t(request, 'fm.confirm.probe') | tojson }},
+    pick_first: {{ t(request, 'fm.pick_first') | tojson }},
+    saved: {{ t(request, 'fm.saved') | tojson }},
+    error: {{ t(request, 'fm.error') | tojson }},
+    toggle: {{ t(request, 'fm.toggle') | tojson }},
+  };
+  const state = { connId: null, data: null, pollTimer: null, selected: new Set() };
+
+  function el(tag, text, cls) {
+    const e = document.createElement(tag);
+    if (text !== null && text !== undefined) e.textContent = text;
+    if (cls) e.className = cls;
+    return e;
+  }
+  function badge(text, color) { return el('span', text, 'badge text-bg-' + color + ' me-1'); }
+  async function api(path, opts) {
+    const r = await fetch(BASE + state.connId + path, opts);
+    let body = {};
+    try { body = await r.json(); } catch (e) { /* no body */ }
+    if (!r.ok) throw new Error(body.detail || ('HTTP ' + r.status));
+    return body;
+  }
+  function jsonOpts(method, payload) {
+    return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) };
+  }
+  function note(text, color) {
+    const box = document.getElementById('fmRun');
+    box.replaceChildren(el('span', text, 'badge text-bg-' + (color || 'secondary')));
+  }
+
+  window.openFreeModels = async function (connId, label) {
+    state.connId = connId;
+    state.selected = new Set();
+    document.getElementById('fmTitleText').textContent = T.title + ' – ' + (label || '');
+    document.getElementById('fmRun').replaceChildren();
+    document.getElementById('fmSearch').value = '';
+    document.getElementById('fmFilter').value = 'all';
+    bootstrap.Modal.getOrCreateInstance(document.getElementById('fmModal')).show();
+    await load();
+  };
+
+  async function load() {
+    try {
+      state.data = await api('/free-models');
+    } catch (e) { note(T.error + ': ' + e.message, 'danger'); return; }
+    const d = state.data;
+    document.getElementById('fmBilling').value = d.connection.billing_mode;
+    const free = d.connection.billing_mode === 'free_account';
+    document.getElementById('fmProbeBtn').disabled = !free;
+    document.getElementById('fmProbeSel').disabled = !free;
+    document.getElementById('fmBillingHint').textContent = (free ? T.hint_free_account : T.hint_other).replace('{cap}', d.probe_cap);
+    renderSummary();
+    fmRender();
+    const run = d.run || {};
+    if (run.status === 'running') { showRun(run); poll(run.id); } else if (run.id) { showRun(run); }
+  }
+
+  function renderSummary() {
+    const s = state.data.summary, box = document.getElementById('fmSummary');
+    box.replaceChildren();
+    const items = [[T.sum_models, s.models, 'secondary'], [T.sum_free, s.free, 'success'], [T.sum_paid, s.paid, 'danger'],
+                   [T.sum_unknown, s.unknown, 'secondary'], [T.sum_conflicts, s.conflicts, 'warning'], [T.sum_probed, s.probed, 'info']];
+    for (const [label, n, color] of items) box.appendChild(badge(label + ': ' + n, color));
+  }
+
+  function verdictCell(r) {
+    const td = el('td');
+    if (r.verdict === true) td.appendChild(badge(T.verdict_free, 'success'));
+    else if (r.verdict === false) td.appendChild(badge(T.verdict_paid, 'danger'));
+    else td.appendChild(badge(T.verdict_unknown, 'secondary'));
+    const meta = [];
+    if (r.confidence) meta.push(T['conf_' + r.confidence] || r.confidence);
+    if (r.source && r.source !== 'none') meta.push(T['src_' + r.source] || r.source);
+    if (meta.length) td.appendChild(el('span', meta.join(' · '), 'text-muted'));
+    return td;
+  }
+  function priceCell(r) {
+    const fmt = v => (v === null || v === undefined) ? '–' : v;
+    return el('td', (r.price_input === null && r.price_output === null) ? '–' : fmt(r.price_input) + ' / ' + fmt(r.price_output), 'text-end font-monospace');
+  }
+  function probeCell(r) {
+    const td = el('td');
+    if (!r.probe) { td.appendChild(el('span', T.none, 'text-muted')); return td; }
+    if (r.probe.ok) td.appendChild(badge(T.probe_ok, 'success'));
+    else if (r.probe.error_class === 'payment_required') td.appendChild(badge(T.probe_paid, 'danger'));
+    else td.appendChild(badge(T.probe_fail + (r.probe.error_class ? ' (' + r.probe.error_class + ')' : ''), 'secondary'));
+    return td;
+  }
+  function matches(r) {
+    const q = document.getElementById('fmSearch').value.trim().toLowerCase();
+    if (q && !r.id.toLowerCase().includes(q)) return false;
+    switch (document.getElementById('fmFilter').value) {
+      case 'free': return r.free;
+      case 'paid': return r.verdict === false;
+      case 'unknown': return r.verdict === null || r.verdict === undefined;
+      case 'conflict': return !!r.conflict;
+      case 'manual': return r.locked || (r.free && !r.auto) || (!r.free && r.verdict === true);
+      default: return true;
+    }
+  }
+
+  window.fmRender = function () {
+    if (!state.data) return;
+    const body = document.getElementById('fmRows');
+    body.replaceChildren();
+    const rows = state.data.models.filter(matches).sort((x, y) => (y.free - x.free) || x.id.localeCompare(y.id));
+    for (const r of rows) {
+      const tr = document.createElement('tr');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox'; cb.checked = state.selected.has(r.id);
+      cb.setAttribute('aria-label', r.id);
+      cb.onchange = () => { cb.checked ? state.selected.add(r.id) : state.selected.delete(r.id); };
+      const tdc = el('td'); tdc.appendChild(cb); tr.appendChild(tdc);
+      tr.appendChild(el('td', r.id, 'font-monospace text-break'));
+      const tdf = el('td');
+      const btn = el('button', r.free ? T.flag_on : T.flag_off, 'btn btn-sm py-0 ' + (r.free ? 'btn-success' : 'btn-outline-secondary'));
+      btn.title = T.toggle; btn.type = 'button';
+      btn.onclick = () => choose([r.id], r.free ? 'not_free' : 'free');
+      tdf.appendChild(btn);
+      tdf.appendChild(el('span', r.auto ? ' ' + T.auto : ((r.locked || r.free !== (r.verdict === true)) ? ' ' + T.manual : ''), 'text-muted ms-1'));
+      tr.appendChild(tdf);
+      tr.appendChild(verdictCell(r));
+      tr.appendChild(priceCell(r));
+      tr.appendChild(probeCell(r));
+      tr.appendChild(el('td', r.conflict || '', 'text-warning'));
+      body.appendChild(tr);
+    }
+    document.getElementById('fmCount').textContent = T.count.replace('{n}', rows.length).replace('{total}', state.data.models.length);
+    document.getElementById('fmAll').checked = rows.length > 0 && rows.every(r => state.selected.has(r.id));
+  };
+
+  window.fmToggleAll = function (on) {
+    for (const r of state.data.models.filter(matches)) on ? state.selected.add(r.id) : state.selected.delete(r.id);
+    fmRender();
+  };
+
+  async function choose(ids, action) {
+    try {
+      await api('/free-models/choice', jsonOpts('POST', { model_ids: ids, action }));
+      note(T.saved, 'success');
+      await load();
+    } catch (e) { note(T.error + ': ' + e.message, 'danger'); }
+  }
+  window.fmChoose = function (action) {
+    if (!state.selected.size) { note(T.pick_first, 'warning'); return; }
+    choose([...state.selected], action);
+  };
+
+  window.fmSetBilling = async function (mode) {
+    try {
+      await api('/billing-mode', jsonOpts('PATCH', { billing_mode: mode }));
+      await load();
+    } catch (e) { note(T.error + ': ' + e.message, 'danger'); }
+  };
+
+  window.fmScan = async function (probe, onlySelected) {
+    const payload = { probe: !!probe };
+    if (probe) {
+      if (onlySelected) {
+        if (!state.selected.size) { note(T.pick_first, 'warning'); return; }
+        payload.model_ids = [...state.selected];
+      }
+      if (!confirm(T.confirm_probe.replace('{cap}', state.data.probe_cap))) return;
+    }
+    note('…', 'info');
+    try {
+      const res = await api('/free-scan', jsonOpts('POST', payload));
+      note(T.refreshed.replace('{n}', res.refreshed), 'success');
+      await load();
+      if (res.run_id) poll(res.run_id);
+    } catch (e) { note(T.error + ': ' + e.message, 'danger'); }
+  };
+
+  function showRun(run) {
+    const s = run.summary || {};
+    let text = run.status === 'running' ? T.run_running : (run.status === 'done' ? T.run_done : T.run_error);
+    if (run.status === 'done' && s.total !== undefined) text += ' – ' + s.ok + '/' + s.total + ' OK';
+    if (run.status === 'error' && s.error) text += ': ' + s.error;
+    note(text, run.status === 'running' ? 'info' : (run.status === 'done' ? 'success' : 'danger'));
+  }
+  function poll(runId) {
+    clearInterval(state.pollTimer);
+    const conn = state.connId;
+    state.pollTimer = setInterval(async () => {
+      if (state.connId !== conn) { clearInterval(state.pollTimer); return; }
+      try {
+        const run = await api('/free-scan/runs/' + encodeURIComponent(runId));
+        showRun(run);
+        if (run.status !== 'running') { clearInterval(state.pollTimer); await load(); }
+      } catch (e) { clearInterval(state.pollTimer); }
+    }, 2500);
+  }
+  document.getElementById('fmModal').addEventListener('hidden.bs.modal', () => clearInterval(state.pollTimer));
+})();
+</script>

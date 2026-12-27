@@ -657,6 +657,7 @@ services:
       - ./admin_ui/app.py:/app/app.py:ro
       - ./admin_ui/database.py:/app/database.py:ro
       - ./admin_ui/model_pricing.py:/app/model_pricing.py:ro
+      - ./admin_ui/endpoint_monitor.py:/app/endpoint_monitor.py:ro
       - ./scripts/index_models_metadata.py:/app/scripts/index_models_metadata.py:ro
       - ./admin_ui/harness_bridge_seed.py:/app/harness_bridge_seed.py:ro
       - ./admin_ui/templates:/app/templates:ro
