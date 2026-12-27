@@ -1951,6 +1951,14 @@ async def update_model_tags_in_cache(conn_id: str, user_id: str, model_id: str, 
     for m in models:
         if isinstance(m, dict) and m.get("id") == model_id:
             m["tags"] = list(dict.fromkeys(tags))  # deduplicate, preserve order
+            try:
+                import model_pricing
+            except ImportError:  # repository layout
+                from admin_ui import model_pricing
+            # a choice against the automatic free verdict is kept on every later refresh
+            m["free_locked"] = model_pricing.user_disagrees(m["tags"], m.get("free_info"))
+            if "free" not in m["tags"]:
+                m["free_auto"] = False
             found = True
             break
     if not found:

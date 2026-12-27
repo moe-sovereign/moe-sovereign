@@ -9,6 +9,12 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Free models are detected from the providers' price lists** (`admin_ui/model_pricing.py`, `_probe_connection`,
+  `_store_refreshed_models`): the prices in `GET /models` (OpenRouter, DeepInfra, Hugging Face router) decide with `high`
+  confidence whether a model is free or paid, without any chat call or token. A token price of 0 next to another price
+  (request, second, image) is not free. The `free` tag is added automatically on `high` confidence, a tag set by the
+  user always stays, and `/v1/models` shows `moe.pricing` and `moe.free_info`. The endpoint monitor no longer chat-probes
+  a model whose id says free but whose price list says paid. Providers without prices in their list stay unknown.
 - **OpenCode model discovery plugin** (`integrations/opencode/moe-models.js`): lists all models of `/v1/models` in the
   OpenCode model picker, one provider per connection, node or MCP server, with the reported context window and
   filters by suffix and `moe.source`. Documented in `docs/system/mcp-model-metadata.md`.

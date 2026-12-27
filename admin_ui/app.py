@@ -8773,6 +8773,7 @@ async def _probe_connection(conn: dict) -> dict:
                         "families":       [],
                         "size_gb":        None,
                         "tags":           [],
+                        "pricing":        model_pricing.extract_pricing(m),   # from the listing, no token cost
                     })
         return {"ok": r.status_code == 200, "status_code": r.status_code, "models": models}
     except Exception as exc:
@@ -8816,6 +8817,7 @@ async def user_api_refresh_connection_models(
 # background jobs so the HTTP request never blocks on slow providers.
 
 import endpoint_monitor
+import model_pricing
 
 ENDPOINT_HEALTH_INTERVAL_S = int(os.getenv("ENDPOINT_HEALTH_INTERVAL_S", "300"))
 ENDPOINT_PROBE_TIMEOUT_S = float(os.getenv("ENDPOINT_PROBE_TIMEOUT_S", "30"))
@@ -8842,11 +8844,9 @@ async def _store_refreshed_models(conn: dict, models: list) -> None:
     does that once per user.
     """
     old_cache = _safe_json(conn.get("models_cache", "[]"), [])
-    old_tags: dict[str, list] = {
-        m["id"]: m.get("tags", [])
-        for m in old_cache
-        if isinstance(m, dict) and m.get("id")
-    }
+    old_entries: dict[str, dict] = {m["id"]: m for m in old_cache if isinstance(m, dict) and m.get("id")}
+    old_tags: dict[str, list] = {mid: e.get("tags", []) for mid, e in old_entries.items()}
+    checked_at = datetime.now(timezone.utc).isoformat()
     meta_tags: dict[str, list] = {}
     try:
         for row in await db.list_all_model_metadata():
@@ -8860,6 +8860,14 @@ async def _store_refreshed_models(conn: dict, models: list) -> None:
         else:
             base = mid.split(":")[0] if ":" in mid else mid
             m["tags"] = meta_tags.get(mid) or meta_tags.get(base) or []
+        # Free verdict from the listing's prices (no chat call): tag added on high confidence, never against a
+        # manual choice; a tag this code added is withdrawn when the listing turns the model into a paid one.
+        old = old_entries.get(mid) or {}
+        info = model_pricing.classify_free(mid, m.get("pricing"), m["tags"])
+        info["checked_at"] = checked_at
+        locked = bool(old.get("free_locked"))
+        m["tags"], m["free_auto"] = model_pricing.apply_free_tag(m["tags"], info, locked, bool(old.get("free_auto")))
+        m["free_info"], m["free_locked"] = info, locked
     await db.update_connection_models_cache(conn["id"], conn["user_id"], models)
 
 

@@ -85,3 +85,31 @@ date while MoE reports neither. Whether OpenCode Desktop shows all models was no
 Free models carry `tags: ["free"]` and `moe.free: true`. The flag comes from the tags in the connection's model list, from a `:free` or `-free` model id, or from the OpenCode bridge, which only offers free models. Nothing else is guessed.
 
 Without an API key only the local inference nodes are listed (`PUBLIC_MODELS_MODE`, default `local`); an invalid key returns 401. The OpenCode plugin can show a subset with `MOE_MODEL_SOURCES=connection,mcp` (comma separated, default all).
+
+### Free models from the providers' price lists
+
+Whether a model is free is decided from data the provider already returns from `GET /models` when MoE refreshes a
+connection's model list. No chat call is made, so no tokens are spent and a paid account cannot incur cost.
+
+| Evidence | Verdict | Confidence |
+|---|---|---|
+| Listing prices: input and output are 0 and no other price (per request, second, image, cache) is above 0 | free | `high` |
+| Listing prices: any price above 0 | paid | `high` |
+| No prices in the listing, id ends with `:free` or `-free` | free | `medium` |
+| No prices, the user tagged the model `free` | free | `medium` |
+| Nothing of the above | unknown | none |
+
+A token price of 0 alone is not enough: OpenRouter lists `request: 0.1` next to token prices of 0 for some models, and
+DeepInfra prices audio and image models per second or image. Providers whose list carries no prices (for example
+Mistral, ModelScope, Cerebras, DeepSeek, NVIDIA) stay unknown unless the id or a tag says free.
+
+The result is stored per model in the connection's `models_cache` (`pricing` in USD per 1M tokens, `free_info` with
+value, confidence, source, optional `conflict` and the check time) and shown in `/v1/models` as `moe.pricing` and
+`moe.free_info`:
+
+- On `high` confidence the `free` tag is added automatically. It is withdrawn again only if MoE added it itself and the
+  price list later turns the model into a paid one.
+- A `free` tag set by the user always stays (free tiers do not appear in price lists); a contradiction is reported as
+  `conflict`. Removing or adding the tag against a `high` verdict is remembered and never overridden.
+- An id that only looks free (`:free`) but is priced as paid loses the free flag. The endpoint monitor no longer sends
+  chat probes to such a model.

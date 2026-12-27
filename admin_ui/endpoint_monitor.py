@@ -269,15 +269,21 @@ def select_free_models(models_cache: list) -> Tuple[List[str], List[str]]:
     skipped: List[str] = []
     seen = set()
     for entry in models_cache or []:
+        info = {}
         if isinstance(entry, str):
             model_id, tags = entry, []
         elif isinstance(entry, dict):
             model_id, tags = entry.get("id") or "", entry.get("tags") or []
+            info = entry.get("free_info") if isinstance(entry.get("free_info"), dict) else {}
         else:
             continue
         if not model_id or model_id in seen:
             continue
-        is_free = "free" in tags or model_id.endswith(":free")
+        tagged = "free" in tags
+        is_free = tagged or model_id.endswith(":free")
+        if is_free and not tagged and info.get("confidence") == "high" and info.get("value") is False:
+            continue    # only the id says free but the price list says paid: a chat probe could cost money.
+                        # An explicit tag is the user's decision (free tiers are not in price lists) and stays.
         if not is_free:
             continue
         seen.add(model_id)

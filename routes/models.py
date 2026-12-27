@@ -132,14 +132,16 @@ def _is_free(model_id: str, tags) -> bool:
     return "free" in {str(t).lower() for t in tags or []} or base.endswith(_FREE_ID_SUFFIXES)
 
 
-def _tag_entry(entry: dict, source: str, tags=None) -> dict:
+def _tag_entry(entry: dict, source: str, tags=None, free=None) -> dict:
     """Mark where a /v1/models entry comes from (moe.source: connection, endpoint, mcp, mode, local) and
     whether it is free, so a client can filter. Free is taken from the tags of the connection's model cache
-    or from the model id (":free" / "-free"); it is never guessed otherwise."""
+    or from the model id (":free" / "-free"); it is never guessed otherwise. ``free=False`` overrides both."""
     moe = entry.setdefault("moe", {})
     moe["source"] = source
     tag_list = [str(t) for t in (tags if tags is not None else entry.get("tags") or [])]
-    free = _is_free(entry.get("id", ""), tag_list)
+    free = _is_free(entry.get("id", ""), tag_list) if free is None else free
+    if not free:
+        tag_list = [t for t in tag_list if t.lower() != "free"]
     if free and "free" not in {t.lower() for t in tag_list}:
         tag_list.append("free")
     if tag_list:
@@ -208,6 +210,11 @@ def _connection_model_entry(conn_name: str, cm, created: int) -> Optional[dict]:
     base = raw.rsplit("@", 1)[0] if "@" in raw else raw
     if not base:
         return None
+    # Evidence from the provider's price list (see admin_ui/model_pricing.py): a high-confidence "paid" verdict beats
+    # a ":free" id. An explicit "free" tag is the user's decision (free tiers are not in price lists) and stays.
+    info = cm.get("free_info") if isinstance(cm, dict) and isinstance(cm.get("free_info"), dict) else None
+    paid = bool(info and info.get("confidence") == "high" and info.get("value") is False
+                and "free" not in {str(t).lower() for t in tags})
     disp = f"{base} [{', '.join(tags)}]" if tags else base
     entry: dict = {
         "id": f"{base}@{conn_name}", "object": "model", "owned_by": "moe-sovereign", "created": created,
@@ -218,7 +225,14 @@ def _connection_model_entry(conn_name: str, cm, created: int) -> Optional[dict]:
     if isinstance(ctx, (int, float)) and ctx > 0:
         entry["context_length"] = entry["context_window"] = int(ctx)
         entry["context_source"] = "connection"
-    return _tag_entry(entry, "connection", tags)
+    entry = _tag_entry(entry, "connection", tags, free=False if paid else None)
+    if info and info.get("value") is not None:
+        entry["moe"]["free_info"] = {k: info[k] for k in ("value", "confidence", "source", "conflict") if k in info}
+    price = cm.get("pricing") if isinstance(cm, dict) and isinstance(cm.get("pricing"), dict) else None
+    if price and (price.get("input") is not None or price.get("output") is not None):
+        entry["moe"]["pricing"] = {"input": price.get("input"), "output": price.get("output"),
+                                   "unit": "usd_per_1m_tokens"}
+    return entry
 
 
 # Per-node loaded-context cache: {node: (monotonic_ts, {model_name: num_ctx})}

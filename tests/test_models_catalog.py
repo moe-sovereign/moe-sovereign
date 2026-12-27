@@ -152,3 +152,37 @@ def test_metadata_mode_hides_private_connection_rows(monkeypatch):
     monkeypatch.setattr(m, "URL_MAP", {"N04-RTX": "http://x"})
     out = asyncio.run(m._get_public_models(1))
     assert [e["id"] for e in out] == ["llama3:8b@N04-RTX", "plain-model"]
+
+
+# ── price evidence from the provider's model list ───────────────────────────
+
+def test_paid_verdict_removes_the_free_flag_of_an_id_that_only_looks_free():
+    cm = {"id": "m:free", "tags": [], "context_window": 8192,
+          "free_info": {"value": False, "confidence": "high", "source": "listing_price", "conflict": "id says free, listing price says paid"},
+          "pricing": {"input": 0.3, "output": 1.2}}
+    entry = m._connection_model_entry("ConnA", cm, 1)
+    assert "free" not in entry.get("tags", []) and "free" not in entry["moe"]
+    assert "[free]" not in entry["display_name"]
+    assert entry["moe"]["free_info"]["value"] is False and "conflict" in entry["moe"]["free_info"]
+    assert entry["moe"]["pricing"] == {"input": 0.3, "output": 1.2, "unit": "usd_per_1m_tokens"}
+
+
+def test_a_users_explicit_free_tag_beats_the_paid_verdict():
+    cm = {"id": "m", "tags": ["free"], "free_info": {"value": False, "confidence": "high", "source": "listing_price", "conflict": "tag says free, listing price says paid"}}
+    entry = m._connection_model_entry("ConnA", cm, 1)
+    assert entry["moe"]["free"] is True and "free" in entry["tags"]
+
+
+def test_free_verdict_from_prices_is_shown_with_its_evidence():
+    cm = {"id": "m", "tags": ["free"], "free_info": {"value": True, "confidence": "high", "source": "listing_price"},
+          "pricing": {"input": 0.0, "output": 0.0}}
+    entry = m._connection_model_entry("ConnA", cm, 1)
+    assert entry["moe"]["free"] is True and entry["moe"]["free_info"] == {"value": True, "confidence": "high", "source": "listing_price"}
+    assert entry["moe"]["pricing"]["input"] == 0.0
+
+
+def test_entries_without_evidence_behave_as_before():
+    plain = m._connection_model_entry("ConnA", {"id": "m", "tags": []}, 1)
+    assert "free_info" not in plain["moe"] and "pricing" not in plain["moe"] and "free" not in plain["moe"]
+    named = m._connection_model_entry("ConnA", {"id": "m:free", "tags": []}, 1)
+    assert named["moe"]["free"] is True
