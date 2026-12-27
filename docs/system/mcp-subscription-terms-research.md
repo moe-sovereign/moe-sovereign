@@ -13,7 +13,7 @@ The optional MCP model endpoints let a request for `model@mcp-<server>` run on t
 client** of a vendor (`claude -p`, `codex exec`, `grok -p`, `agy -p`), started headless on the operator's own host and
 signed in with the operator's own login. The bridge process never reads or stores credentials; it only checks that the
 login files exist. The MCP layer around the client is the project's own wrapper, **not** a vendor MCP server. Only text
-is passed through; the client's tools are not relayed.
+and tool calls are passed through; the client's tools are relayed as text and run by the client, never by MoE.
 
 In enriched mode the gateway can add knowledge-graph and cache hits to the question and can store the finished answer
 in the local cache and knowledge base. Such records carry an origin marker (`origin=mcp:<server>`,

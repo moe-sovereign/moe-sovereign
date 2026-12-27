@@ -94,11 +94,35 @@ select a `model@mcp-<server>` model to make the call visible.
 - MCP model servers are not part of `INFERENCE_SERVERS`: no GPU health,
   warm-up, expert-template or dynamic-router use.
 
+## Client tools (function calling)
+
+Agent clients such as OpenCode build mode send tool definitions (shell, read, edit ...). The harness itself only
+answers text, so MoE bridges the tools:
+
+1. The tool definitions of the request (Chat Completions, Responses or Anthropic format) are put into the prompt as a
+   compact list together with a fixed call protocol.
+2. The model answers with `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` blocks (one per call, at most 8,
+   or 1 with `parallel_tool_calls: false`).
+3. MoE parses them and returns real tool calls (`tool_calls` / `tool_use` / `function_call`, finish reason
+   `tool_calls` / `tool_use`). The **client** runs the command on its own machine with its own credentials and sends
+   the result back; earlier calls and results are shown to the model as `<tool_call>` and `<tool_result>` blocks.
+
+Nothing is executed on the server and the bridge stays read-only. The response carries `X-MoE-MCP-Tools: bridged`
+(`ignored` only when the client sends `tool_choice: none` or no usable tool).
+
+Properties to know:
+
+- Every tool step is one call against the subscription (one premium request for Copilot) and counts towards
+  `MCP_MAX_CALLS_PER_HOUR`; an agent session of many steps uses the budget quickly.
+- An answer with a started but unusable `<tool_call>` block, or no call although `tool_choice` demands one, is retried
+  once (a second harness call, usage is summed). Unknown tool names are never turned into calls.
+- The tool list is shortened step by step (parameter texts, then descriptions) to fit about a third of the prompt limit.
+- Answers that contain tool calls are not written back to the knowledge graph.
+- Verified with Claude, Codex, Grok and Antigravity models and with OpenCode (the shell tool ran on the client).
+  Whether a model keeps to the format depends on the model; weak models may answer in plain text instead.
+
 ## Phase 1 limits
 
-- Client tool schemas are not relayed; responses carry `X-MoE-MCP-Tools:
-  ignored`. OpenCode can chat with the model but cannot let it edit files
-  through MoE.
 - Images and files are replaced by placeholders.
 - Streaming is emitted after the harness turn (keep-alives meanwhile).
 - No harness session reuse: each request is one stateless CLI turn, so long
@@ -205,6 +229,5 @@ addresses it explicitly. Three measures keep this under control:
 
 ## Planned (not implemented)
 
-- Tool relay (JSON envelope, as in the bridge's OpenAI proxy).
 - Loop prevention metadata when harness CLIs themselves have MoE Sovereign
   configured as an MCP server.

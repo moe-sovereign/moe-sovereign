@@ -97,7 +97,8 @@ def test_openai_conversation_becomes_one_prompt_with_last_turn_last():
     prompt = mcp_native.conversation_to_prompt(body, "openai")
     assert prompt.startswith(mcp_native.PROMPT_INSTRUCTION)
     assert "<system>\nS\n</system>" in prompt
-    assert "[tool call grep: {}]" in prompt and "[tool result] found" in prompt
+    assert '<tool_call>{"name": "grep", "arguments": {}}</tool_call>' in prompt
+    assert "<tool_result>\nfound\n</tool_result>" in prompt
     assert prompt.endswith("[user]\nsecond\n[image omitted]")
 
 
@@ -110,14 +111,15 @@ def test_anthropic_and_responses_conversations():
     ]}
     prompt = mcp_native.conversation_to_prompt(anthropic, "anthropic")
     assert "hidden" not in prompt
-    assert '[tool call ls: {"p": "."}]' in prompt and prompt.endswith("[tool result] a.txt")
+    assert '<tool_call>{"name": "ls", "arguments": {"p": "."}}</tool_call>' in prompt
+    assert prompt.endswith("<tool_result>\na.txt\n</tool_result>")
     responses = {"instructions": "I", "input": [
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
         {"type": "function_call", "name": "f", "arguments": "{}"},
         {"type": "function_call_output", "output": "42"},
     ]}
     prompt = mcp_native.conversation_to_prompt(responses, "responses")
-    assert "<system>\nI\n</system>" in prompt and prompt.endswith("[tool result] 42")
+    assert "<system>\nI\n</system>" in prompt and prompt.endswith("<tool_result>\n42\n</tool_result>")
     assert mcp_native.conversation_to_prompt({"input": "just text"}, "responses").endswith("[user]\njust text")
 
 
@@ -198,7 +200,7 @@ async def test_chat_route_reaches_mcp_without_native_policy_and_returns_openai_j
     assert data["choices"][0]["message"]["content"] == "Birch belongs to Project Alpha."
     assert data["usage"] == {"prompt_tokens": 40, "completion_tokens": 7, "total_tokens": 47}
     assert result.headers["x-moe-native-context"] == "raw"
-    assert result.headers["x-moe-mcp-tools"] == "ignored"
+    assert result.headers["x-moe-mcp-tools"] == "bridged"
     call = harness.calls[0]
     assert call["model"] == "claude-sonnet-5-5" and call["token"] == "bridge-token"
     assert call["prompt"].endswith("[user]\nWhich project uses Birch?")
@@ -382,3 +384,144 @@ async def test_every_call_is_paced_per_server(monkeypatch, harness):
     await native_proxy.forward_native(request(BODY), copy.deepcopy(BODY), endpoint, key(), perms, "r1", None)
     mcp_native.throttle.assert_any_call("mcp-claude-agent", stage="native_dispatch", limit=[(0.5, 4.0)],
                                         key="mcp-server:mcp-claude-agent")
+
+
+# ── client tool bridge ──────────────────────────────────────────────────────
+
+BASH_TOOL = {"type": "function", "function": {"name": "bash", "description": "Run a shell command.", "parameters": {
+    "type": "object", "required": ["command"], "properties": {"command": {"type": "string"}}}}}
+CALL = '<tool_call>{"name": "bash", "arguments": {"command": "ls /srv"}}</tool_call>'
+
+
+async def dispatch(body, api="openai"):
+    endpoint = mcp_model_registry.endpoint_for("mcp-claude-agent", "sonnet")
+    return await native_proxy.forward_native(request(body), body, endpoint, key("raw"), {}, "rid", None, api=api)
+
+
+def chat_body(**extra):
+    return {"model": MODEL, "messages": [{"role": "user", "content": "List /srv"}], "tools": [BASH_TOOL], **extra}
+
+
+@pytest.mark.asyncio
+async def test_tool_call_in_the_answer_is_returned_as_openai_tool_call(harness):
+    harness.answers.append("I will look.\n" + CALL)
+    result = await dispatch(chat_body())
+    data = json.loads(result.body)
+    choice = data["choices"][0]
+    assert choice["finish_reason"] == "tool_calls" and choice["message"]["content"] == "I will look."
+    call = choice["message"]["tool_calls"][0]
+    assert call["type"] == "function" and call["id"].startswith("call_") and call["function"]["name"] == "bash"
+    assert json.loads(call["function"]["arguments"]) == {"command": "ls /srv"}
+    assert result.headers["x-moe-mcp-tools"] == "bridged"
+    prompt = harness.calls[0]["prompt"]
+    assert "<tool_call>" in prompt and "- bash: Run a shell command." in prompt and prompt.endswith("[user]\nList /srv")
+    assert "Do not use tools" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_tool_result_turn_reaches_the_model_labelled_with_the_tool_name(harness):
+    body = chat_body(messages=[
+        {"role": "user", "content": "List /srv"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": '{"command": "ls /srv"}'}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "a.txt\nb.txt"},
+    ])
+    harness.answers.append("Two files: a.txt and b.txt.")
+    data = json.loads((await dispatch(body)).body)
+    assert data["choices"][0]["finish_reason"] == "stop"
+    assert data["choices"][0]["message"]["content"] == "Two files: a.txt and b.txt."
+    prompt = harness.calls[0]["prompt"]
+    assert '<tool_call>{"name": "bash", "arguments": {"command": "ls /srv"}}</tool_call>' in prompt
+    assert prompt.endswith('<tool_result name="bash">\na.txt\nb.txt\n</tool_result>')
+
+
+@pytest.mark.asyncio
+async def test_unusable_tool_call_is_retried_once_and_usage_is_summed(harness):
+    harness.answers.extend(['<tool_call>{"name": "bash", "arguments": {"command": ', CALL])
+    data = json.loads((await dispatch(chat_body())).body)
+    assert len(harness.calls) == 2 and "not a usable tool call" in harness.calls[1]["prompt"]
+    assert data["choices"][0]["finish_reason"] == "tool_calls"
+    assert data["usage"] == {"prompt_tokens": 80, "completion_tokens": 14, "total_tokens": 94}
+
+
+@pytest.mark.asyncio
+async def test_retry_happens_at_most_once(harness):
+    harness.answers.extend(["<tool_call>{broken", "<tool_call>{still broken"])
+    data = json.loads((await dispatch(chat_body())).body)
+    assert len(harness.calls) == 2
+    assert data["choices"][0]["finish_reason"] == "stop" and "still broken" in data["choices"][0]["message"]["content"]
+
+
+@pytest.mark.asyncio
+async def test_required_tool_choice_retries_a_plain_answer(harness):
+    harness.answers.extend(["I cannot do that.", CALL])
+    data = json.loads((await dispatch(chat_body(tool_choice="required"))).body)
+    assert len(harness.calls) == 2 and "You must call a tool" in harness.calls[0]["prompt"]
+    assert data["choices"][0]["finish_reason"] == "tool_calls"
+
+
+@pytest.mark.asyncio
+async def test_tool_choice_none_keeps_the_plain_text_path(harness):
+    data = json.loads((await dispatch(chat_body(tool_choice="none"))).body)
+    assert len(harness.calls) == 1 and "<tool_call>" not in harness.calls[0]["prompt"]
+    assert data["choices"][0]["finish_reason"] == "stop"
+
+
+@pytest.mark.asyncio
+async def test_parallel_tool_calls_false_keeps_one_call(harness):
+    harness.answers.append(CALL + CALL)
+    data = json.loads((await dispatch(chat_body(parallel_tool_calls=False))).body)
+    assert len(data["choices"][0]["message"]["tool_calls"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_tool_answers_are_not_written_back_to_the_knowledge_graph(monkeypatch, harness):
+    harness.answers.append(CALL)
+    writeback = MagicMock()
+    monkeypatch.setattr(mcp_native, "MCP_WRITEBACK_MODE", "full")
+    monkeypatch.setattr(mcp_native.NativeWriteback, "for_request", MagicMock(return_value=writeback))
+    monkeypatch.setattr(native_proxy, "enrich_native_messages", AsyncMock(side_effect=lambda b, **k: b), raising=False)
+    monkeypatch.setattr(mcp_native, "enrich_native_messages", AsyncMock(side_effect=lambda b, **k: b))
+    endpoint = mcp_model_registry.endpoint_for("mcp-claude-agent", "sonnet")
+    body = chat_body()
+    await native_proxy.forward_native(request(body), body, endpoint, key("enriched"), {}, "rid", None, api="openai")
+    writeback.store.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_and_responses_tool_calls_non_streaming(harness):
+    harness.answers.extend([CALL, CALL])
+    anthropic = {"model": MODEL, "max_tokens": 64, "messages": [{"role": "user", "content": "go"}],
+                 "tools": [{"name": "bash", "description": "Run", "input_schema": {"type": "object"}}]}
+    data = json.loads((await dispatch(anthropic, "anthropic")).body)
+    assert data["stop_reason"] == "tool_use"
+    block = data["content"][0]
+    assert block["type"] == "tool_use" and block["id"].startswith("toolu_") and block["input"] == {"command": "ls /srv"}
+    responses = {"model": MODEL, "input": "go", "tools": [{"type": "function", "name": "bash", "parameters": {}}]}
+    data = json.loads((await dispatch(responses, "responses")).body)
+    item = data["output"][0]
+    assert item["type"] == "function_call" and item["name"] == "bash" and item["call_id"].startswith("call_")
+    assert json.loads(item["arguments"]) == {"command": "ls /srv"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["openai", "anthropic", "responses"])
+async def test_tool_calls_stream_in_each_wire_format(harness, api):
+    harness.answers.append("Looking.\n" + CALL)
+    if api == "openai":
+        body = chat_body(stream=True)
+    elif api == "anthropic":
+        body = {"model": MODEL, "stream": True, "messages": [{"role": "user", "content": "go"}],
+                "tools": [{"name": "bash", "input_schema": {"type": "object"}}]}
+    else:
+        body = {"model": MODEL, "stream": True, "input": "go",
+                "tools": [{"type": "function", "name": "bash", "parameters": {}}]}
+    wire = "".join(await drain(await dispatch(body, api)))
+    assert "Looking." in wire and "ls /srv" in wire
+    if api == "openai":
+        assert '"finish_reason": "tool_calls"' in wire and '"tool_calls"' in wire and wire.rstrip().endswith("data: [DONE]")
+    elif api == "anthropic":
+        assert '"type": "tool_use"' in wire and "input_json_delta" in wire and '"stop_reason": "tool_use"' in wire
+    else:
+        assert "response.function_call_arguments.done" in wire and '"type": "function_call"' in wire
+        assert wire.rstrip().endswith("}") and "response.completed" in wire

@@ -7,6 +7,17 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased] - 2026-12-23
 
+### Added
+
+- **Client tools for MCP model endpoints** (`services/pipeline/mcp_tools.py`, `services/pipeline/mcp_native.py`):
+  agent clients such as OpenCode build mode can now use `model@mcp-<server>` models with tools. The tool definitions
+  (Chat Completions, Responses, Anthropic) go into the prompt with a fixed call protocol, `<tool_call>` blocks in the
+  answer come back as real tool calls (streaming included), and the client runs them and returns the results. Before,
+  the tools were ignored (`X-MoE-MCP-Tools: ignored`), so the model answered it had no shell access. Nothing runs on the
+  server; the bridge stays read-only. One corrective retry for unusable calls, `tool_choice` and
+  `parallel_tool_calls` honoured, tool answers are not written back to the graph. Verified with Claude, Codex,
+  Grok and Antigravity models and with OpenCode.
+
 ### Changed
 
 - **Harness bridge: prompts go over stdin** (Claude, Codex, Grok, Antigravity) instead of one command-line argument, which Linux caps at 128 KiB. `MCP_NATIVE_MAX_PROMPT_CHARS` defaults to 800000 characters (about 200000 tokens, reported as the context window of these models); Copilot and OpenCode keep the argument and the 100000 limit (`MCP_NATIVE_ARGV_MAX_PROMPT_CHARS`). `HARNESS_MCP_MAX_PROMPT` defaults to 1000000.
