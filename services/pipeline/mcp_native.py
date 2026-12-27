@@ -12,9 +12,10 @@ that contract:
 3. the answer is returned in the client's wire format, streamed as SSE when
    requested (emitted after the harness turn, with keep-alives meanwhile).
 
-Phase 1 limits (documented, not silent): client tool schemas are not relayed
-(``X-MoE-MCP-Tools: ignored``); images and files are replaced by placeholders.
-The harness always runs read-only in the bridge sandbox.
+Client tools (function calling) are bridged by ``services.pipeline.mcp_tools``: the tool definitions go
+into the prompt, tool calls in the answer are returned as real ``tool_calls`` (``X-MoE-MCP-Tools: bridged``)
+and the **client** runs them. Images and files are replaced by placeholders (documented, not silent).
+The harness always runs read-only in the bridge sandbox; nothing is executed on the server.
 """
 from __future__ import annotations
 
@@ -34,6 +35,7 @@ from services.inference import _audit_complete, _audit_create
 from services.pipeline.native_context import enrich_native_messages
 from services.pipeline.native_writeback import NativeWriteback
 from services import mcp_meta
+from services.pipeline import mcp_tools
 from services.rate_limiter import throttle
 from services.tracking import (
     _deregister_active_request, _increment_user_budget, _log_usage_to_db, _record_stage, _register_active_request,
@@ -57,7 +59,7 @@ class PromptTooLarge(Exception):
 
 # ── Conversation → prompt ────────────────────────────────────────────────────
 
-def _block_text(block) -> str:
+def _block_text(block, names=None) -> str:
     if isinstance(block, str):
         return block
     if not isinstance(block, dict):
@@ -70,19 +72,21 @@ def _block_text(block) -> str:
     if kind in ("document", "file", "input_file"):
         return "[file omitted]"
     if kind == "tool_use":
-        return f"[tool call {block.get('name', '')}: {json.dumps(block.get('input'), ensure_ascii=False)}]"
+        if names is not None and block.get("id"):
+            names[block["id"]] = block.get("name", "")
+        return mcp_tools.render_call(block.get("name", ""), block.get("input"))
     if kind == "tool_result":
-        return "[tool result] " + _content_text(block.get("content"))
+        return mcp_tools.render_result(_content_text(block.get("content")), (names or {}).get(block.get("tool_use_id"), ""))
     if kind in ("thinking", "redacted_thinking", "reasoning"):
         return ""
     return ""
 
 
-def _content_text(content) -> str:
+def _content_text(content, names=None) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return "\n".join(t for t in (_block_text(b) for b in content) if t)
+        return "\n".join(t for t in (_block_text(b, names) for b in content) if t)
     return ""
 
 
@@ -90,6 +94,7 @@ def _turns(body: dict, api: str) -> tuple[str, list[tuple[str, str]]]:
     """(system text, [(role, text)]) in conversation order."""
     system_parts: list[str] = []
     turns: list[tuple[str, str]] = []
+    names: dict[str, str] = {}      # tool call id -> tool name, to label the results
     if api == "anthropic":
         system_parts.append(_content_text(body.get("system")))
         items = body.get("messages") or []
@@ -106,20 +111,25 @@ def _turns(body: dict, api: str) -> tuple[str, list[tuple[str, str]]]:
         kind = item.get("type")
         role = item.get("role") or ""
         if kind == "function_call":
-            turns.append(("assistant", f"[tool call {item.get('name', '')}: {item.get('arguments', '')}]"))
+            if item.get("call_id"):
+                names[item["call_id"]] = item.get("name", "")
+            turns.append(("assistant", mcp_tools.render_call(item.get("name", ""), item.get("arguments", ""))))
             continue
         if kind == "function_call_output":
-            turns.append(("tool", "[tool result] " + _content_text(item.get("output"))))
+            turns.append(("tool", mcp_tools.render_result(_content_text(item.get("output")),
+                                                          names.get(item.get("call_id"), ""))))
             continue
         if role in ("system", "developer"):
             system_parts.append(_content_text(item.get("content")))
             continue
-        text = _content_text(item.get("content"))
+        text = _content_text(item.get("content"), names)
         for call in item.get("tool_calls") or []:
             fn = (call or {}).get("function") or {}
-            text += f"\n[tool call {fn.get('name', '')}: {fn.get('arguments', '')}]"
+            if (call or {}).get("id"):
+                names[call["id"]] = fn.get("name", "")
+            text += "\n" + mcp_tools.render_call(fn.get("name", ""), fn.get("arguments", ""))
         if role == "tool":
-            text = "[tool result] " + text
+            text = mcp_tools.render_result(text, names.get(item.get("tool_call_id"), ""))
         if text.strip():
             turns.append((role or "user", text.strip()))
     return "\n\n".join(p for p in system_parts if p and p.strip()), turns
@@ -133,8 +143,11 @@ def prompt_limit_chars(node: str = "") -> int:
     return MCP_NATIVE_MAX_PROMPT_CHARS
 
 
-def conversation_to_prompt(body: dict, api: str, max_chars: int = MCP_NATIVE_MAX_PROMPT_CHARS) -> str:
+def conversation_to_prompt(body: dict, api: str, max_chars: int = MCP_NATIVE_MAX_PROMPT_CHARS,
+                           tools: list | None = None, choice: tuple = ("auto", "")) -> str:
     """Flatten a client conversation into one prompt of at most ``max_chars``.
+
+    With ``tools`` the head carries the tool call protocol and the tool list instead of the plain-text rule.
 
     The last turn is always kept whole; older turns are dropped oldest-first and
     the system text is shortened before the last turn would be cut.
@@ -144,7 +157,10 @@ def conversation_to_prompt(body: dict, api: str, max_chars: int = MCP_NATIVE_MAX
         raise PromptTooLarge("conversation contains no text")
     rendered = [f"[{role}]\n{text}" for role, text in turns]
     last = rendered.pop()
-    head = PROMPT_INSTRUCTION + "\n\n"
+    if tools:
+        head = mcp_tools.INTRO + "\n\n" + mcp_tools.tools_block(tools, choice, max_chars // 3) + "\n\n"
+    else:
+        head = PROMPT_INSTRUCTION + "\n\n"
     budget = max_chars - len(head) - len(last) - 64
     if budget < 0:
         raise PromptTooLarge("the last message exceeds the prompt limit of this MCP model endpoint")
@@ -169,6 +185,17 @@ def conversation_to_prompt(body: dict, api: str, max_chars: int = MCP_NATIVE_MAX
 
 # ── Usage ────────────────────────────────────────────────────────────────────
 
+def _sum_usage(first: dict | None, second: dict | None) -> dict:
+    """Add the numeric counters of two harness usage dicts (a retried turn costs both calls)."""
+    out: dict = dict(first or {})
+    for key, value in (second or {}).items():
+        if isinstance(value, (int, float)) and isinstance(out.get(key), (int, float)):
+            out[key] += value
+        else:
+            out[key] = value
+    return out
+
+
 def normalize_usage(usage: dict, prompt: str, answer: str) -> tuple[int, int]:
     """(prompt_tokens, completion_tokens); estimated (chars/4) when the harness reports none."""
     def num(*keys) -> int:
@@ -182,18 +209,32 @@ def normalize_usage(usage: dict, prompt: str, answer: str) -> tuple[int, int]:
 
 # ── Wire formats ─────────────────────────────────────────────────────────────
 
-def build_response(api: str, request_id: str, model: str, text: str, pt: int, ct: int, meta: dict | None = None) -> dict:
+def _args_json(call: dict) -> str:
+    return json.dumps(call["arguments"], ensure_ascii=False)
+
+
+def build_response(api: str, request_id: str, model: str, text: str, pt: int, ct: int, meta: dict | None = None,
+                   calls: list | None = None) -> dict:
     now = int(time.time())
+    calls = calls or []
     if api == "anthropic":
+        content = [{"type": "text", "text": text}] if (text or not calls) else []
+        content += [{"type": "tool_use", "id": c["id"], "name": c["name"], "input": c["arguments"]} for c in calls]
         return {"id": f"msg_{request_id}", "type": "message", "role": "assistant", "model": model,
-                "content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "stop_sequence": None,
+                "content": content, "stop_reason": "tool_use" if calls else "end_turn", "stop_sequence": None,
                 "usage": {"input_tokens": pt, "output_tokens": ct}}
     if api == "responses":
+        output = [_responses_message(request_id, text)] if (text or not calls) else []
+        output += [_responses_call(request_id, i, c) for i, c in enumerate(calls)]
         return {"id": f"resp_{request_id}", "object": "response", "created_at": now, "status": "completed",
-                "model": model, "output": [_responses_message(request_id, text)],
+                "model": model, "output": output,
                 "usage": {"input_tokens": pt, "output_tokens": ct, "total_tokens": pt + ct}}
+    message: dict = {"role": "assistant", "content": text if (text or not calls) else None}
+    if calls:
+        message["tool_calls"] = [{"id": c["id"], "type": "function",
+                                  "function": {"name": c["name"], "arguments": _args_json(c)}} for c in calls]
     body = {"id": f"chatcmpl-{request_id}", "object": "chat.completion", "created": now, "model": model,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+            "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if calls else "stop"}],
             "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}}
     if meta:
         body["moe"] = meta
@@ -205,57 +246,100 @@ def _responses_message(request_id: str, text: str) -> dict:
             "content": [{"type": "output_text", "text": text, "annotations": []}]}
 
 
+def _responses_call(request_id: str, index: int, call: dict) -> dict:
+    return {"type": "function_call", "id": f"fc_{request_id}_{index}", "call_id": call["id"], "name": call["name"],
+            "arguments": _args_json(call), "status": "completed"}
+
+
 def _sse(data: dict, event: str | None = None) -> str:
     prefix = f"event: {event}\n" if event else ""
     return f"{prefix}data: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
 def stream_events(api: str, request_id: str, model: str, text: str, pt: int, ct: int,
-                  include_usage: bool, meta: dict | None = None) -> list[str]:
-    """Complete SSE event sequence for one finished answer."""
+                  include_usage: bool, meta: dict | None = None, calls: list | None = None) -> list[str]:
+    """Complete SSE event sequence for one finished answer (text and/or tool calls)."""
+    calls = calls or []
+    has_text = bool(text) or not calls
     if api == "anthropic":
         msg = build_response(api, request_id, model, "", pt, 0)
         msg["content"], msg["stop_reason"] = [], None
-        return [
-            _sse({"type": "message_start", "message": msg}, "message_start"),
-            _sse({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-                 "content_block_start"),
-            _sse({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
-                 "content_block_delta"),
-            _sse({"type": "content_block_stop", "index": 0}, "content_block_stop"),
-            _sse({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+        out = [_sse({"type": "message_start", "message": msg}, "message_start")]
+        index = 0
+        if has_text:
+            out += [
+                _sse({"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}},
+                     "content_block_start"),
+                _sse({"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}},
+                     "content_block_delta"),
+                _sse({"type": "content_block_stop", "index": index}, "content_block_stop"),
+            ]
+            index += 1
+        for call in calls:
+            out += [
+                _sse({"type": "content_block_start", "index": index,
+                      "content_block": {"type": "tool_use", "id": call["id"], "name": call["name"], "input": {}}},
+                     "content_block_start"),
+                _sse({"type": "content_block_delta", "index": index,
+                      "delta": {"type": "input_json_delta", "partial_json": _args_json(call)}},
+                     "content_block_delta"),
+                _sse({"type": "content_block_stop", "index": index}, "content_block_stop"),
+            ]
+            index += 1
+        out += [
+            _sse({"type": "message_delta",
+                  "delta": {"stop_reason": "tool_use" if calls else "end_turn", "stop_sequence": None},
                   "usage": {"output_tokens": ct}}, "message_delta"),
             _sse({"type": "message_stop"}, "message_stop"),
         ]
+        return out
     if api == "responses":
-        final = build_response(api, request_id, model, text, pt, ct)
+        final = build_response(api, request_id, model, text, pt, ct, calls=calls)
         started = {**final, "status": "in_progress", "output": [], "usage": None}
-        item = _responses_message(request_id, text)
-        empty_item = {**item, "status": "in_progress", "content": []}
-        part = item["content"][0]
-        events = [
-            ("response.created", {"response": started}),
-            ("response.in_progress", {"response": started}),
-            ("response.output_item.added", {"output_index": 0, "item": empty_item}),
-            ("response.content_part.added", {"item_id": item["id"], "output_index": 0, "content_index": 0,
-                                             "part": {**part, "text": ""}}),
-            ("response.output_text.delta", {"item_id": item["id"], "output_index": 0, "content_index": 0,
-                                            "delta": text}),
-            ("response.output_text.done", {"item_id": item["id"], "output_index": 0, "content_index": 0,
-                                           "text": text}),
-            ("response.content_part.done", {"item_id": item["id"], "output_index": 0, "content_index": 0,
-                                            "part": part}),
-            ("response.output_item.done", {"output_index": 0, "item": item}),
-            ("response.completed", {"response": final}),
-        ]
+        events = [("response.created", {"response": started}), ("response.in_progress", {"response": started})]
+        index = 0
+        if has_text:
+            item = _responses_message(request_id, text)
+            empty_item = {**item, "status": "in_progress", "content": []}
+            part = item["content"][0]
+            events += [
+                ("response.output_item.added", {"output_index": index, "item": empty_item}),
+                ("response.content_part.added", {"item_id": item["id"], "output_index": index, "content_index": 0,
+                                                 "part": {**part, "text": ""}}),
+                ("response.output_text.delta", {"item_id": item["id"], "output_index": index, "content_index": 0,
+                                                "delta": text}),
+                ("response.output_text.done", {"item_id": item["id"], "output_index": index, "content_index": 0,
+                                               "text": text}),
+                ("response.content_part.done", {"item_id": item["id"], "output_index": index, "content_index": 0,
+                                                "part": part}),
+                ("response.output_item.done", {"output_index": index, "item": item}),
+            ]
+            index += 1
+        for i, call in enumerate(calls):
+            item = _responses_call(request_id, i, call)
+            events += [
+                ("response.output_item.added", {"output_index": index,
+                                                "item": {**item, "arguments": "", "status": "in_progress"}}),
+                ("response.function_call_arguments.delta", {"item_id": item["id"], "output_index": index,
+                                                            "delta": item["arguments"]}),
+                ("response.function_call_arguments.done", {"item_id": item["id"], "output_index": index,
+                                                           "arguments": item["arguments"]}),
+                ("response.output_item.done", {"output_index": index, "item": item}),
+            ]
+            index += 1
+        events.append(("response.completed", {"response": final}))
         return [_sse({"type": kind, "sequence_number": i, **payload}, kind) for i, (kind, payload) in enumerate(events)]
     base = {"id": f"chatcmpl-{request_id}", "object": "chat.completion.chunk", "created": int(time.time()),
             "model": model}
-    out = [
-        _sse({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]}),
-        _sse({**base, "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}]}),
-        _sse({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
-    ]
+    out = [_sse({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})]
+    if has_text:
+        out.append(_sse({**base, "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}]}))
+    for i, call in enumerate(calls):
+        head = {"index": i, "id": call["id"], "type": "function", "function": {"name": call["name"], "arguments": ""}}
+        out.append(_sse({**base, "choices": [{"index": 0, "delta": {"tool_calls": [head]}, "finish_reason": None}]}))
+        args = {"index": i, "function": {"arguments": _args_json(call)}}
+        out.append(_sse({**base, "choices": [{"index": 0, "delta": {"tool_calls": [args]}, "finish_reason": None}]}))
+    out.append(_sse({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if calls else "stop"}]}))
     if include_usage:
         out.append(_sse({**base, "choices": [], "usage": {"prompt_tokens": pt, "completion_tokens": ct,
                                                           "total_tokens": pt + ct}, **({"moe": meta} if meta else {})}))
@@ -350,8 +434,10 @@ async def forward_mcp(request, body: dict, endpoint: dict, user_ctx: dict, permi
         await _record_stage(request_id, "tool_entry", "started", "native_enriched")
         body = await enrich_native_messages(body, model=endpoint["model"], user_id=user_id,
                                             permissions=permissions, api=api, trace_id=request_id)
+    tools, choice = mcp_tools.bridged_tools(body, api)
+    max_calls = 1 if body.get("parallel_tool_calls") is False else mcp_tools.MAX_CALLS
     try:
-        prompt = conversation_to_prompt(body, api, prompt_limit_chars(endpoint["node"]))
+        prompt = conversation_to_prompt(body, api, prompt_limit_chars(endpoint["node"]), tools, choice)
     except PromptTooLarge as exc:
         return JSONResponse(error_body(api, request_id, "prompt_too_large", str(exc)), status_code=413)
 
@@ -374,20 +460,36 @@ async def forward_mcp(request, body: dict, endpoint: dict, user_ctx: dict, permi
         await _record_stage(request_id, "tool_model_call", "started", endpoint["model"])
     headers = {"X-MoE-Native-Context": mode, "X-MoE-Backend": "mcp"}
     if body.get("tools"):
-        headers["X-MoE-MCP-Tools"] = "ignored"
-    outcome: dict = {"status": "error", "text": "", "pt": 0, "ct": 0, "meta": {}}
+        headers["X-MoE-MCP-Tools"] = "bridged" if tools else "ignored"
+    outcome: dict = {"status": "error", "text": "", "calls": [], "pt": 0, "ct": 0, "meta": {}}
     # Known before the call: the subscription quota seen last and the hourly pace limit (streams cannot add headers later).
     headers.update(mcp_meta.header_values({}, await mcp_meta.stored_quota(endpoint["node"])))
 
-    async def call() -> dict:
+    async def ask_once(text: str) -> dict:
         return await ask_limited(endpoint["node"], endpoint["url"], endpoint.get("token") or "",
-                                 model=endpoint["model"], prompt=prompt, timeout=timeout,
+                                 model=endpoint["model"], prompt=text, timeout=timeout,
                                  cfg=endpoint.get("mcp") or {})
+
+    async def call() -> dict:
+        result = await ask_once(prompt)
+        if not tools:
+            return result
+        parsed = mcp_tools.parse_calls(result["result"], tools, api, max_calls)
+        if parsed.malformed or (choice[0] in ("any", "tool") and not parsed.calls):
+            # One corrective retry, never more: every attempt is a call against the subscription.
+            retry = (prompt + "\n\n[assistant]\n" + result["result"][:2000] +
+                     "\n\n[user]\nThat reply was not a usable tool call. Reply again using only "
+                     "<tool_call>{...}</tool_call> blocks with a tool name from the list above and valid JSON arguments.")
+            again = await ask_once(retry)
+            again["usage"] = _sum_usage(result.get("usage"), again.get("usage"))
+            result, parsed = again, mcp_tools.parse_calls(again["result"], tools, api, max_calls)
+        result["_parsed"] = parsed
+        return result
 
     async def account() -> None:
         if mode == "enriched":
             await _record_stage(request_id, "tool_model_call", "done")
-        if writeback and outcome["status"] == "ok":
+        if writeback and outcome["status"] == "ok" and not outcome["calls"]:
             writeback.feed_response(build_response(api, request_id, public_model, outcome["text"], 0, 0))
             # source_model names the server, so the graph edges and cache entries stay traceable and excludable.
             writeback.store(chat_id=request_id, model=f"{endpoint['model']}@{endpoint['node']}",
@@ -406,7 +508,9 @@ async def forward_mcp(request, body: dict, endpoint: dict, user_ctx: dict, permi
             await _increment_user_budget(user_id, pt + ct, prompt_tokens=pt, completion_tokens=ct)
 
     def settle(result: dict) -> None:
-        outcome["text"] = result["result"]
+        parsed = result.get("_parsed")
+        outcome["text"] = parsed.text if parsed else result["result"]
+        outcome["calls"] = parsed.calls if parsed else []
         outcome["pt"], outcome["ct"] = normalize_usage(result.get("usage") or {}, prompt, result["result"])
         outcome["meta"] = mcp_meta.clean_meta(result.get("meta"))
         outcome["status"] = "ok"
@@ -426,7 +530,7 @@ async def forward_mcp(request, body: dict, endpoint: dict, user_ctx: dict, permi
             await asyncio.shield(account())
         headers.update(mcp_meta.header_values(outcome["meta"]))
         return JSONResponse(build_response(api, request_id, public_model, outcome["text"], outcome["pt"],
-                                           outcome["ct"], outcome["meta"]), headers=headers)
+                                           outcome["ct"], outcome["meta"], outcome["calls"]), headers=headers)
 
     include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
 
@@ -445,7 +549,7 @@ async def forward_mcp(request, body: dict, endpoint: dict, user_ctx: dict, permi
                 yield _stream_error(api, request_id, code, message)
                 return
             for event in stream_events(api, request_id, public_model, outcome["text"], outcome["pt"],
-                                       outcome["ct"], include_usage, outcome["meta"]):
+                                       outcome["ct"], include_usage, outcome["meta"], outcome["calls"]):
                 yield event
         except asyncio.CancelledError:
             outcome["status"] = "cancelled"
