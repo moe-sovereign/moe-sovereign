@@ -9,6 +9,9 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **OpenCode model discovery plugin** (`integrations/opencode/moe-models.js`): lists all models of `/v1/models` in the
+  OpenCode model picker, one provider per connection, node or MCP server, with the reported context window and
+  filters by suffix and `moe.source`. Documented in `docs/system/mcp-model-metadata.md`.
 - **Client tools for MCP model endpoints** (`services/pipeline/mcp_tools.py`, `services/pipeline/mcp_native.py`):
   agent clients such as OpenCode build mode can now use `model@mcp-<server>` models with tools. The tool definitions
   (Chat Completions, Responses, Anthropic) go into the prompt with a fixed call protocol, `<tool_call>` blocks in the

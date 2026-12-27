@@ -56,3 +56,16 @@ answer of an MoE model. Register it in `~/.config/opencode/tui.jsonc`:
 Copy the file next to that config. `MOE_META_TOAST=0` turns the notice off. The model discovery plugin that registers
 the MoE models should use `context_length` as the model's context limit and a small fallback (for example 32768) when it
 is missing, so that OpenCode compacts before the real limit is reached.
+
+### Model discovery plugin
+
+`integrations/opencode/moe-models.js` is an OpenCode plugin that lists all models of `/v1/models` in the model
+picker. Copy it to `~/.config/opencode/plugins/` and set `"options": { "discoverModels": true }` on the MoE provider
+in `opencode.json`. It groups the models by the `@suffix` of their id into one provider per connection, node or MCP
+server, takes the context window from the entry (default 262144 without a value, `MOE_DEFAULT_CTX` overrides it) and
+reads the API key from the provider headers, `options.apiKey` or `auth.json`.
+
+Filters per start (comma separated): `MOE_MODELS_INCLUDE` and `MOE_MODELS_EXCLUDE` by suffix, `MOE_MODEL_SOURCES` by
+`moe.source` (`connection`, `endpoint`, `mcp`, `mode`, `local`), for example `MOE_MODEL_SOURCES=connection` to see
+only the own connections. OpenCode requires `time.released`, so every model gets its own family (the id) and a fixed
+date while MoE reports neither. Whether OpenCode Desktop shows all models was not checked; the CLI does.
