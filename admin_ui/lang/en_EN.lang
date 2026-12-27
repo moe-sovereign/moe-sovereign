@@ -1587,5 +1587,9 @@
   "fm.error": "Error",
   "fm.footer": "\"Automatic\" lets MoE decide the flag from the evidence again.",
   "fm.btn.open": "Free models",
-  "em.btn.free_scan": "Free detection"
+  "em.btn.free_scan": "Free detection",
+  "ui.free_only": "Free only",
+  "ui.free_only_hint": "This key may only use models flagged free and local inference hosts; paid models are refused.",
+  "models.rotor.same": "Rotor: {model} (same model across providers)",
+  "models.rotor.diverse": "Rotor (all free models, all providers)"
 }

@@ -89,6 +89,7 @@ async def _db_fallback_key_lookup(key_hash: str) -> Optional[dict]:
             "native_context_mode": row.get("native_context_mode") or "",
             "dynamic_routing":  "1" if row.get("dynamic_routing") else "0",
             "local_only_routing": "1" if row.get("local_only_routing") else "0",
+            "free_only": "1" if row.get("free_only") else "0",
         }
     except Exception as e:
         logger.warning("DB fallback auth error: %s", e)

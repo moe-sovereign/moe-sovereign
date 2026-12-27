@@ -176,6 +176,15 @@ async def _ollama_internal_stream(
         yield f"data: {json.dumps({'error': 'template_not_authorized'})}\n\n"
         return
 
+    from services import free_policy as _free_policy
+    if _free_policy.resolve_free_only(user_perms, user_ctx):
+        from config import URL_MAP as _URL_MAP
+        _free_bad = _free_policy.template_violations(
+            matched_tmpl or {}, _free_policy.connections_of(user_ctx), _URL_MAP, _free_policy.is_local_url)
+        if _free_bad:
+            yield f"data: {json.dumps({'error': _free_policy.ERR_CODE, 'message': _free_policy.denied_message(_free_bad)})}\n\n"
+            return
+
     _user_tmpls_json = user_ctx.get("user_templates_json", "{}")
     _user_conns_json = user_ctx.get("user_connections_json", "{}")
     user_experts  = _resolve_user_experts(

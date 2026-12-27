@@ -1777,6 +1777,14 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
     _req_at = _req_raw.rindex("@") if "@" in _req_raw else -1
     _req_model_base = _req_raw[:_req_at] if _req_at >= 0 else _req_raw
     _req_node_hint  = _req_raw[_req_at + 1:] if _req_at >= 0 else None
+    from services import free_policy as _free_policy
+    _free_only = _free_policy.resolve_free_only(user_perms, user_ctx)
+    # Rotor: "moe-rotor" / "<model>@rotor" spread every request over the free models of all connections.
+    from services.pipeline import rotor as _rotor
+    _rotor_req = _rotor.parse_request(_req_raw)
+    if _rotor_req is not None:
+        return await _rotor.dispatch(raw_request, await raw_request.json(), user_ctx, user_perms,
+                                     chat_id, session_id, *_rotor_req)
     _all_tmpls = _read_expert_templates()
     _matched_tmpl = next((t for t in _all_tmpls if t.get("name") == request.model), None)
     _tmpl_override: Optional[str] = _matched_tmpl["id"] if _matched_tmpl else None
@@ -1893,6 +1901,13 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
         _native_endpoint = await resolve_native_floating(
             _req_model_base, _req_node_hint, user_ctx, user_perms, user_id=user_id
         )
+        if _free_only and _native_endpoint and not _free_policy.endpoint_is_free(
+                _native_endpoint["model"], _native_endpoint["node"], _free_policy.connections_of(user_ctx),
+                URL_MAP, _free_policy.is_local_url):
+            return JSONResponse(status_code=403, content={"error": {
+                "message": _free_policy.denied_message(f"{_native_endpoint['model']}@{_native_endpoint['node']}"),
+                "type": "permission_error", "code": _free_policy.ERR_CODE,
+            }})
         # MCP model endpoints only exist on the native proxy path (no legacy passthrough).
         if user_ctx.get("native_context_mode") in ("raw", "enriched") or (
                 _native_endpoint and _native_endpoint.get("api_type") == "mcp"):
@@ -2008,6 +2023,8 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                     )
                 except Exception:
                     _user_conns_for_router = {}
+                if _free_only:
+                    _user_conns_for_router = _free_policy.filter_connections_free(_user_conns_for_router)
             # ─────────────────────────────────────────────────────────────────────
 
             # Computed once and reused for both RouteLLM (inside
@@ -2024,6 +2041,7 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                 user_connections=_user_conns_for_router,
                 global_only=_perm_global_only,
                 user_conns_only=_perm_user_conns_only,
+                free_only=_free_only,
                 deliberation_activation=_auto_deliberation_activation,
                 query_embedding=_query_embedding or None,
             )
@@ -2098,6 +2116,17 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
             "type": "invalid_template",
             "code": "deliberation_policy_invalid",
         }})
+    if _free_only and not _is_moe_auto:
+        from services.routing import _resolve_template_selection as _free_sel
+        _free_tmpl = _free_sel(user_ctx.get("permissions_json", ""), override_tmpl_id=_tmpl_override,
+                               user_templates_json=_user_tmpls_json).get("template") or {}
+        _free_bad = _free_policy.template_violations(_free_tmpl, _free_policy.connections_of(user_ctx),
+                                                     URL_MAP, _free_policy.is_local_url)
+        if _free_bad:
+            return JSONResponse(status_code=403, content={"error": {
+                "message": _free_policy.denied_message(_free_bad),
+                "type": "permission_error", "code": _free_policy.ERR_CODE,
+            }})
     # Ghost-template detection: template in permissions but absent from DB and not user-owned
     if _tmpl_override and not user_experts and not user_perms.get("expert_template") == []:
         _ghost_check = next((t for t in _all_tmpls if t.get("id") == _tmpl_override), None)

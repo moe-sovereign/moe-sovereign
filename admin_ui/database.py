@@ -342,6 +342,8 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS conversation_log_retention_days INTEG
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS dynamic_routing    BOOLEAN NOT NULL DEFAULT FALSE;
 -- Local-only compliance flag on API keys (restrict dynamic router to local endpoints)
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS local_only_routing BOOLEAN NOT NULL DEFAULT FALSE;
+-- free_only: the key may only use models flagged free (see services/free_policy.py)
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS free_only BOOLEAN NOT NULL DEFAULT FALSE;
 -- Per-key Ollama num_ctx override for native model calls (0 = use model default)
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS native_num_ctx INTEGER NOT NULL DEFAULT 0;
 -- NULL retains the historical adapter behavior for existing keys.
@@ -1185,7 +1187,7 @@ async def create_api_key(user_id: str, label: str = "") -> tuple[str, dict]:
     key_dict = {"id": kid, "user_id": user_id, "key_prefix": key_prefix,
                 "label": label, "is_active": True, "created_at": now,
                 "last_used_at": None, "expires_at": None, "cc_profile_id": None,
-                "dynamic_routing": False, "local_only_routing": False, "native_num_ctx": 0, "native_context_mode": "raw"}
+                "dynamic_routing": False, "local_only_routing": False, "free_only": False, "native_num_ctx": 0, "native_context_mode": "raw"}
     return raw, key_dict
 
 
@@ -1195,7 +1197,7 @@ async def list_api_keys(user_id: str) -> list[dict]:
         async with conn.cursor() as cur:
             await cur.execute(
                 "SELECT id,user_id,key_prefix,label,is_active,is_archived,created_at,last_used_at,expires_at,"
-                "cc_profile_id,dynamic_routing,local_only_routing,native_num_ctx,native_context_mode "
+                "cc_profile_id,dynamic_routing,local_only_routing,free_only,native_num_ctx,native_context_mode "
                 "FROM api_keys WHERE user_id=%s AND is_archived=FALSE ORDER BY created_at DESC",
                 (user_id,),
             )
@@ -1251,7 +1253,7 @@ async def get_active_key_hashes(user_id: str) -> list[dict]:
     async with _get_pool().connection() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
-                "SELECT id, key_hash, cc_profile_id, dynamic_routing, local_only_routing, native_num_ctx, native_context_mode "
+                "SELECT id, key_hash, cc_profile_id, dynamic_routing, local_only_routing, free_only, native_num_ctx, native_context_mode "
                 "FROM api_keys WHERE user_id=%s AND is_active=TRUE",
                 (user_id,),
             )
@@ -1321,6 +1323,20 @@ async def set_api_key_dynamic_routing(key_id: str, user_id: str, enabled: bool) 
         async with conn.cursor() as cur:
             await cur.execute(
                 "UPDATE api_keys SET dynamic_routing=%s WHERE id=%s AND user_id=%s",
+                (enabled, key_id, user_id),
+            )
+            ok = cur.rowcount > 0
+    if ok:
+        await sync_user_to_redis(user_id)
+    return ok
+
+
+async def set_api_key_free_only(key_id: str, user_id: str, enabled: bool) -> bool:
+    """Restrict an API key to models flagged free (services/free_policy.py)."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "UPDATE api_keys SET free_only=%s WHERE id=%s AND user_id=%s",
                 (enabled, key_id, user_id),
             )
             ok = cur.rowcount > 0
@@ -2257,6 +2273,7 @@ async def sync_user_to_redis(user_id: str) -> None:
                     "key_cc_profile_id":      rec.get("cc_profile_id") or "",
                     "dynamic_routing":        "1" if rec.get("dynamic_routing") else "0",
                     "local_only_routing":     "1" if rec.get("local_only_routing") else "0",
+                    "free_only":              "1" if rec.get("free_only") else "0",
                     "native_context_mode":    rec.get("native_context_mode") or "",
                     "native_num_ctx":         str(rec.get("native_num_ctx") or 0),
                 })

@@ -28,7 +28,9 @@ from config import (
 )
 from services import mcp_meta, mcp_model_registry
 from services.auth import _extract_api_key, _validate_api_key
-from services.pipeline.native_proxy import mcp_connections_allowed
+from services import free_policy
+from services.pipeline import rotor
+from services.pipeline.native_proxy import egress_allowed, mcp_connections_allowed
 from services.routing import _resolve_template_selection
 from services.templates import _read_expert_templates
 
@@ -152,6 +154,44 @@ def _tag_entry(entry: dict, source: str, tags=None, free=None) -> dict:
             if entry.get(key) and not _FREE_BADGE.search(entry[key]):
                 entry[key] = f"{entry[key]} [free]"
     return entry
+
+
+def _rotor_entry(model_id: str, created: int, mode: str, description: str, providers: list, models: int) -> dict:
+    entry = {"id": model_id, "object": "model", "owned_by": "moe-sovereign", "created": created,
+             "description": description, "display_name": _model_display_name(model_id, description)}
+    _tag_entry(entry, "rotor", ["free"])
+    entry["moe"].update({"rotor": mode, "providers": providers, "models": models})
+    return entry
+
+
+def _rotor_entries(user_ctx: dict, perms: dict, created: int) -> list:
+    """``moe-rotor`` and ``<model>@rotor`` for every model at least two connections offer free."""
+    from services.sovereignty import resolve_local_only
+    local_only = resolve_local_only(perms, user_ctx)
+    pool = rotor.build_pool(user_ctx, egress_ok=lambda ep: egress_allowed(ep, local_only))
+    if not pool:
+        return []
+    providers = sorted({c.conn for c in pool})
+    out = [_rotor_entry(rotor.ROTOR_MODEL, created, "diverse",
+                        "Spreads each request over all free models of all your connections",
+                        providers, len(pool))]
+    for rep, conns in rotor.groups(pool):
+        members = rotor.same_model_pool(pool, rep)
+        out.append(_rotor_entry(f"{rep}@{rotor.ROTOR_NODE}", created, "same",
+                                f"{rep}: spreads requests over {len(conns)} providers that offer it free",
+                                sorted({c.conn for c in members}), len(members)))
+    return out
+
+
+def _free_only_filter(entries: list, user_ctx: dict, is_local) -> list:
+    """Entries a ``free_only`` key may call: ``model@node`` rules of services/free_policy.py."""
+    conns = free_policy.connections_of(user_ctx)
+    out = []
+    for entry in entries:
+        model, sep, node = entry["id"].rpartition("@")
+        if sep and free_policy.endpoint_is_free(model, node, conns, URL_MAP, is_local):
+            out.append(entry)
+    return out
 
 
 def _public_models_mode() -> str:
@@ -560,6 +600,25 @@ async def _get_model(model_id: str, raw_request: Request):
             "code": "model_not_authorized",
         }})
 
+    # Rotor: moe-rotor and <model>@rotor.
+    if rotor.parse_request(model_id) is not None:
+        _perms_r = json.loads(user_ctx.get("permissions_json", "{}") or "{}")
+        for _re in _rotor_entries(user_ctx, _perms_r, _created):
+            if _re["id"] == model_id:
+                return _re
+        _mode_r, _base_r = rotor.parse_request(model_id)
+        if _mode_r == "same":     # any spelling of a model at least one connection offers free
+            from services.sovereignty import resolve_local_only as _rlo
+            _lo = _rlo(_perms_r, user_ctx)
+            _pool_r = rotor.build_pool(user_ctx, egress_ok=lambda ep: egress_allowed(ep, _lo))
+            _members = rotor.same_model_pool(_pool_r, _base_r)
+            if _members:
+                return _rotor_entry(model_id, _created, "same", f"{_base_r}: spreads requests over free providers",
+                                    sorted({c.conn for c in _members}), len(_members))
+        return JSONResponse(status_code=404, content={"error": {
+            "message": f"Model '{model_id}' not found: no free model matches", "type": "invalid_request_error",
+            "code": "model_not_found"}})
+
     # Check MODES (built-in moe-* template IDs).
     for cfg in MODES.values():
         if cfg["model_id"] == model_id:
@@ -834,7 +893,26 @@ async def _list_models(raw_request: Request):
         for _e in _lst:
             _tag_entry(_e, _src)
 
+    if free_policy.resolve_free_only(user_perms, user_ctx):
+        _local_memo: dict = {}
+
+        def _is_local(url: str) -> bool:
+            if url not in _local_memo:
+                _local_memo[url] = free_policy.is_local_url(url)
+            return _local_memo[url]
+
+        native_models = _free_only_filter(native_models, user_ctx, _is_local)
+        conn_models = _free_only_filter(conn_models, user_ctx, _is_local)
+        _conns_f = free_policy.connections_of(user_ctx)
+        _bad = {t.get("name") or t.get("id") for t in _read_expert_templates()
+                if free_policy.template_violations(t, _conns_f, URL_MAP, _is_local)}
+        _bad |= {cfg.get("name", uid) for uid, cfg in _user_tmpls_m.items()
+                 if free_policy.template_violations(cfg, _conns_f, URL_MAP, _is_local)}
+        main_models = [e for e in main_models if e["id"] not in _bad]
+        user_tmpl_models = [e for e in user_tmpl_models if e["id"] not in _bad]
+
+    rotor_models = _rotor_entries(user_ctx, user_perms, _model_created)
     return {
         "object": "list",
-        "data": main_models + user_tmpl_models + claude_models + native_models + conn_models,
+        "data": main_models + rotor_models + user_tmpl_models + claude_models + native_models + conn_models,
     }

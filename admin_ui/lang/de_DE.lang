@@ -1586,5 +1586,9 @@
   "fm.error": "Fehler",
   "fm.footer": "„Automatisch“ lässt MoE die Markierung wieder aus den Belegen bestimmen.",
   "fm.btn.open": "Free-Modelle",
-  "em.btn.free_scan": "Free-Erkennung"
+  "em.btn.free_scan": "Free-Erkennung",
+  "ui.free_only": "Nur kostenlos",
+  "ui.free_only_hint": "Dieser Key darf nur als kostenlos markierte Modelle und lokale Inference-Hosts nutzen; kostenpflichtige Modelle werden abgelehnt.",
+  "models.rotor.same": "Rotor: {model} (gleiches Modell bei allen Anbietern)",
+  "models.rotor.diverse": "Rotor (alle freien Modelle, alle Anbieter)"
 }

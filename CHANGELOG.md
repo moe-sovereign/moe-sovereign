@@ -9,6 +9,10 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Rotor** (`moe-rotor`, `<model>@rotor`): one model id for a whole session that spreads every request over the free models of all your connections, with failover and per-cause cooldowns. `<model>@rotor` restricts it to the same model at different providers, recognised by architecture and size first, then by name and context window (`services/model_identity.py`). See `docs/system/rotor-and-free-only.md`.
+- **Free-only API keys** (`api_keys.free_only`, switch in the portal): the key may use only models flagged free and private-network hosts. Enforced for direct `model@connection` calls on all APIs, fixed templates, the dynamic router and the model list; `FREE_ONLY_COMPLIANCE=true` applies it to every key.
+- Failed upstream calls of native requests now pass `Retry-After` through.
+
 - **Free-model list per connection** in the user portal and in MoE Admin: view the evidence, refresh the price list, run an optional chat probe (only for connections declared `free_account`), and mark models free / not free / automatic. New per-connection `billing_mode`; chat probes are refused on the server for every other mode. Probe results are evidence next to the price list and survive list refreshes.
 
 - **Free models are detected from the providers' price lists** (`admin_ui/model_pricing.py`, `_probe_connection`,

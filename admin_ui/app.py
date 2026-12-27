@@ -7297,6 +7297,20 @@ async def user_update_key_dynamic_routing(
     return {"ok": True}
 
 
+@app.patch("/user/api/keys/{key_id}/free-only")
+async def user_update_key_free_only(
+    key_id:  str,
+    request: Request,
+    user_id: str = Depends(require_user_login),
+):
+    """Restrict this API key to models flagged free: no paid model can be reached with it."""
+    body = await request.json()
+    ok = await db.set_api_key_free_only(key_id, user_id, bool(body.get("enabled", False)))
+    if not ok:
+        raise HTTPException(status_code=404, detail="Key not found")
+    return {"ok": True}
+
+
 @app.patch("/user/api/keys/{key_id}/local-only-routing")
 async def user_update_key_local_only_routing(
     key_id:  str,

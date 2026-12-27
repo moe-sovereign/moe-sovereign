@@ -1443,6 +1443,7 @@ const CSRF_TOKEN = "{{ csrf_token }}";
                 <th>{{ t(request, 'portal.native_context') }}</th>
                 <th title="KI-gestützte dynamische Experten-Auswahl">Dyn. Routing</th>
                 <th title="Nur lokale Inference-Endpoints verwenden (kein Cloud-API-Zugriff)">Local Only</th>
+                <th title="{{ t(request, 'ui.free_only_hint') }}">{{ t(request, 'ui.free_only') }}</th>
                 <th>{{ t(request, 'portal.col_created') }}</th>
                 <th>{{ t(request, 'lbl.last_used') }}</th>
                 <th>Status</th>
@@ -1502,6 +1503,15 @@ const CSRF_TOKEN = "{{ csrf_token }}";
                            id="local-only-{{ k.id }}" aria-label="{{ t(request, 'ui.local_only') }} · {{ k.key_prefix }}"
                            {% if k.local_only_routing %}checked{% endif %}
                            onchange="saveKeyLocalOnlyRouting('{{ k.id }}', this.checked)">
+                  </div>
+                </td>
+                <td>
+                  <div class="form-check form-switch d-flex justify-content-center mb-0"
+                       title="{{ t(request, 'ui.free_only_hint') }}">
+                    <input class="form-check-input" type="checkbox" role="switch"
+                           id="free-only-{{ k.id }}" aria-label="{{ t(request, 'ui.free_only') }} · {{ k.key_prefix }}"
+                           {% if k.free_only %}checked{% endif %}
+                           onchange="saveKeyFreeOnly('{{ k.id }}', this.checked)">
                   </div>
                 </td>
                 <td><small class="text-muted">{{ k.created_at[:10] }}</small></td>
@@ -1602,6 +1612,20 @@ const CSRF_TOKEN = "{{ csrf_token }}";
           const d = await r.json().catch(() => ({}));
           alert(d.detail || 'Fehler beim Speichern');
           const cb = document.getElementById(`dyn-routing-${keyId}`);
+          if (cb) cb.checked = !enabled;
+        }
+      }
+
+      async function saveKeyFreeOnly(keyId, enabled) {
+        const r = await fetch(`/user/api/keys/${keyId}/free-only`, {
+          method: 'PATCH',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({enabled})
+        });
+        if (!r.ok) {
+          const d = await r.json().catch(() => ({}));
+          alert(d.detail || 'Error');
+          const cb = document.getElementById(`free-only-${keyId}`);
           if (cb) cb.checked = !enabled;
         }
       }
