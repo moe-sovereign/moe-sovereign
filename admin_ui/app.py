@@ -476,6 +476,7 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(_system_backup_loop())
     # Periodic health checks for user API connections (endpoint monitoring)
     asyncio.create_task(_endpoint_health_poll_loop())
+    asyncio.create_task(_free_models_scan_loop())
     yield
 
 async def _daily_conversation_log_cleanup_loop() -> None:
@@ -8884,7 +8885,10 @@ async def _store_refreshed_models(conn: dict, models: list) -> None:
         info = model_pricing.classify_free(mid, m.get("pricing"), m["tags"], m.get("probe"), free_account)
         info["checked_at"] = checked_at
         locked = bool(old.get("free_locked"))
-        m["tags"], m["free_auto"] = model_pricing.apply_free_tag(m["tags"], info, locked, bool(old.get("free_auto")))
+        manual = bool(old.get("free_manual"))
+        m["tags"], m["free_auto"] = model_pricing.apply_free_tag(m["tags"], info, locked, bool(old.get("free_auto")), manual)
+        if manual:
+            m["free_manual"] = True
         m["free_info"], m["free_locked"] = info, locked
     await db.update_connection_models_cache(conn["id"], conn["user_id"], models)
 
@@ -9087,6 +9091,161 @@ async def _fm_list(conn: dict) -> dict:
     }
 
 
+FREE_MODELS_SCAN_INTERVAL_S = int(os.environ.get("FREE_MODELS_SCAN_INTERVAL_S", "86400"))   # 0 disables
+FREE_MODELS_SCAN_DELAY_S = int(os.environ.get("FREE_MODELS_SCAN_DELAY_S", "900"))
+FREE_RECHECK_DAYS = int(os.environ.get("FREE_RECHECK_DAYS", "7"))
+AVAILABILITY_CHECK_CAP = int(os.environ.get("AVAILABILITY_CHECK_CAP", "600"))
+_free_scan_all_lock = asyncio.Lock()
+
+
+def _probe_targets(cache: list, wanted=None, recheck_days: Optional[int] = None) -> list:
+    """Models to send a chat probe to, at most FREE_SCAN_PROBE_CAP.
+
+    ``wanted`` limits to the chosen ids. A scheduled run (``recheck_days``) takes models never probed, then the ones
+    whose last conclusive probe is older than that, and always re-checks the free-flagged ones.
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=recheck_days)).isoformat() if recheck_days else None
+    ranked = []
+    for m in cache:
+        if not isinstance(m, dict) or not m.get("id") or not endpoint_monitor.is_chat_model(m["id"]):
+            continue
+        if isinstance(wanted, list) and m["id"] not in wanted:
+            continue
+        info = m.get("free_info") or {}
+        if not wanted and info.get("source") == "listing_price" and info.get("value") is True:
+            continue        # the price list already proves it, no call needed
+        probe = m.get("probe") or {}
+        if cutoff is not None and not wanted:
+            fresh_enough = probe.get("checked_at", "") >= cutoff
+            if fresh_enough and "free" not in (m.get("tags") or []):
+                continue
+        ranked.append((bool(probe), probe.get("checked_at", ""), m["id"]))
+    if cutoff is not None:
+        ranked.sort()
+    return [r[2] for r in ranked][:FREE_SCAN_PROBE_CAP]
+
+
+async def _availability_check(conn: dict, api_key: str, cache: list) -> dict:
+    """Which models does the provider not know for this key? An empty chat request produces no tokens.
+
+    Providers that check the model before the body answer 404 for a model they do not offer; any other answer
+    proves nothing and changes nothing. A provider that answers 404 for everything (wrong path) is ignored.
+    """
+    if conn.get("api_type", "openai") != "openai":
+        return {"skipped": "api_type"}
+    ids = {}
+    for m in cache:
+        if isinstance(m, dict) and m.get("id") and endpoint_monitor.is_chat_model(m["id"]):
+            ids[m["id"].rsplit("@", 1)[0]] = m
+    ids_list = list(ids)[:AVAILABILITY_CHECK_CAP]
+    if not ids_list:
+        return {"checked": 0}
+    url = conn["url"].rstrip("/") + "/chat/completions"
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    sem = asyncio.Semaphore(3)
+
+    async def one(client, mid):
+        async with sem:
+            try:
+                return mid, (await client.post(url, headers=headers, json={"model": mid, "messages": []})).status_code
+            except Exception:  # noqa: BLE001 - an unreachable model proves nothing
+                return mid, None
+
+    async with httpx.AsyncClient(timeout=20) as client:
+        codes = dict(await asyncio.gather(*(one(client, mid) for mid in ids_list)))
+    seen = [c for c in codes.values() if c is not None]
+    if len(seen) > 3 and all(c == 404 for c in seen):
+        return {"checked": len(seen), "skipped": "every model answered 404, the check does not work for this provider"}
+    now, changed = datetime.now(timezone.utc).isoformat(), 0
+    for mid, code in codes.items():
+        entry = ids[mid]
+        last = entry.get("probe_last") or {}
+        if code == 404 and last.get("error_class") != "not_found":
+            entry["probe_last"] = {"ok": False, "status_code": 404, "error_class": "not_found", "checked_at": now}
+            changed += 1
+        elif code is not None and code != 404 and last.get("error_class") == "not_found":
+            entry.pop("probe_last", None)       # offered again
+            changed += 1
+    return {"checked": len(seen), "not_found": sum(1 for c in seen if c == 404), "changed": changed}
+
+
+async def _apply_rotor_evidence(conn: dict, cache: list) -> int:
+    """Fold payment refusals the Rotor met in live traffic into the list (no extra calls)."""
+    r = await db._get_redis()
+    if r is None:
+        return 0
+    prefix = f"moe:rotor:paid:{conn['user_id']}:{conn['name']}|"
+    by_model = {m["id"].rsplit("@", 1)[0]: m for m in cache if isinstance(m, dict) and m.get("id")}
+    now, applied = datetime.now(timezone.utc).isoformat(), 0
+    try:
+        async for key in r.scan_iter(match=prefix + "*"):
+            entry = by_model.get(key[len(prefix):])
+            if entry is not None:
+                model_pricing.apply_probe(entry, {"ok": False, "status_code": 402, "error_class": "payment_required"}, now)
+                applied += 1
+            await r.delete(key)
+    finally:
+        await r.aclose()
+    return applied
+
+
+async def _scheduled_scan_connection(conn: dict) -> dict:
+    out: dict = {"connection": conn["name"]}
+    result = await _probe_connection(conn)
+    if not result.get("ok"):
+        return {**out, "error": result.get("error") or f"HTTP {result.get('status_code')}"}
+    await _store_refreshed_models(conn, result["models"])
+    fresh = await db.get_user_connection(conn["id"], conn["user_id"])
+    key = db.decrypt_api_key(fresh.get("api_key_enc", ""))
+    cache = _safe_json(fresh.get("models_cache", "[]"), [])
+    out["models"] = len(cache)
+    out["evidence"] = await _apply_rotor_evidence(fresh, cache)
+    out["availability"] = await _availability_check(fresh, key, cache)
+    await db.update_connection_models_cache(conn["id"], conn["user_id"], cache)
+    if fresh.get("billing_mode") == "free_account":
+        targets = _probe_targets(cache, None, FREE_RECHECK_DAYS)
+        out["probed"] = len(targets)
+        if targets:
+            run_id = await db.create_probe_run(conn["id"], conn["user_id"], "free_scan", triggered_by="schedule")
+            await _free_scan_job(run_id, fresh, key, targets)
+    return out
+
+
+async def free_models_scan_all(triggered_by: str = "schedule") -> list:
+    """Refresh and re-evaluate every connection. Chat probes (they cost tokens) only on declared free accounts."""
+    if _free_scan_all_lock.locked():
+        return [{"skipped": "a scan is already running"}]
+    async with _free_scan_all_lock:
+        results, users = [], set()
+        for conn in await db.admin_list_all_connections():
+            if conn.get("api_type") == "mcp" or not conn.get("is_active", True):
+                continue
+            try:
+                results.append(await _scheduled_scan_connection(conn))
+                users.add(conn["user_id"])
+            except Exception as exc:  # noqa: BLE001 - one broken connection must not stop the rest
+                logger.warning("free-models scan %s failed: %s", conn.get("name"), exc)
+                results.append({"connection": conn.get("name"), "error": type(exc).__name__})
+        for uid in users:
+            await db.sync_user_to_redis(uid)
+        logger.info("free-models scan (%s): %s", triggered_by, json.dumps(results, default=str)[:1500])
+        return results
+
+
+async def _free_models_scan_loop() -> None:
+    if FREE_MODELS_SCAN_INTERVAL_S <= 0:
+        logger.info("free-models scan: disabled (interval=0)")
+        return
+    await asyncio.sleep(FREE_MODELS_SCAN_DELAY_S)
+    while True:
+        try:
+            await free_models_scan_all("schedule")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("free-models scan failed: %s", exc)
+        await asyncio.sleep(FREE_MODELS_SCAN_INTERVAL_S)
+
+
+
 async def _fm_scan(conn: dict, body: dict, triggered_by: str) -> dict:
     if conn.get("api_type") == "mcp":
         raise HTTPException(status_code=400, detail="Subscription (MCP) connections have no price list to evaluate")
@@ -9104,18 +9263,7 @@ async def _fm_scan(conn: dict, body: dict, triggered_by: str) -> dict:
     if probe:
         fresh = await db.get_user_connection(conn["id"], conn["user_id"])
         wanted = (body or {}).get("model_ids")
-        cache = _safe_json(fresh.get("models_cache", "[]"), [])
-        targets = []
-        for m in cache:
-            if not isinstance(m, dict) or not m.get("id") or not endpoint_monitor.is_chat_model(m["id"]):
-                continue
-            if isinstance(wanted, list) and m["id"] not in wanted:
-                continue
-            info = m.get("free_info") or {}
-            if not wanted and info.get("source") == "listing_price" and info.get("value") is True:
-                continue        # the price list already proves it, no call needed
-            targets.append(m["id"])
-        targets = targets[:FREE_SCAN_PROBE_CAP]
+        targets = _probe_targets(_safe_json(fresh.get("models_cache", "[]"), []), wanted)
         if targets:
             run_id = await db.create_probe_run(conn["id"], conn["user_id"], "free_scan", triggered_by=triggered_by)
             asyncio.create_task(_free_scan_job(run_id, fresh, db.decrypt_api_key(fresh.get("api_key_enc", "")), targets))
@@ -9231,6 +9379,15 @@ async def admin_free_choice(conn_id: str, request: Request, _=Depends(require_lo
 @app.patch("/api/endpoint-monitoring/connections/{conn_id}/billing-mode")
 async def admin_billing_mode(conn_id: str, request: Request, _=Depends(require_login)):
     return await _fm_billing(await _admin_conn_or_404(conn_id), await request.json())
+
+
+@app.post("/api/endpoint-monitoring/free-scan-all")
+async def admin_free_scan_all(_=Depends(require_login)):
+    """Run the daily list update now, in the background."""
+    if _free_scan_all_lock.locked():
+        raise HTTPException(status_code=409, detail="A scan is already running")
+    asyncio.create_task(free_models_scan_all("admin"))
+    return {"ok": True, "started": True}
 
 
 @app.get("/endpoint-monitoring", response_class=HTMLResponse)

@@ -230,3 +230,31 @@ def test_dynamic_router_pool_under_free_only():
     ]
     assert [m["model_id"] for m in _free_only_pool(models, {"nv": {}})] == ["a@HOST", "c@nv"]
     assert [m["model_id"] for m in _free_only_pool(models, None)] == ["a@HOST"]
+
+
+def test_payment_refusal_is_reported_for_the_daily_list_update():
+    res, calls, st = _dispatch([_fail(502, 402), ok()])
+    first = calls[0]
+    conn, model = first.split("|", 1)
+    stored = [k for k in st._mem if k.startswith("moe:rotor:paid:u1:")]
+    assert stored == [f"moe:rotor:paid:u1:{first}"], stored
+
+
+def test_a_model_that_is_not_a_chat_model_is_not_asked_again_today():
+    msg = JSONResponse({"error": {"code": "x", "message": "clef:27b is a decision model and only supports /v1/systemone"}},
+                       status_code=400)
+    res, calls, st = _dispatch([msg, ok()])
+    first = next(c for c in rotor.build_pool(CTX) if c.key == calls[0])
+    assert run(st.cooling_until("u1", first)) - __import__("time").time() > 80000
+    assert not [k for k in st._mem if k.startswith("moe:rotor:paid:")]          # not a payment matter
+
+
+def test_pool_skips_models_the_last_check_found_unusable():
+    ctx = json.loads(json.dumps(CTX))
+    conns = json.loads(ctx["user_connections_json"])
+    first = next(iter(conns.values()))
+    entry = first["models_cache"][0]
+    entry["tags"] = list(entry.get("tags") or []) + ["free"]
+    entry["probe_last"] = {"ok": False, "error_class": "bad_request"}
+    ctx["user_connections_json"] = json.dumps(conns)
+    assert all(c.entry is not entry and c.model != entry["id"].rsplit("@", 1)[0] for c in rotor.build_pool(ctx))

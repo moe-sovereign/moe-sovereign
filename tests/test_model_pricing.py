@@ -142,11 +142,25 @@ def test_apply_probe_tags_and_inconclusive_result_keeps_earlier_one():
     assert "free" not in entry["tags"] and entry["free_auto"] is False and "code" in entry["tags"]
 
 
-def test_apply_probe_never_overrides_user_choice():
-    entry = {"id": "m", "tags": ["free"], "free_auto": False}
+def test_refusal_for_payment_withdraws_a_tag_that_came_from_metadata():
+    entry = {"id": "m", "tags": ["free", "code"], "free_auto": False}          # tag from model metadata, nobody chose it
     mp.apply_probe(entry, {"ok": False, "status_code": 402, "error_class": "payment_required"}, "t")
-    assert "free" in entry["tags"]                       # user tag stays, conflict reported
+    assert entry["tags"] == ["code"] and entry["free_info"]["value"] is False
+
+
+def test_refusal_for_payment_never_overrides_a_users_choice():
+    entry = {"id": "m", "tags": ["code"], "free_info": {"value": None}}
+    mp.apply_choice(entry, "free")                                             # the user says free
+    mp.apply_probe(entry, {"ok": False, "status_code": 402, "error_class": "payment_required"}, "t")
+    assert "free" in entry["tags"]                                             # stays, conflict is reported
     assert entry["free_info"]["value"] is False
+
+
+def test_refusal_counts_on_any_account_but_success_only_on_a_free_one():
+    refused = {"ok": False, "error_class": "payment_required"}
+    assert mp.classify_free("m", None, ["free"], refused, free_account=False)["value"] is False
+    assert mp.classify_free("m", None, [], {"ok": True}, free_account=False)["value"] is None
+    assert mp.classify_free("m", None, [], {"ok": True}, free_account=True)["value"] is True
 
 
 def test_apply_choice_free_not_free_auto():

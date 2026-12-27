@@ -67,9 +67,33 @@ models) and to the model list. The Rotor only ever uses free models, so it works
 Built-in modes without a template (for example `moe-orchestrator`) run on the hosts the administrator configured;
 the rule does not look behind them.
 
+## Daily update of the free lists
+
+MoE Admin refreshes every connection once a day (first run 15 minutes after start) and re-evaluates the free flags:
+
+1. **Model list and price list** are fetched again (no tokens).
+2. **Availability check:** an empty chat request (`messages: []`) is sent for every chat model. It produces no tokens.
+   Providers that look the model up before the body answer 404 for a model they do not offer; such a model is marked
+   *not found* and the Rotor skips it. Any other answer proves nothing and changes nothing. A provider that answers
+   404 for every model is ignored, as its path is wrong. Some providers (ollama.com) check the body first and
+   answer 400 for everything; there the check stays silent.
+3. **Payment refusals the Rotor met in live traffic** (HTTP 402) are folded into the list: the model loses its *free*
+   tag, unless a user set that tag by hand.
+4. **Chat probes** (they cost tokens when the model answers) go only to connections declared as *free account*.
+   Per run: models never probed, models whose last probe is older than `FREE_RECHECK_DAYS`, and all free-flagged ones.
+
+A refusal for payment counts on every account, because a refused call costs nothing. A successful probe counts as
+"free" only on a declared free account.
+
+Run it now: `POST /api/endpoint-monitoring/free-scan-all` (MoE Admin).
+
 ## Configuration
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `FREE_ONLY_COMPLIANCE` | `false` | Apply the free-only rule to every key. |
 | `FREE_SCAN_PROBE_CAP` | `200` | Models one chat probe run of the Free-model list may call (admin service). |
+| `FREE_MODELS_SCAN_INTERVAL_S` | `86400` | Interval of the daily update (`0` disables it). |
+| `FREE_MODELS_SCAN_DELAY_S` | `900` | Wait after start before the first run. |
+| `FREE_RECHECK_DAYS` | `7` | Age after which a probe result is checked again. |
+| `AVAILABILITY_CHECK_CAP` | `600` | Models per connection the availability check covers. |

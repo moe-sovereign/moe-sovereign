@@ -99,7 +99,7 @@ def build_pool(user_ctx: dict, *, egress_ok=lambda endpoint: True) -> list[Candi
                     or not is_chat_model(entry["id"]):
                 continue
             last = entry.get("probe_last") or {}
-            if last.get("error_class") == "not_found":
+            if last.get("error_class") in ("not_found", "bad_request"):
                 continue                         # the account has no such model: do not waste a call
             model = entry["id"].rsplit("@", 1)[0]
             endpoint = {"model": model, "node": conn, "url": cfg["url"], "token": cfg.get("api_key") or "ollama",
@@ -182,6 +182,10 @@ class RotorState:
     async def cool(self, user: str, cand: Candidate, seconds: int) -> None:
         if seconds > 0:
             await self._set(f"moe:rotor:cool:{user}:{cand.key}", str(time.time() + seconds), int(seconds) + 5)
+
+    async def report_payment(self, user: str, cand: Candidate) -> None:
+        """Evidence for the daily list update: the provider refused this model for payment (costs nothing to learn)."""
+        await self._set(f"moe:rotor:paid:{user}:{cand.key}", str(int(time.time())), 7 * 86400)
 
     async def refusals(self, user: str, cand: Candidate) -> int:
         try:
@@ -279,6 +283,13 @@ def classify(response) -> tuple:
     if status == 404 or upstream == 404 or code == "model_not_found":
         return 404, COOLDOWN_NOT_FOUND, "not_found"
     if status == 400:
+        text = ""
+        try:
+            text = response.body.decode("utf-8", "ignore").lower()
+        except (AttributeError, UnicodeDecodeError):
+            pass
+        if "only supports" in text or "systemone" in text:      # not a chat model: do not ask again today
+            return upstream or 400, COOLDOWN_PAYMENT, "unsupported"
         return upstream or 400, COOLDOWN_BAD_REQUEST, "bad_request"
     return upstream, COOLDOWN_UNAVAILABLE, "unavailable"
 
@@ -293,6 +304,8 @@ async def record_failure(user: str, cand: Candidate, response, state: RotorState
         seconds = seconds if seconds else min(cap, first * 2 ** (n - 1))
         seconds = min(max(seconds, 1), 86400)
     await state.cool(user, cand, seconds)
+    if label == "payment_required":
+        await state.report_payment(user, cand)
     logger.info("rotor: %s -> %s, cooling %ss", cand.key, label, seconds)
     return label
 

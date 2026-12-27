@@ -103,11 +103,11 @@ def classify_free(model_id: str, pricing: Optional[dict], tags=(), probe: Option
                   free_account: bool = False) -> dict:
     """{value: True | False | None, confidence: high | medium | None, source, conflict?}; ``None`` means unknown.
 
-    A chat probe counts only on an account declared as ``free_account`` (no credit, so a successful call cannot have
-    cost anything): success means free, "payment required" means paid, and the probe beats the price list because a
-    free tier does not appear there.
+    A successful chat probe counts only on an account declared as ``free_account`` (no credit, so the call cannot have
+    cost anything) and means free. A refusal for payment proves "paid" on any account, since a refused call costs
+    nothing. The probe beats the price list because a free tier does not appear there.
     """
-    if free_account and conclusive_probe(probe):
+    if conclusive_probe(probe) and (free_account or probe.get("ok") is not True):
         if probe.get("ok") is True:
             info = {"value": True, "confidence": "high", "source": "probe"}
             listed = classify_free(model_id, pricing, ())
@@ -137,21 +137,24 @@ def classify_free(model_id: str, pricing: Optional[dict], tags=(), probe: Option
     return {"value": None, "confidence": None, "source": "none"}
 
 
-def apply_free_tag(tags: list, info: dict, locked: bool = False, auto_added: bool = False) -> tuple:
+def apply_free_tag(tags: list, info: dict, locked: bool = False, auto_added: bool = False,
+                   manual: bool = False) -> tuple:
     """(tags, auto_added) after the automatic verdict.
 
     ``free`` is added on a high-confidence "free" verdict and withdrawn on a high-confidence "paid" verdict only if
     this code added it earlier (``auto_added``): a tag the user set stays and is reported as a conflict instead.
-    A manual choice against the verdict (``locked``) is never touched.
+    A manual choice against the verdict (``locked``) is never touched, nor is any tag the user set (``manual``).
+    A verdict from a probe also withdraws a tag that came from model metadata or the id, because the provider's own
+    answer beats a guess.
     """
     result = list(dict.fromkeys(tags or []))
     has = "free" in result
-    if locked or info.get("confidence") != "high" or info.get("value") is None:
+    if locked or manual or info.get("confidence") != "high" or info.get("value") is None:
         return result, auto_added and has
     if info["value"] and not has:
         result.append("free")
         return result, True
-    if not info["value"] and has and auto_added:
+    if not info["value"] and has and (auto_added or info.get("source") == "probe"):
         result.remove("free")
         return result, False
     return result, auto_added and has
@@ -176,7 +179,8 @@ def apply_probe(entry: dict, result: dict, now: str) -> None:
     info["checked_at"] = now
     entry["free_info"] = info
     entry["tags"], entry["free_auto"] = apply_free_tag(entry.get("tags") or [], info,
-                                                      bool(entry.get("free_locked")), bool(entry.get("free_auto")))
+                                                      bool(entry.get("free_locked")), bool(entry.get("free_auto")),
+                                                      bool(entry.get("free_manual")))
 
 
 CHOICES = ("free", "not_free", "auto")
@@ -188,6 +192,7 @@ def apply_choice(entry: dict, action: str) -> None:
         raise ValueError(f"unknown action {action!r}")
     tags = [t for t in (entry.get("tags") or []) if t != "free"]
     info = entry.get("free_info") or {}
+    entry["free_manual"] = action != "auto"
     if action == "free":
         tags.append("free")
         entry["free_auto"] = False
