@@ -3157,6 +3157,18 @@ const CSRF_TOKEN = "{{ csrf_token }}";
       </div>
 
       {% if connections %}
+      <div class="card mb-3" id="bal-summary">
+        <div class="card-body d-flex flex-wrap justify-content-between align-items-center gap-2">
+          <div>
+            <div class="text-muted small"><i class="bi bi-wallet2 me-1"></i>{{ t(request, 'bal.total') }}</div>
+            <div class="h4 mb-0" id="bal-total">—</div>
+            <div class="text-muted small" id="bal-counted"></div>
+          </div>
+          <button class="btn btn-outline-secondary btn-sm" onclick="refreshAllBalances(this)">
+            <i class="bi bi-arrow-clockwise me-1"></i>{{ t(request, 'bal.refresh_all') }}
+          </button>
+        </div>
+      </div>
       <div class="row g-3 mb-3">
         {% for conn in connections %}
         <div class="col-12 col-md-6" id="conn-card-{{ conn.id }}">
@@ -3182,6 +3194,8 @@ const CSRF_TOKEN = "{{ csrf_token }}";
                 </div>
               </div>
               <div class="text-muted small font-monospace text-truncate mb-2">{{ conn.url }}</div>
+              <div class="small mb-2 bal-line" id="bal-{{ conn.id }}" data-conn-id="{{ conn.id }}"
+                   data-bal="{{ conn.balance | tojson | forceescape }}"></div>
               <div class="d-flex gap-2 align-items-center flex-wrap">
                 <button class="btn btn-outline-secondary btn-sm" id="conn-models-btn-{{ conn.id }}"
                         onclick="toggleConnModels('{{ conn.id }}')">
@@ -3550,6 +3564,60 @@ const CSRF_TOKEN = "{{ csrf_token }}";
           </table></div>`;
         div.style.display = 'block';
       }
+
+      const BAL_T = {
+        notQueryable: {{ t(request, 'bal.not_queryable') | tojson }}, error: {{ t(request, 'bal.error') | tojson }},
+        zero: {{ t(request, 'bal.zero_hint') | tojson }}, debt: {{ t(request, 'bal.debt') | tojson }},
+        checked: {{ t(request, 'bal.checked') | tojson }}, counted: {{ t(request, 'bal.counted') | tojson }},
+        excluded: {{ t(request, 'bal.excluded') | tojson }}, refresh: {{ t(request, 'bal.refresh') | tojson }},
+        label: {{ t(request, 'bal.label') | tojson }}
+      };
+      const _balFmt = (v, cur) => new Intl.NumberFormat(document.documentElement.lang || undefined,
+        {style: 'currency', currency: cur, maximumFractionDigits: 2}).format(v);
+      function renderBalance(id, b) {
+        const el = document.getElementById(`bal-${id}`);
+        if (!el) return;
+        el.dataset.bal = JSON.stringify(b);
+        const esc = (x) => String(x).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+        const btn = b.supported ? `<button class="btn btn-link btn-sm p-0 ms-2" title="${esc(BAL_T.refresh)}" onclick="refreshBalance('${id}')"><i class="bi bi-arrow-clockwise"></i></button>` : '';
+        let body;
+        if (!b.supported) body = `<span class="text-muted">${esc(BAL_T.notQueryable)}</span>`;
+        else if (!b.ok) body = `<span class="text-warning">${esc(BAL_T.error)}${b.error ? ' (' + esc(b.error) + ')' : ''}</span>`;
+        else {
+          const parts = Object.entries(b.amounts || {}).map(([cur, v]) => `<span class="${v < 0 ? 'text-danger' : ''}">${esc(_balFmt(v, cur))}</span>`);
+          const note = b.zero ? ` <span class="badge bg-success">${esc(BAL_T.zero)}</span>`
+            : Object.values(b.amounts || {}).some(v => v < 0) ? ` <span class="badge bg-danger">${esc(BAL_T.debt)}</span>` : '';
+          const when = b.checked_at ? ` <span class="text-muted">· ${esc(BAL_T.checked)} ${esc(new Date(b.checked_at).toLocaleString())}</span>` : '';
+          body = parts.join(' + ') + note + when;
+        }
+        el.innerHTML = `<i class="bi bi-wallet2 me-1"></i><strong>${esc(BAL_T.label)}:</strong> ${body}${btn}`;
+        recalcBalanceTotal();
+      }
+      function recalcBalanceTotal() {
+        let total = 0, known = 0, all = 0;
+        document.querySelectorAll('.bal-line').forEach(el => {
+          all += 1;
+          let b = {}; try { b = JSON.parse(el.dataset.bal || '{}'); } catch (e) {}
+          if (b.supported && b.ok && typeof b.usd === 'number') { total += b.usd; known += 1; }
+        });
+        const t = document.getElementById('bal-total'), c = document.getElementById('bal-counted');
+        if (!t) return;
+        t.textContent = known ? _balFmt(total, 'USD') : '—';
+        c.textContent = BAL_T.counted.replace('{n}', known).replace('{m}', all) + (known < all ? ' · ' + BAL_T.excluded : '');
+      }
+      async function refreshBalance(id) {
+        try {
+          const res = await fetch(`/user/api/connections/${id}/balance`, {method: 'POST'});
+          if (res.ok) renderBalance(id, await res.json());
+        } catch (e) { /* the old value stays */ }
+      }
+      async function refreshAllBalances(btn) {
+        btn.disabled = true;
+        const ids = [...document.querySelectorAll('.bal-line')].filter(el => { try { return JSON.parse(el.dataset.bal).supported; } catch (e) { return false; } }).map(el => el.dataset.connId);
+        for (const id of ids) await refreshBalance(id);
+        btn.disabled = false;
+      }
+      document.querySelectorAll('.bal-line').forEach(el => { try { renderBalance(el.dataset.connId, JSON.parse(el.dataset.bal)); } catch (e) {} });
 
       async function refreshConnModels(id) {
         const el = document.getElementById(`conn-result-${id}`);

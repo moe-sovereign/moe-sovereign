@@ -1590,5 +1590,16 @@
   "ui.free_only": "Nur kostenlos",
   "ui.free_only_hint": "Dieser Key darf nur als kostenlos markierte Modelle und lokale Inference-Hosts nutzen; kostenpflichtige Modelle werden abgelehnt.",
   "models.rotor.same": "Rotor: {model} (gleiches Modell bei allen Anbietern)",
-  "models.rotor.diverse": "Rotor (alle freien Modelle, alle Anbieter)"
+  "models.rotor.diverse": "Rotor (alle freien Modelle, alle Anbieter)",
+  "bal.label": "Guthaben",
+  "bal.total": "Guthaben gesamt (USD)",
+  "bal.refresh": "Guthaben neu abfragen",
+  "bal.refresh_all": "Alle Guthaben aktualisieren",
+  "bal.counted": "{n} von {m} Connections erfasst",
+  "bal.excluded": "Connections ohne Abfrage zählen nicht mit",
+  "bal.not_queryable": "nicht abfragbar",
+  "bal.error": "nicht lesbar",
+  "bal.zero_hint": "kein Guthaben, Proben kosten nichts",
+  "bal.debt": "im Minus",
+  "bal.checked": "Stand"
 }

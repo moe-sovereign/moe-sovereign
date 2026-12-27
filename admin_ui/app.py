@@ -8463,6 +8463,7 @@ async def user_connections_page(request: Request, user_id: str = Depends(require
             c["rate_limit_config"] = json.loads(c.get("rate_limit_config") or "{}")
         except Exception:
             c["rate_limit_config"] = {}
+        c["balance"] = _balance_view(c)
     return TEMPLATES.TemplateResponse(request, "user_portal.html", {
         "page":               "connections",
         "user":               user,
@@ -8471,6 +8472,34 @@ async def user_connections_page(request: Request, user_id: str = Depends(require
         "connections":        safe_conns,
         "csrf_token":         get_csrf_token(request),
     })
+
+
+def _balance_view(c: dict) -> dict:
+    """What the portal shows of a connection's balance: {supported, ok, usd, amounts, zero, checked_at, error}."""
+    supported = endpoint_monitor.balance_supported(c.get("url", ""))
+    stored = _safe_json(c.get("balance_json") or "{}", {})
+    if not supported:
+        return {"supported": False}
+    view = {"supported": True, "ok": bool(stored.get("ok")), "amounts": stored.get("amounts") or {},
+            "checked_at": stored.get("checked_at"), "error": stored.get("error"),
+            "usd": endpoint_monitor.balance_usd(stored), "zero": endpoint_monitor.balance_is_zero(stored)}
+    return view
+
+
+@app.post("/user/api/connections/{conn_id}/balance")
+async def user_refresh_balance(conn_id: str, user_id: str = Depends(require_user_login)):
+    """Read the balance now (free of charge, no tokens)."""
+    conn = await _user_conn_or_404(conn_id, user_id)
+    await _refresh_balance(conn)
+    fresh = await db.get_user_connection(conn_id, user_id)
+    return _balance_view(fresh)
+
+
+@app.post("/api/endpoint-monitoring/connections/{conn_id}/balance")
+async def admin_refresh_balance(conn_id: str, _=Depends(require_login)):
+    conn = await _admin_conn_or_404(conn_id)
+    await _refresh_balance(conn)
+    return _balance_view(await db.admin_get_user_connection(conn_id))
 
 
 @app.get("/user/api/connections")
@@ -8486,6 +8515,7 @@ async def user_api_list_connections(user_id: str = Depends(require_user_login)):
             entry["models_cache"] = json.loads(c.get("models_cache", "[]"))
         except Exception:
             entry["models_cache"] = []
+        entry["balance"] = _balance_view(c)
         result.append(entry)
     return result
 
@@ -8862,7 +8892,7 @@ async def _store_refreshed_models(conn: dict, models: list) -> None:
     old_entries: dict[str, dict] = {m["id"]: m for m in old_cache if isinstance(m, dict) and m.get("id")}
     old_tags: dict[str, list] = {mid: e.get("tags", []) for mid, e in old_entries.items()}
     checked_at = datetime.now(timezone.utc).isoformat()
-    free_account = conn.get("billing_mode") == "free_account"
+    free_account = conn.get("billing_mode") == "free_account" or bool(conn.get("_probe_ok"))
     meta_tags: dict[str, list] = {}
     try:
         for row in await db.list_all_model_metadata():
@@ -9025,7 +9055,7 @@ FREE_SCAN_PROBE_CAP = int(os.environ.get("FREE_SCAN_PROBE_CAP", "200"))
 async def _apply_probe_results(conn: dict, results: list) -> int:
     """Merge chat-probe results into the connection's current models_cache (re-read: the list may have changed)."""
     fresh = await db.get_user_connection(conn["id"], conn["user_id"])
-    if not fresh or fresh.get("billing_mode") != "free_account":
+    if not fresh or not (fresh.get("billing_mode") == "free_account" or conn.get("_probe_ok")):
         return 0
     cache = _safe_json(fresh.get("models_cache", "[]"), [])
     by_id = {r.get("model_id"): r for r in results}
@@ -9097,9 +9127,47 @@ AVAILABILITY_CHECK_CAP = int(os.environ.get("AVAILABILITY_CHECK_CAP", "600"))
 _free_scan_all_lock = asyncio.Lock()
 
 
-def _probe_targets(cache: list, wanted=None) -> list:
-    """Models to send a chat probe to, at most FREE_SCAN_PROBE_CAP (manual scans only)."""
-    targets = []
+FREE_RECHECK_DAYS = int(os.environ.get("FREE_RECHECK_DAYS", "7"))
+
+
+async def _refresh_balance(conn: dict) -> dict:
+    """Read the balance from the provider (free of charge, no tokens) and remember it."""
+    balance = await endpoint_monitor.fetch_balance(conn.get("url", ""), db.decrypt_api_key(conn.get("api_key_enc", "")))
+    if balance.get("supported"):
+        await db.set_connection_balance(conn["id"], conn["user_id"], balance)
+    return balance
+
+
+async def _probe_gate(conn: dict) -> dict:
+    """May a chat probe be sent to this connection? Asks the provider for the balance first.
+
+    Where the provider reports a balance, only exactly zero allows it: with credit (or a debt) a successful call is
+    billed. Where it does not, the owner's declaration "free account" decides. ``verified_zero`` is the stronger
+    condition the scheduled run requires.
+    """
+    balance = await _refresh_balance(conn)
+    if balance.get("supported"):
+        zero = endpoint_monitor.balance_is_zero(balance)
+        if zero:
+            reason = ""
+        elif balance.get("ok"):
+            reason = "the account has credit or a debt, a successful call would be billed"
+        else:
+            reason = "the balance could not be read (" + str(balance.get("error") or "unknown") + ")"
+        return {"allowed": zero, "verified_zero": zero, "reason": reason, "balance": balance}
+    declared = conn.get("billing_mode") == "free_account"
+    return {"allowed": declared, "verified_zero": False, "balance": balance,
+            "reason": "" if declared else "this provider reports no balance and the connection is not declared a free account"}
+
+
+def _probe_targets(cache: list, wanted=None, recheck_days: Optional[int] = None) -> list:
+    """Models to send a chat probe to, at most FREE_SCAN_PROBE_CAP.
+
+    ``wanted`` limits to the chosen ids. A scheduled run (``recheck_days``) takes models never probed, then the ones
+    whose last conclusive probe is older than that, and always re-checks the free-flagged ones.
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=recheck_days)).isoformat() if recheck_days else None
+    ranked = []
     for m in cache:
         if not isinstance(m, dict) or not m.get("id") or not endpoint_monitor.is_chat_model(m["id"]):
             continue
@@ -9108,8 +9176,14 @@ def _probe_targets(cache: list, wanted=None) -> list:
         info = m.get("free_info") or {}
         if not wanted and info.get("source") == "listing_price" and info.get("value") is True:
             continue        # the price list already proves it, no call needed
-        targets.append(m["id"])
-    return targets[:FREE_SCAN_PROBE_CAP]
+        probe = m.get("probe") or {}
+        if cutoff is not None and not wanted:
+            if probe.get("checked_at", "") >= cutoff and "free" not in (m.get("tags") or []):
+                continue
+        ranked.append((bool(probe), probe.get("checked_at", ""), m["id"]))
+    if cutoff is not None:
+        ranked.sort()
+    return [r[2] for r in ranked][:FREE_SCAN_PROBE_CAP]
 
 
 async def _availability_check(conn: dict, api_key: str, cache: list) -> dict:
@@ -9178,6 +9252,9 @@ async def _apply_rotor_evidence(conn: dict, cache: list) -> int:
 
 async def _scheduled_scan_connection(conn: dict) -> dict:
     out: dict = {"connection": conn["name"]}
+    gate = await _probe_gate(conn)                  # the balance is read first
+    conn["_probe_ok"] = gate["verified_zero"]
+    out["balance"] = "zero" if gate["verified_zero"] else ("n/a" if not gate["balance"].get("supported") else "not zero")
     result = await _probe_connection(conn)
     if not result.get("ok"):
         return {**out, "error": result.get("error") or f"HTTP {result.get('status_code')}"}
@@ -9189,11 +9266,18 @@ async def _scheduled_scan_connection(conn: dict) -> dict:
     out["evidence"] = await _apply_rotor_evidence(fresh, cache)
     out["availability"] = await _availability_check(fresh, key, cache)
     await db.update_connection_models_cache(conn["id"], conn["user_id"], cache)
+    if gate["verified_zero"]:
+        targets = _probe_targets(cache, None, FREE_RECHECK_DAYS)
+        out["probed"] = len(targets)
+        if targets:
+            fresh["_probe_ok"] = True
+            run_id = await db.create_probe_run(conn["id"], conn["user_id"], "free_scan", triggered_by="schedule")
+            await _free_scan_job(run_id, fresh, key, targets)
     return out
 
 
 async def free_models_scan_all(triggered_by: str = "schedule") -> list:
-    """Refresh and re-evaluate every connection. Sends no request that generates tokens: a model may turn paid."""
+    """Refresh and re-evaluate every connection. Chat probes only where the provider reports a balance of exactly zero."""
     if _free_scan_all_lock.locked():
         return [{"skipped": "a scan is already running"}]
     async with _free_scan_all_lock:
@@ -9231,9 +9315,10 @@ async def _fm_scan(conn: dict, body: dict, triggered_by: str) -> dict:
     if conn.get("api_type") == "mcp":
         raise HTTPException(status_code=400, detail="Subscription (MCP) connections have no price list to evaluate")
     probe = bool((body or {}).get("probe"))
-    if probe and conn.get("billing_mode") != "free_account":
-        raise HTTPException(status_code=400, detail="Chat probes are only sent to connections declared as a free "
-                                                    "account (billing mode 'free_account'), so no cost can arise")
+    gate = await _probe_gate(conn)
+    conn["_probe_ok"] = gate["allowed"]
+    if probe and not gate["allowed"]:
+        raise HTTPException(status_code=400, detail="No chat probe is sent: " + gate["reason"])
     if probe and (await _fm_run_state(conn)).get("status") == "running":
         raise HTTPException(status_code=409, detail="A scan is already running for this connection")
     result = await _probe_connection(conn)
@@ -9247,6 +9332,7 @@ async def _fm_scan(conn: dict, body: dict, triggered_by: str) -> dict:
         targets = _probe_targets(_safe_json(fresh.get("models_cache", "[]"), []), wanted)
         if targets:
             run_id = await db.create_probe_run(conn["id"], conn["user_id"], "free_scan", triggered_by=triggered_by)
+            fresh["_probe_ok"] = True
             asyncio.create_task(_free_scan_job(run_id, fresh, db.decrypt_api_key(fresh.get("api_key_enc", "")), targets))
             out.update(run_id=run_id, probing=len(targets))
         else:

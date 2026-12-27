@@ -79,11 +79,23 @@ MoE Admin refreshes every connection once a day (first run 15 minutes after star
    answer 400 for everything; there the check stays silent.
 3. **Payment refusals the Rotor met in live traffic** (HTTP 402) are folded into the list: the model loses its *free*
    tag, unless a user set that tag by hand.
-The update never sends a request that generates tokens, so nothing can be billed if a model turns paid later. Chat
-probes exist only as a manual action (*Scan with chat probe* in the Free-model list, declared free accounts only).
-Their results stay in the list, and the daily update keeps them.
+4. **Chat probes** (they generate tokens when the model answers) follow the **account balance**, read first. A probe is
+   sent only where the provider reports a balance of **exactly zero**: with credit, or with a debt (negative), a
+   successful call would be billed, so nothing is sent. A balance that cannot be read counts as "not zero". Per run:
+   models never probed, models whose last probe is older than `FREE_RECHECK_DAYS`, and all free-flagged ones. A
+   successful probe on a zero balance marks the model free, a refusal for payment marks it paid.
+
+Providers without a balance query are not probed by the daily run. A manual scan (*Scan with chat probe*) is allowed
+there only for connections declared as *free account*.
 
 Run it now: `POST /api/endpoint-monitoring/free-scan-all` (MoE Admin).
+
+## Account balance
+
+Where the provider offers a read-only balance query, MoE reads it (no tokens, no cost) and shows it in the portal under
+*My Connections*: per connection and as a total in USD. Connections without a query show *cannot be queried* and are
+left out of the total. Checked against real accounts: OpenRouter (`/api/v1/credits`), DeepSeek (`/user/balance`),
+ollama.com (`/api/balance`). Other providers are added once their query has been tried.
 
 ## Configuration
 
@@ -94,3 +106,4 @@ Run it now: `POST /api/endpoint-monitoring/free-scan-all` (MoE Admin).
 | `FREE_MODELS_SCAN_INTERVAL_S` | `86400` | Interval of the daily update (`0` disables it). |
 | `FREE_MODELS_SCAN_DELAY_S` | `900` | Wait after start before the first run. |
 | `AVAILABILITY_CHECK_CAP` | `600` | Models per connection the availability check covers. |
+| `FREE_RECHECK_DAYS` | `7` | Age after which a probe result is checked again (only where the balance is zero). |

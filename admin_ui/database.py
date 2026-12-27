@@ -357,6 +357,7 @@ ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS is_archived BOOLEAN NOT NULL DEFAU
 ALTER TABLE user_api_connections ADD COLUMN IF NOT EXISTS rate_limit_config TEXT NOT NULL DEFAULT '{}';
 -- free_account | prepaid | postpaid | unknown: only free_account allows chat probes to find free models
 ALTER TABLE user_api_connections ADD COLUMN IF NOT EXISTS billing_mode TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE user_api_connections ADD COLUMN IF NOT EXISTS balance_json TEXT;
 
 -- Global auto-detected tags on model metadata (free, vision, agentic, reasoning, code)
 ALTER TABLE model_metadata ADD COLUMN IF NOT EXISTS tags TEXT[] NOT NULL DEFAULT '{}';
@@ -1990,6 +1991,14 @@ async def update_model_tags_in_cache(conn_id: str, user_id: str, model_id: str, 
                 (json.dumps(models), now, conn_id, user_id),
             )
     return True
+
+
+async def set_connection_balance(conn_id: str, user_id: str, balance: dict) -> None:
+    """Remember the last balance read from the provider (shown in the portal, no secrets in it)."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("UPDATE user_api_connections SET balance_json=%s WHERE id=%s AND user_id=%s",
+                              (json.dumps(balance), conn_id, user_id))
 
 
 async def set_connection_billing_mode(conn_id: str, user_id: str, mode: str) -> Optional[dict]:

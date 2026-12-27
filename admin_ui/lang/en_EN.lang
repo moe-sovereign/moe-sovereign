@@ -1591,5 +1591,16 @@
   "ui.free_only": "Free only",
   "ui.free_only_hint": "This key may only use models flagged free and local inference hosts; paid models are refused.",
   "models.rotor.same": "Rotor: {model} (same model across providers)",
-  "models.rotor.diverse": "Rotor (all free models, all providers)"
+  "models.rotor.diverse": "Rotor (all free models, all providers)",
+  "bal.label": "Balance",
+  "bal.total": "Total balance (USD)",
+  "bal.refresh": "Read balance again",
+  "bal.refresh_all": "Refresh all balances",
+  "bal.counted": "{n} of {m} connections counted",
+  "bal.excluded": "connections without a balance query are left out",
+  "bal.not_queryable": "cannot be queried",
+  "bal.error": "could not be read",
+  "bal.zero_hint": "no credit, probes cost nothing",
+  "bal.debt": "overdrawn",
+  "bal.checked": "as of"
 }
