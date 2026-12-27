@@ -118,6 +118,7 @@
     run_error: {{ t(request, 'fm.run.error') | tojson }},
     refreshed: {{ t(request, 'fm.refreshed') | tojson }},
     confirm_probe: {{ t(request, 'fm.confirm.probe') | tojson }},
+    confirm_free: {{ t(request, 'fm.confirm.free_account') | tojson }},
     pick_first: {{ t(request, 'fm.pick_first') | tojson }},
     saved: {{ t(request, 'fm.saved') | tojson }},
     error: {{ t(request, 'fm.error') | tojson }},
@@ -266,6 +267,10 @@
   };
 
   window.fmSetBilling = async function (mode) {
+    if (mode === 'free_account' && !confirm(T.confirm_free)) {
+      document.getElementById('fmBilling').value = state.data.connection.billing_mode;
+      return;
+    }
     try {
       await api('/billing-mode', jsonOpts('PATCH', { billing_mode: mode }));
       await load();

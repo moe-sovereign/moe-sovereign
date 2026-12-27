@@ -1526,7 +1526,7 @@
   "fm.intro": "This list shows which models of this connection are free and what MoE bases that on: the provider's price list (no tokens) or, on a free account only, a tiny chat probe. Your choices survive every refresh.",
   "fm.billing.label": "Billing of this connection",
   "fm.billing.unknown": "Unknown (evaluate the price list only)",
-  "fm.billing.free_account": "Free account (no credit, chat probe allowed)",
+  "fm.billing.free_account": "Free account (no credit, at your own responsibility): chat probes allowed, also daily",
   "fm.billing.prepaid": "Prepaid (credit, no chat probe)",
   "fm.billing.postpaid": "Postpaid (invoice, no chat probe)",
   "fm.hint.free_account": "Chat probes send one tiny request per model (at most {cap} models per run). An account without credit cannot be charged. If the provider answers \"payment required\", the model counts as paid.",
@@ -1602,5 +1602,6 @@
   "bal.error": "could not be read",
   "bal.zero_hint": "no credit, probes cost nothing",
   "bal.debt": "overdrawn",
-  "bal.checked": "as of"
+  "bal.checked": "as of",
+  "fm.confirm.free_account": "You confirm that this connection has no credit and that no cost can arise. Chat probes, including the daily run, will then send real requests. You are responsible for this. If the provider reports a balance, it is checked and no probe is sent. Continue?"
 }

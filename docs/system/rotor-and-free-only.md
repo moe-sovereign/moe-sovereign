@@ -85,8 +85,10 @@ MoE Admin refreshes every connection once a day (first run 15 minutes after star
    models never probed, models whose last probe is older than `FREE_RECHECK_DAYS`, and all free-flagged ones. A
    successful probe on a zero balance marks the model free, a refusal for payment marks it paid.
 
-Providers without a balance query are not probed by the daily run. A manual scan (*Scan with chat probe*) is allowed
-there only for connections declared as *free account*.
+Providers without a balance query are probed, by the daily run and by a manual scan, only for a connection the
+owner has declared a *free account*. That declaration states that the account has no credit and that no cost can
+arise; the owner is responsible for it (the portal asks for confirmation). Where a balance can be read, it wins over
+the declaration: a connection declared free but showing credit is not probed.
 
 Run it now: `POST /api/endpoint-monitoring/free-scan-all` (MoE Admin).
 

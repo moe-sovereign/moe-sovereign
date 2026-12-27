@@ -9142,8 +9142,8 @@ async def _probe_gate(conn: dict) -> dict:
     """May a chat probe be sent to this connection? Asks the provider for the balance first.
 
     Where the provider reports a balance, only exactly zero allows it: with credit (or a debt) a successful call is
-    billed. Where it does not, the owner's declaration "free account" decides. ``verified_zero`` is the stronger
-    condition the scheduled run requires.
+    billed. Where it does not, the owner's declaration "free account" decides: whoever declares it states that the
+    account has no credit and takes the responsibility. ``verified_zero`` tells the two cases apart.
     """
     balance = await _refresh_balance(conn)
     if balance.get("supported"):
@@ -9253,8 +9253,9 @@ async def _apply_rotor_evidence(conn: dict, cache: list) -> int:
 async def _scheduled_scan_connection(conn: dict) -> dict:
     out: dict = {"connection": conn["name"]}
     gate = await _probe_gate(conn)                  # the balance is read first
-    conn["_probe_ok"] = gate["verified_zero"]
-    out["balance"] = "zero" if gate["verified_zero"] else ("n/a" if not gate["balance"].get("supported") else "not zero")
+    conn["_probe_ok"] = gate["allowed"]
+    out["balance"] = ("zero" if gate["verified_zero"] else "declared free account" if gate["allowed"]
+                      else "n/a" if not gate["balance"].get("supported") else "not zero")
     result = await _probe_connection(conn)
     if not result.get("ok"):
         return {**out, "error": result.get("error") or f"HTTP {result.get('status_code')}"}
@@ -9266,7 +9267,7 @@ async def _scheduled_scan_connection(conn: dict) -> dict:
     out["evidence"] = await _apply_rotor_evidence(fresh, cache)
     out["availability"] = await _availability_check(fresh, key, cache)
     await db.update_connection_models_cache(conn["id"], conn["user_id"], cache)
-    if gate["verified_zero"]:
+    if gate["allowed"]:
         targets = _probe_targets(cache, None, FREE_RECHECK_DAYS)
         out["probed"] = len(targets)
         if targets:
@@ -9277,7 +9278,7 @@ async def _scheduled_scan_connection(conn: dict) -> dict:
 
 
 async def free_models_scan_all(triggered_by: str = "schedule") -> list:
-    """Refresh and re-evaluate every connection. Chat probes only where the provider reports a balance of exactly zero."""
+    """Refresh and re-evaluate every connection. Chat probes only at a verified zero balance or on a declared free account."""
     if _free_scan_all_lock.locked():
         return [{"skipped": "a scan is already running"}]
     async with _free_scan_all_lock:

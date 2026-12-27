@@ -1525,7 +1525,7 @@
   "fm.intro": "Die Liste zeigt, welche Modelle dieser Connection kostenlos sind und woraus MoE das schließt: aus der Preisliste des Providers (ohne Tokens) oder, nur bei einem Free-Account, aus einer winzigen Chat-Probe. Deine Auswahl bleibt bei jeder Aktualisierung erhalten.",
   "fm.billing.label": "Abrechnung dieser Connection",
   "fm.billing.unknown": "Unbekannt (nur Preisliste auswerten)",
-  "fm.billing.free_account": "Free-Account (ohne Guthaben, Chat-Probe erlaubt)",
+  "fm.billing.free_account": "Free-Account (kein Guthaben, auf eigene Verantwortung): Chat-Proben erlaubt, auch täglich",
   "fm.billing.prepaid": "Prepaid (Guthaben, keine Chat-Probe)",
   "fm.billing.postpaid": "Postpaid (Rechnung, keine Chat-Probe)",
   "fm.hint.free_account": "Chat-Proben schicken pro Modell eine winzige Anfrage (höchstens {cap} Modelle je Lauf). Bei einem Account ohne Guthaben kann dabei nichts abgerechnet werden. Antwortet der Provider mit „Zahlung erforderlich“, gilt das Modell als kostenpflichtig.",
@@ -1601,5 +1601,6 @@
   "bal.error": "nicht lesbar",
   "bal.zero_hint": "kein Guthaben, Proben kosten nichts",
   "bal.debt": "im Minus",
-  "bal.checked": "Stand"
+  "bal.checked": "Stand",
+  "fm.confirm.free_account": "Du bestätigst, dass bei dieser Connection kein Guthaben besteht und keine Kosten entstehen können. Chat-Proben, auch der tägliche Lauf, senden dann echte Anfragen. Die Verantwortung dafür liegt bei dir. Meldet der Anbieter ein Guthaben, wird es geprüft und es gibt keine Proben. Fortfahren?"
 }
