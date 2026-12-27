@@ -9093,19 +9093,13 @@ async def _fm_list(conn: dict) -> dict:
 
 FREE_MODELS_SCAN_INTERVAL_S = int(os.environ.get("FREE_MODELS_SCAN_INTERVAL_S", "86400"))   # 0 disables
 FREE_MODELS_SCAN_DELAY_S = int(os.environ.get("FREE_MODELS_SCAN_DELAY_S", "900"))
-FREE_RECHECK_DAYS = int(os.environ.get("FREE_RECHECK_DAYS", "7"))
 AVAILABILITY_CHECK_CAP = int(os.environ.get("AVAILABILITY_CHECK_CAP", "600"))
 _free_scan_all_lock = asyncio.Lock()
 
 
-def _probe_targets(cache: list, wanted=None, recheck_days: Optional[int] = None) -> list:
-    """Models to send a chat probe to, at most FREE_SCAN_PROBE_CAP.
-
-    ``wanted`` limits to the chosen ids. A scheduled run (``recheck_days``) takes models never probed, then the ones
-    whose last conclusive probe is older than that, and always re-checks the free-flagged ones.
-    """
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=recheck_days)).isoformat() if recheck_days else None
-    ranked = []
+def _probe_targets(cache: list, wanted=None) -> list:
+    """Models to send a chat probe to, at most FREE_SCAN_PROBE_CAP (manual scans only)."""
+    targets = []
     for m in cache:
         if not isinstance(m, dict) or not m.get("id") or not endpoint_monitor.is_chat_model(m["id"]):
             continue
@@ -9114,15 +9108,8 @@ def _probe_targets(cache: list, wanted=None, recheck_days: Optional[int] = None)
         info = m.get("free_info") or {}
         if not wanted and info.get("source") == "listing_price" and info.get("value") is True:
             continue        # the price list already proves it, no call needed
-        probe = m.get("probe") or {}
-        if cutoff is not None and not wanted:
-            fresh_enough = probe.get("checked_at", "") >= cutoff
-            if fresh_enough and "free" not in (m.get("tags") or []):
-                continue
-        ranked.append((bool(probe), probe.get("checked_at", ""), m["id"]))
-    if cutoff is not None:
-        ranked.sort()
-    return [r[2] for r in ranked][:FREE_SCAN_PROBE_CAP]
+        targets.append(m["id"])
+    return targets[:FREE_SCAN_PROBE_CAP]
 
 
 async def _availability_check(conn: dict, api_key: str, cache: list) -> dict:
@@ -9202,17 +9189,11 @@ async def _scheduled_scan_connection(conn: dict) -> dict:
     out["evidence"] = await _apply_rotor_evidence(fresh, cache)
     out["availability"] = await _availability_check(fresh, key, cache)
     await db.update_connection_models_cache(conn["id"], conn["user_id"], cache)
-    if fresh.get("billing_mode") == "free_account":
-        targets = _probe_targets(cache, None, FREE_RECHECK_DAYS)
-        out["probed"] = len(targets)
-        if targets:
-            run_id = await db.create_probe_run(conn["id"], conn["user_id"], "free_scan", triggered_by="schedule")
-            await _free_scan_job(run_id, fresh, key, targets)
     return out
 
 
 async def free_models_scan_all(triggered_by: str = "schedule") -> list:
-    """Refresh and re-evaluate every connection. Chat probes (they cost tokens) only on declared free accounts."""
+    """Refresh and re-evaluate every connection. Sends no request that generates tokens: a model may turn paid."""
     if _free_scan_all_lock.locked():
         return [{"skipped": "a scan is already running"}]
     async with _free_scan_all_lock:

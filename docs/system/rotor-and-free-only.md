@@ -79,11 +79,9 @@ MoE Admin refreshes every connection once a day (first run 15 minutes after star
    answer 400 for everything; there the check stays silent.
 3. **Payment refusals the Rotor met in live traffic** (HTTP 402) are folded into the list: the model loses its *free*
    tag, unless a user set that tag by hand.
-4. **Chat probes** (they cost tokens when the model answers) go only to connections declared as *free account*.
-   Per run: models never probed, models whose last probe is older than `FREE_RECHECK_DAYS`, and all free-flagged ones.
-
-A refusal for payment counts on every account, because a refused call costs nothing. A successful probe counts as
-"free" only on a declared free account.
+The update never sends a request that generates tokens, so nothing can be billed if a model turns paid later. Chat
+probes exist only as a manual action (*Scan with chat probe* in the Free-model list, declared free accounts only).
+Their results stay in the list, and the daily update keeps them.
 
 Run it now: `POST /api/endpoint-monitoring/free-scan-all` (MoE Admin).
 
@@ -95,5 +93,4 @@ Run it now: `POST /api/endpoint-monitoring/free-scan-all` (MoE Admin).
 | `FREE_SCAN_PROBE_CAP` | `200` | Models one chat probe run of the Free-model list may call (admin service). |
 | `FREE_MODELS_SCAN_INTERVAL_S` | `86400` | Interval of the daily update (`0` disables it). |
 | `FREE_MODELS_SCAN_DELAY_S` | `900` | Wait after start before the first run. |
-| `FREE_RECHECK_DAYS` | `7` | Age after which a probe result is checked again. |
 | `AVAILABILITY_CHECK_CAP` | `600` | Models per connection the availability check covers. |
