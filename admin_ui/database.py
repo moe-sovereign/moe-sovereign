@@ -342,6 +342,8 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS conversation_log_retention_days INTEG
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS dynamic_routing    BOOLEAN NOT NULL DEFAULT FALSE;
 -- Local-only compliance flag on API keys (restrict dynamic router to local endpoints)
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS local_only_routing BOOLEAN NOT NULL DEFAULT FALSE;
+-- free_only: the key may only use models flagged free (see services/free_policy.py)
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS free_only BOOLEAN NOT NULL DEFAULT FALSE;
 -- Per-key Ollama num_ctx override for native model calls (0 = use model default)
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS native_num_ctx INTEGER NOT NULL DEFAULT 0;
 -- NULL retains the historical adapter behavior for existing keys.
@@ -353,6 +355,9 @@ ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS is_archived BOOLEAN NOT NULL DEFAU
 
 -- Connection-level rate limit config for tagged models (JSON: {max_requests, period_amount, period_unit, tagged})
 ALTER TABLE user_api_connections ADD COLUMN IF NOT EXISTS rate_limit_config TEXT NOT NULL DEFAULT '{}';
+-- free_account | prepaid | postpaid | unknown: only free_account allows chat probes to find free models
+ALTER TABLE user_api_connections ADD COLUMN IF NOT EXISTS billing_mode TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE user_api_connections ADD COLUMN IF NOT EXISTS balance_json TEXT;
 
 -- Global auto-detected tags on model metadata (free, vision, agentic, reasoning, code)
 ALTER TABLE model_metadata ADD COLUMN IF NOT EXISTS tags TEXT[] NOT NULL DEFAULT '{}';
@@ -1183,7 +1188,7 @@ async def create_api_key(user_id: str, label: str = "") -> tuple[str, dict]:
     key_dict = {"id": kid, "user_id": user_id, "key_prefix": key_prefix,
                 "label": label, "is_active": True, "created_at": now,
                 "last_used_at": None, "expires_at": None, "cc_profile_id": None,
-                "dynamic_routing": False, "local_only_routing": False, "native_num_ctx": 0, "native_context_mode": "raw"}
+                "dynamic_routing": False, "local_only_routing": False, "free_only": False, "native_num_ctx": 0, "native_context_mode": "raw"}
     return raw, key_dict
 
 
@@ -1193,7 +1198,7 @@ async def list_api_keys(user_id: str) -> list[dict]:
         async with conn.cursor() as cur:
             await cur.execute(
                 "SELECT id,user_id,key_prefix,label,is_active,is_archived,created_at,last_used_at,expires_at,"
-                "cc_profile_id,dynamic_routing,local_only_routing,native_num_ctx,native_context_mode "
+                "cc_profile_id,dynamic_routing,local_only_routing,free_only,native_num_ctx,native_context_mode "
                 "FROM api_keys WHERE user_id=%s AND is_archived=FALSE ORDER BY created_at DESC",
                 (user_id,),
             )
@@ -1249,7 +1254,7 @@ async def get_active_key_hashes(user_id: str) -> list[dict]:
     async with _get_pool().connection() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
-                "SELECT id, key_hash, cc_profile_id, dynamic_routing, local_only_routing, native_num_ctx, native_context_mode "
+                "SELECT id, key_hash, cc_profile_id, dynamic_routing, local_only_routing, free_only, native_num_ctx, native_context_mode "
                 "FROM api_keys WHERE user_id=%s AND is_active=TRUE",
                 (user_id,),
             )
@@ -1319,6 +1324,20 @@ async def set_api_key_dynamic_routing(key_id: str, user_id: str, enabled: bool) 
         async with conn.cursor() as cur:
             await cur.execute(
                 "UPDATE api_keys SET dynamic_routing=%s WHERE id=%s AND user_id=%s",
+                (enabled, key_id, user_id),
+            )
+            ok = cur.rowcount > 0
+    if ok:
+        await sync_user_to_redis(user_id)
+    return ok
+
+
+async def set_api_key_free_only(key_id: str, user_id: str, enabled: bool) -> bool:
+    """Restrict an API key to models flagged free (services/free_policy.py)."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "UPDATE api_keys SET free_only=%s WHERE id=%s AND user_id=%s",
                 (enabled, key_id, user_id),
             )
             ok = cur.rowcount > 0
@@ -1951,6 +1970,14 @@ async def update_model_tags_in_cache(conn_id: str, user_id: str, model_id: str, 
     for m in models:
         if isinstance(m, dict) and m.get("id") == model_id:
             m["tags"] = list(dict.fromkeys(tags))  # deduplicate, preserve order
+            try:
+                import model_pricing
+            except ImportError:  # repository layout
+                from admin_ui import model_pricing
+            # a choice against the automatic free verdict is kept on every later refresh
+            m["free_locked"] = model_pricing.user_disagrees(m["tags"], m.get("free_info"))
+            if "free" not in m["tags"]:
+                m["free_auto"] = False
             found = True
             break
     if not found:
@@ -1964,6 +1991,27 @@ async def update_model_tags_in_cache(conn_id: str, user_id: str, model_id: str, 
                 (json.dumps(models), now, conn_id, user_id),
             )
     return True
+
+
+async def set_connection_balance(conn_id: str, user_id: str, balance: dict) -> None:
+    """Remember the last balance read from the provider (shown in the portal, no secrets in it)."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("UPDATE user_api_connections SET balance_json=%s WHERE id=%s AND user_id=%s",
+                              (json.dumps(balance), conn_id, user_id))
+
+
+async def set_connection_billing_mode(conn_id: str, user_id: str, mode: str) -> Optional[dict]:
+    """Declare how a connection is billed. Returns the updated row or None."""
+    now = datetime.now(timezone.utc).isoformat()
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "UPDATE user_api_connections SET billing_mode=%s, updated_at=%s "
+                "WHERE id=%s AND user_id=%s RETURNING *",
+                (mode, now, conn_id, user_id),
+            )
+            return await cur.fetchone()
 
 
 async def update_connection_rate_limit(conn_id: str, user_id: str, rate_limit_config: dict) -> Optional[dict]:
@@ -2234,6 +2282,7 @@ async def sync_user_to_redis(user_id: str) -> None:
                     "key_cc_profile_id":      rec.get("cc_profile_id") or "",
                     "dynamic_routing":        "1" if rec.get("dynamic_routing") else "0",
                     "local_only_routing":     "1" if rec.get("local_only_routing") else "0",
+                    "free_only":              "1" if rec.get("free_only") else "0",
                     "native_context_mode":    rec.get("native_context_mode") or "",
                     "native_num_ctx":         str(rec.get("native_num_ctx") or 0),
                 })

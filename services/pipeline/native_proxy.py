@@ -285,6 +285,13 @@ async def forward_native(request, body: dict, endpoint: dict, user_ctx: dict, pe
     key_id = user_ctx.get("key_id", "")
     public_model = body["model"]
     local_only = resolve_local_only(permissions, user_ctx)
+    from services import free_policy
+    if free_policy.resolve_free_only(permissions, user_ctx) and not free_policy.endpoint_is_free(
+            endpoint["model"], endpoint["node"], free_policy.connections_of(user_ctx), URL_MAP,
+            free_policy.is_local_url):
+        return JSONResponse({"error": {"code": free_policy.ERR_CODE,
+                                       "message": free_policy.denied_message(f"{endpoint['model']}@{endpoint['node']}")}},
+                            status_code=403)
     if endpoint.get("api_type") == "mcp":
         if not egress_allowed(endpoint, local_only):
             return JSONResponse({"error": {"code": "local_only_violation",
@@ -434,7 +441,11 @@ async def forward_native(request, body: dict, endpoint: dict, user_ctx: dict, pe
         mapped = map_native_upstream_error(exc, node=endpoint["node"], model=endpoint["model"])
         if mapped is None:
             raise
-        return JSONResponse(mapped.body(request_id), status_code=mapped.status_code)
+        failed = JSONResponse(mapped.body(request_id), status_code=mapped.status_code)
+        retry_after = exc.response.headers.get("retry-after") if isinstance(exc, httpx.HTTPStatusError) else None
+        if retry_after:
+            failed.headers["Retry-After"] = retry_after
+        return failed
     finally:
         if not stream_owns_cleanup:
             await finish()

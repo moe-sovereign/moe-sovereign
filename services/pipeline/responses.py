@@ -236,6 +236,13 @@ async def _invoke_pipeline_for_responses(
             403,
         )
     _tmpl_id = _selection["id"]
+    from services import free_policy as _free_policy
+    if _free_policy.resolve_free_only(None, user_ctx):
+        from config import URL_MAP as _URL_MAP
+        _free_bad = _free_policy.template_violations(
+            _selection.get("template") or {}, _free_policy.connections_of(user_ctx), _URL_MAP, _free_policy.is_local_url)
+        if _free_bad:
+            raise _ResponsesPipelineError(_free_policy.denied_message(_free_bad), _free_policy.ERR_CODE, 403)
     user_experts = _resolve_user_experts(
         user_ctx.get("permissions_json", ""),
         override_tmpl_id=_tmpl_id,

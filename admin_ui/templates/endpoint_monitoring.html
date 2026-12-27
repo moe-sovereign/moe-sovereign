@@ -122,6 +122,8 @@
     </div>
   </div>
 </div>
+{% set fm_base = '/api/endpoint-monitoring/connections/' %}
+{% include 'free_models_modal.html' %}
 {% endblock %}
 
 {% block scripts %}
@@ -135,6 +137,7 @@ const EM_I18N = {
   status_error:     {{ t(request, 'em.status.error') | tojson }},
   no_limit:         {{ t(request, 'em.lbl.no_limit') | tojson }},
   free_test:        {{ t(request, 'em.btn.free_test') | tojson }},
+  free_scan:        {{ t(request, 'em.btn.free_scan') | tojson }},
   rl_test:          {{ t(request, 'em.btn.rl_test') | tojson }},
   details:          {{ t(request, 'em.btn.details') | tojson }},
   confirm_rl:       {{ t(request, 'em.confirm.rl') | tojson }},
@@ -309,7 +312,10 @@ function emRenderOverview() {
     const btnRl = emEl('button', EM_I18N.rl_test, 'btn btn-sm btn-outline-warning');
     btnRl.disabled = running;
     btnRl.onclick = () => emTestRateLimit(c);
-    tdAct.append(btnFree, btnRl);
+    const btnList = emEl('button', EM_I18N.free_scan, 'btn btn-sm btn-outline-info me-1');
+    btnList.disabled = c.api_type === 'mcp';
+    btnList.onclick = () => openFreeModels(c.id, c.display_name || c.name);
+    tdAct.append(btnList, btnFree, btnRl);
     tr.appendChild(tdAct);
 
     tbody.appendChild(tr);
@@ -563,14 +569,14 @@ async function emLoadRuns() {
       const tr = document.createElement('tr');
       tr.appendChild(emEl('td', emFmtTime(run.started_at)));
       tr.appendChild(emEl('td', emConnName(run.conn_id)));
-      tr.appendChild(emEl('td', run.kind === 'free_models' ? EM_I18N.free_test : EM_I18N.rl_test));
+      tr.appendChild(emEl('td', run.kind === 'free_models' ? EM_I18N.free_test : (run.kind === 'free_scan' ? EM_I18N.free_scan : EM_I18N.rl_test)));
       const tdS = emEl('td');
       const sc = { running: 'info', done: 'success', error: 'danger' };
       tdS.appendChild(emBadge(EM_I18N['status_' + run.status] || run.status, sc[run.status] || 'secondary'));
       tr.appendChild(tdS);
       const s = run.summary || {};
       let result = '–';
-      if (run.kind === 'free_models' && s.total !== undefined) result = s.ok + '/' + s.total + ' OK';
+      if ((run.kind === 'free_models' || run.kind === 'free_scan') && s.total !== undefined) result = s.ok + '/' + s.total + ' OK';
       if (run.kind === 'rate_limit' && s.verdict) result = EM_I18N.verdict[s.verdict] || s.verdict;
       tr.appendChild(emEl('td', result));
       const tdA = emEl('td', null, 'text-end');

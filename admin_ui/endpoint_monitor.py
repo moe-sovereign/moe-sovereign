@@ -32,7 +32,8 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from datetime import datetime
+from datetime import datetime, timezone
+from urllib.parse import urlparse
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
@@ -60,6 +61,12 @@ _NON_CHAT_HINTS = (
     "embed", "moderation", "tts", "transcribe", "whisper",
     "rerank", "safety", "guard", "reward",
 )
+
+def is_chat_model(model_id: str) -> bool:
+    """False for embeddings, moderation, TTS/ASR, rerankers and safety models: a chat call would only fail."""
+    lowered = (model_id or "").lower()
+    return not any(hint in lowered for hint in _NON_CHAT_HINTS)
+
 
 RATE_LIMIT_UNIT_SECONDS = {"second": 1, "minute": 60, "hour": 3600}
 
@@ -269,15 +276,21 @@ def select_free_models(models_cache: list) -> Tuple[List[str], List[str]]:
     skipped: List[str] = []
     seen = set()
     for entry in models_cache or []:
+        info = {}
         if isinstance(entry, str):
             model_id, tags = entry, []
         elif isinstance(entry, dict):
             model_id, tags = entry.get("id") or "", entry.get("tags") or []
+            info = entry.get("free_info") if isinstance(entry.get("free_info"), dict) else {}
         else:
             continue
         if not model_id or model_id in seen:
             continue
-        is_free = "free" in tags or model_id.endswith(":free")
+        tagged = "free" in tags
+        is_free = tagged or model_id.endswith(":free")
+        if is_free and not tagged and info.get("confidence") == "high" and info.get("value") is False:
+            continue    # only the id says free but the price list says paid: a chat probe could cost money.
+                        # An explicit tag is the user's decision (free tiers are not in price lists) and stays.
         if not is_free:
             continue
         seen.add(model_id)
@@ -857,3 +870,106 @@ async def run_rate_limit_test(
     finally:
         if own_client:
             await client.aclose()
+
+
+# ── Account balance (read-only; no model call, no tokens) ───────────────────────────────────────────────
+
+class _BalanceError(Exception):
+    pass
+
+
+def _money(value) -> Optional[float]:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+async def _get_json(client: httpx.AsyncClient, url: str, headers: dict) -> dict:
+    resp = await client.get(url, headers=headers)
+    if resp.status_code != 200:
+        raise _BalanceError(f"HTTP {resp.status_code}")
+    try:
+        data = resp.json()
+    except ValueError:
+        raise _BalanceError("answer is not JSON")
+    return data if isinstance(data, dict) else {}
+
+
+async def _balance_openrouter(client, origin: str, headers: dict) -> Dict[str, float]:
+    data = (await _get_json(client, origin + "/api/v1/credits", headers)).get("data") or {}
+    total, used = _money(data.get("total_credits")), _money(data.get("total_usage"))
+    if total is None or used is None:
+        raise _BalanceError("unexpected answer")
+    return {"USD": round(total - used, 6)}
+
+
+async def _balance_deepseek(client, origin: str, headers: dict) -> Dict[str, float]:
+    amounts: Dict[str, float] = {}
+    for info in (await _get_json(client, origin + "/user/balance", headers)).get("balance_infos") or []:
+        cur, value = (info or {}).get("currency"), _money((info or {}).get("total_balance"))
+        if cur and value is not None:
+            amounts[cur] = round(amounts.get(cur, 0.0) + value, 6)
+    if not amounts:
+        raise _BalanceError("unexpected answer")
+    return amounts
+
+
+async def _balance_ollama(client, origin: str, headers: dict) -> Dict[str, float]:
+    data = await _get_json(client, origin + "/api/balance", headers)
+    included = _money((data.get("included") or {}).get("balance_usd"))
+    purchased = _money((data.get("purchased") or {}).get("balance_usd"))
+    if included is None and purchased is None:
+        raise _BalanceError("plan without a money balance")
+    return {"USD": round((included or 0.0) + (purchased or 0.0), 6)}
+
+
+# Providers whose balance endpoint was tried against a real account. Anything else answers "not supported".
+BALANCE_ADAPTERS = {
+    "openrouter.ai": _balance_openrouter,
+    "api.deepseek.com": _balance_deepseek,
+    "ollama.com": _balance_ollama,
+}
+
+
+def balance_supported(url: str) -> bool:
+    return (urlparse(url or "").hostname or "").lower() in BALANCE_ADAPTERS
+
+
+async def fetch_balance(url: str, api_key: str, *, client: Optional[httpx.AsyncClient] = None,
+                        timeout_s: float = 15.0) -> dict:
+    """{supported, ok, amounts: {currency: value}, checked_at, error?} - the key only goes to the connection's own host."""
+    parsed = urlparse(url or "")
+    adapter = BALANCE_ADAPTERS.get((parsed.hostname or "").lower())
+    if adapter is None:
+        return {"supported": False}
+    out: dict = {"supported": True, "ok": False, "checked_at": datetime.now(timezone.utc).isoformat()}
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    own = client is None
+    client = client or httpx.AsyncClient(timeout=timeout_s)
+    try:
+        out["amounts"] = await adapter(client, origin, headers)
+        out["ok"] = True
+    except _BalanceError as exc:
+        out["error"] = str(exc)
+    except (httpx.HTTPError, ValueError) as exc:
+        out["error"] = type(exc).__name__
+    finally:
+        if own:
+            await client.aclose()
+    return out
+
+
+def balance_is_zero(balance: Optional[dict]) -> bool:
+    """True only for a successfully read balance of exactly zero in every currency: a debt (negative) or any credit is not."""
+    if not isinstance(balance, dict) or not balance.get("ok"):
+        return False
+    amounts = balance.get("amounts") or {}
+    return bool(amounts) and all(-1e-9 <= v <= 1e-9 for v in amounts.values())
+
+
+def balance_usd(balance: Optional[dict]) -> Optional[float]:
+    if isinstance(balance, dict) and balance.get("ok"):
+        return (balance.get("amounts") or {}).get("USD")
+    return None

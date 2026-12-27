@@ -662,6 +662,16 @@ async def _save_template_to_db_and_cache(name: str, desc: str, config: dict, rea
     return tmpl_id
 
 
+def _free_only_pool(models: list, user_connections: Optional[dict]) -> list:
+    """Candidates a ``free_only`` key may be routed to.
+
+    Connection models were already reduced to the free-flagged ones by the caller; of the admin hosts only
+    private-network hosts remain (no per-token bill).
+    """
+    owned = set(user_connections or {})
+    return [m for m in models if m.get("is_local") or m.get("endpoint") in owned]
+
+
 def _is_local_url(url: str) -> bool:
     """Determine if a URL points to a local or internal network endpoint."""
     if not url:
@@ -1032,6 +1042,7 @@ async def get_dynamic_template(
     user_conns_only: bool = False,
     deliberation_activation: str = "adaptive",
     query_embedding: Optional[Sequence[float]] = None,
+    free_only: bool = False,
 ) -> Optional[dict]:
     """Main service entrypoint: matching, ONNX routing, cluster mapping, scoring and allocation.
 
@@ -1151,6 +1162,8 @@ async def get_dynamic_template(
                 models.extend(user_pool)
                 logger.debug("Dynamic routing: added %d models from user connections", len(user_pool))
 
+        if free_only:
+            models = _free_only_pool(models, user_connections)
         if not models:
             logger.warning("Dynamic routing: no active models discovered on endpoints.")
             return None
