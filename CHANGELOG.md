@@ -23,6 +23,10 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **BREAKING: `GET /v1/models` without an API key** lists only the models of the globally configured inference nodes (live, sleeping nodes left out) instead of every row of `model_metadata`. `PUBLIC_MODELS_MODE` selects the behaviour: `local` (default), `none` (empty list) or `metadata` (former behaviour). Clients that read context windows from the key-less list need a key or `PUBLIC_MODELS_MODE=metadata`.
+- **An invalid API key on `GET /v1/models` returns 401** instead of silently falling back to the key-less list.
+- Every entry carries `moe.source` (`connection`, `endpoint`, `mcp`, `mode`, `local`), and models flagged free carry `tags: ["free"]` and `moe.free: true` (from the connection's tags, a `:free` / `-free` model id, or the OpenCode bridge), so clients can filter. `GET /v1/models/{id}` now also answers for models of the user's connections, the same set the list shows.
+
 - **Harness bridge: prompts go over stdin** (Claude, Codex, Grok, Antigravity) instead of one command-line argument, which Linux caps at 128 KiB. `MCP_NATIVE_MAX_PROMPT_CHARS` defaults to 800000 characters (about 200000 tokens, reported as the context window of these models); Copilot and OpenCode keep the argument and the 100000 limit (`MCP_NATIVE_ARGV_MAX_PROMPT_CHARS`). `HARNESS_MCP_MAX_PROMPT` defaults to 1000000.
 - Grok API errors (for example a 403 refusal) are returned as errors instead of an empty answer.
 
