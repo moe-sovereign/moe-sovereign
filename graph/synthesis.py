@@ -279,7 +279,7 @@ _MERGER_BEST_MEMBER_PREFIX = (
 
 async def merger_node(state_: AgentState):
     from datetime import datetime
-    from parsing import _extract_usage, _parse_expert_confidence, _expert_category, _dedup_by_category, _collect_conflicts, _improvement_ratio
+    from parsing import _extract_usage, _parse_expert_confidence, _expert_category, _dedup_by_category, _collect_conflicts, _improvement_ratio, _is_expert_failure, _expert_failure_model
     from metrics import PROM_TOKENS
     from config import KAFKA_TOPIC_REQUESTS
     async def _ol_start(*a, **kw): return None   # lineage module removed in c2 clean-cut
@@ -331,6 +331,17 @@ async def merger_node(state_: AgentState):
     _all_expert_raw = state_.get("expert_results") or []
     _ensemble_raw   = [r for r in _all_expert_raw if re.match(r'\[ENSEMBLE:', r)]
     _normal_raw     = [r for r in _all_expert_raw if not re.match(r'\[ENSEMBLE:', r)]
+    # Failed experts are recorded in task_events; their error text is neither
+    # an answer for the judge nor a violation of the expert_to_judge contract.
+    _failed_raw     = [r for r in _normal_raw if _is_expert_failure(r)]
+    if _failed_raw:
+        _normal_raw = [r for r in _normal_raw if not _is_expert_failure(r)]
+        logger.info(
+            "Merger: %d failed expert result(s) excluded: %s",
+            len(_failed_raw),
+            ", ".join(_expert_failure_model(r) for r in _failed_raw[:8]),
+        )
+        logger.debug("Merger: excluded expert failures: %s", _failed_raw)
     expert_results  = _dedup_by_category(_normal_raw)
     ensemble_results = _ensemble_raw   # all ensemble results unfiltered to merger
 

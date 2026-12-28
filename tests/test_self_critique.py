@@ -97,3 +97,81 @@ def test_first_round_unaffected():
     from graph.synthesis import _should_replan
     state = _state(trust_verdict="PROCEED_WITH_ASSUMPTION", self_critique_round=0, self_critique_max=2)
     assert _should_replan(state) == "self_critique"
+
+
+_FAILED_EXPERTS = [
+    "[provider-model-a ERROR]: Error code: 402 - {'error': {'message': 'Add usage credits'}}",
+    "[provider-model-b ERROR]: Error code: 429 - {'error': {'message': 'Rate limit exceeded'}}",
+]
+
+
+def _failed_plan_state(**kwargs):
+    return _state(
+        trust_verdict="BLOCK",
+        trust_score=0.0,
+        plan=[{"id": "task-1", "task": "Reply with: TEST OK", "category": "general"}],
+        expert_results=list(_FAILED_EXPERTS),
+        task_events=[{"task_id": "task-1", "category": "general", "status": "failed",
+                      "iteration": 0, "reason": "no_expert_result", "models": []}],
+        **kwargs,
+    )
+
+
+def _merger_state(**kwargs):
+    return _failed_plan_state(
+        input="TEST OK", response_id="t-no-evidence", mode="default",
+        complexity_level="trivial", chat_history=[], conflict_registry=[],
+        graph_context="", web_research="", mcp_result="", cached_facts="",
+        prompt_tokens=0, completion_tokens=0,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    "result, expected",
+    [
+        ("[provider-model-a ERROR]: Error code: 402", True),
+        ("  [model ERROR]: VRAM/HTTP", True),
+        ("[model / general]: The log line read [worker ERROR]: disk full.", False),
+        ("[model / general]: TEST OK", False),
+        ("", False),
+    ],
+)
+def test_is_expert_failure(result, expected):
+    from parsing import _is_expert_failure
+    assert _is_expert_failure(result) is expected
+
+
+def test_expert_failure_model_omits_provider_error_text():
+    from parsing import _expert_failure_model
+    assert _expert_failure_model(_FAILED_EXPERTS[0]) == "provider-model-a"
+    assert _expert_failure_model("[model / general]: TEST OK") == ""
+
+
+class _StopAfterBoundary(Exception):
+    pass
+
+
+@pytest.mark.asyncio
+async def test_merger_passes_only_successful_experts_to_boundary_check(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    import graph.synthesis as synthesis
+    import services.boundary_check as boundary_check
+
+    answer = "[provider-model-c / general]: TEST OK\nCONFIDENCE: high"
+    checked = []
+
+    def _boundary(stage, payload, request_id=""):
+        checked.append(payload["content"])
+        raise _StopAfterBoundary
+
+    monkeypatch.setattr(synthesis, "_record_stage", AsyncMock())
+    monkeypatch.setattr(boundary_check, "check_boundary", _boundary)
+    state = _merger_state()
+    state["expert_results"] = [_FAILED_EXPERTS[0], answer]
+
+    with pytest.raises(_StopAfterBoundary):
+        await asyncio.wait_for(synthesis.merger_node(state), timeout=5.0)
+
+    assert checked == [answer]
