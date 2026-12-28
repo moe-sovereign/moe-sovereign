@@ -148,6 +148,46 @@ def test_expert_failure_model_omits_provider_error_text():
     assert _expert_failure_model("[model / general]: TEST OK") == ""
 
 
+def test_no_self_critique_when_no_expert_answered_and_nothing_was_retrieved():
+    from graph.synthesis import _should_replan
+    assert _should_replan(_failed_plan_state()) == "critic"
+
+
+def test_self_critique_still_runs_when_retrieval_context_exists():
+    from graph.synthesis import _should_replan
+    state = _failed_plan_state(web_research="Source: https://example.org/test-ok")
+    assert _should_replan(state) == "self_critique"
+
+
+def test_no_evidence_check_inactive_while_agentic_rounds_remain():
+    from graph.synthesis import _open_tasks_without_evidence
+    state = _failed_plan_state(max_agentic_rounds=2, agentic_iteration=0)
+    assert _open_tasks_without_evidence(state) == []
+    state = _failed_plan_state(max_agentic_rounds=2, agentic_iteration=2)
+    assert [t["task_id"] for t in _open_tasks_without_evidence(state)] == ["task-1"]
+
+
+@pytest.mark.asyncio
+async def test_merger_skips_synthesis_without_expert_result_or_context(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    import graph.synthesis as synthesis
+    import services.boundary_check as boundary_check
+
+    judge = AsyncMock()
+    boundary = MagicMock(return_value=[])
+    monkeypatch.setattr(synthesis, "_invoke_judge_with_retry", judge)
+    monkeypatch.setattr(synthesis, "_record_stage", AsyncMock())
+    monkeypatch.setattr(boundary_check, "check_boundary", boundary)
+
+    result = await asyncio.wait_for(synthesis.merger_node(_merger_state()), timeout=5.0)
+
+    assert result["final_response"] == ""
+    assert result["trust_verdict"] == "BLOCK"
+    judge.assert_not_awaited()
+    boundary.assert_not_called()
+
+
 class _StopAfterBoundary(Exception):
     pass
 
