@@ -69,6 +69,7 @@ def _judge_messages(prompt) -> list[dict]:
 
 
 from services.llm_instances import judge_llm, planner_llm
+from services.endpoint_options import accepts_ollama_options, declared_api_type
 from services.model_capabilities import (
     apply_ollama_structured_capability,
     enforce_streaming_capability,
@@ -719,7 +720,7 @@ async def _invoke_llm_with_fallback(
 def _url_api_type(url: str) -> str:
     """Return api_type for a base URL by reverse-matching INFERENCE_SERVERS_LIST.
     Strips the trailing /v1 segment for comparison so both URL forms match.
-    Defaults to 'ollama' — all internal nodes are Ollama unless explicitly configured."""
+    Defaults to 'ollama' for unknown URLs."""
     if not url:
         return "ollama"
     base = url.rstrip("/").removesuffix("/v1")
@@ -728,6 +729,15 @@ def _url_api_type(url: str) -> str:
         if s_base and s_base == base:
             return s.get("api_type", "ollama")
     return "ollama"
+
+
+def _endpoint_api_type(url: str, token: str = "") -> str:
+    """Like _url_api_type, but a URL that is not a configured server is classified
+    by accepts_ollama_options: a public URL with a real API key (a private user
+    connection such as NVIDIA NIM) is an OpenAI-compatible API without /api/chat."""
+    if declared_api_type(url):
+        return _url_api_type(url)
+    return "ollama" if accepts_ollama_options(url, token) else "openai"
 
 
 async def _invoke_judge_with_retry(
@@ -773,7 +783,7 @@ async def _invoke_judge_with_retry(
                 _jt  = _node.get("token", "ollama")
                 logger.info("🌐 Floating judge: %s → %s", _jm, _node["name"])
             _j_url_base = (_ju or "").rstrip("/")
-            _j_api_type = _url_api_type(_j_url_base)
+            _j_api_type = _endpoint_api_type(_j_url_base, _jt)
 
             # Sovereignty guard: covers both the native-Ollama branch below and
             # the ChatOpenAI/_invoke_llm_with_fallback branch further down —
@@ -1366,7 +1376,7 @@ async def _invoke_planner_with_retry(
         _pt = _node.get("token", "ollama")
         logger.info("🌐 Floating planner: %s → %s", _pm, _node["name"])
     _p_url_base = (_pu or "").rstrip("/")
-    _p_api_type = _url_api_type(_p_url_base)
+    _p_api_type = _endpoint_api_type(_p_url_base, _pt)
 
     # Sovereignty guard — same reasoning as _invoke_judge_with_retry: covers
     # both the native-Ollama branch below and the ChatOpenAI/
@@ -1555,7 +1565,8 @@ def _inject_habe_prefix_embeddings(opts: dict, state_: Optional[dict] = None) ->
     return
 
 
-def _judge_model_kw(model: str, state_num_ctx: int = 0, state_: Optional[dict] = None) -> dict:
+def _judge_model_kw(model: str, state_num_ctx: int = 0, state_: Optional[dict] = None,
+                    url: str = "", token: str = "") -> dict:
     """Return kwargs to spread (**) directly into ChatOpenAI for a judge call.
 
     Contains model_kwargs (max_tokens) and, when ctx is known, extra_body as a
@@ -1566,8 +1577,11 @@ def _judge_model_kw(model: str, state_num_ctx: int = 0, state_: Optional[dict] =
     Priority: state_num_ctx (per-template) > JUDGE_NUM_CTX (global env) > static table.
     Clamps the resolved context window to the model's VRAM-safe context limit (or explicit tag in model name)
     to prevent overloading VRAM for large models (e.g. 70B).
+    No options are sent to endpoints that do not accept them (accepts_ollama_options).
     """
     out: dict = {"max_tokens": MAX_JUDGE_TOKENS}
+    if not accepts_ollama_options(url, token):
+        return out
     ctx = resolve_requested_ctx(model, state_num_ctx, JUDGE_NUM_CTX, label="judge")
     opts = {}
     if ctx > 0:
@@ -1579,7 +1593,8 @@ def _judge_model_kw(model: str, state_num_ctx: int = 0, state_: Optional[dict] =
     return out
 
 
-def _planner_model_kw(model: str, state_num_ctx: int = 0, state_: Optional[dict] = None) -> dict:
+def _planner_model_kw(model: str, state_num_ctx: int = 0, state_: Optional[dict] = None,
+                      url: str = "", token: str = "") -> dict:
     """Return kwargs to spread (**) directly into ChatOpenAI for a planner call.
 
     Same contract as _judge_model_kw: extra_body is a top-level key, not nested
@@ -1588,8 +1603,11 @@ def _planner_model_kw(model: str, state_num_ctx: int = 0, state_: Optional[dict]
 
     Priority: state_num_ctx (per-template) > PLANNER_NUM_CTX (global env) > static table.
     Clamps the resolved context window to the model's VRAM-safe context limit to prevent VRAM overflow.
+    No options are sent to endpoints that do not accept them (accepts_ollama_options).
     """
     out: dict = {"max_tokens": MAX_PLANNER_TOKENS}
+    if not accepts_ollama_options(url, token):
+        return out
     ctx = resolve_requested_ctx(model, state_num_ctx, PLANNER_NUM_CTX, label="planner")
     opts: dict = {"num_predict": MAX_PLANNER_TOKENS}
     if ctx > 0:
@@ -1616,7 +1634,7 @@ async def _get_judge_llm(state: "AgentState") -> "ChatOpenAI":
             logger.info("⚡ Judge endpoint degraded — returning fallback LLM directly")
             return await _get_fallback_llm(JUDGE_TIMEOUT)
         return ChatOpenAI(model=m, base_url=u, api_key=t, timeout=JUDGE_TIMEOUT,
-                          **_judge_model_kw(m, _state_num_ctx, state))
+                          **_judge_model_kw(m, _state_num_ctx, state, u, t))
     if m and not u:
         # Floating judge: discover the best node for this model
         all_eps = [s["name"] for s in INFERENCE_SERVERS_LIST]
@@ -1625,14 +1643,14 @@ async def _get_judge_llm(state: "AgentState") -> "ChatOpenAI":
         _tok = node.get("token", "ollama")
         logger.info(f"🌐 Floating judge: {m} → {node['name']}")
         return ChatOpenAI(model=m, base_url=_url, api_key=_tok, timeout=JUDGE_TIMEOUT,
-                          **_judge_model_kw(m, _state_num_ctx, state))
+                          **_judge_model_kw(m, _state_num_ctx, state, _url, _tok))
     # No model override — if num_ctx differs from global, create a fresh instance
     if _state_num_ctx > 0:
         from services.llm_instances import _judge_num_ctx as _global_judge_ctx
         if _state_num_ctx != _global_judge_ctx:
             return ChatOpenAI(model=JUDGE_MODEL, base_url=JUDGE_URL, api_key=JUDGE_TOKEN,
                               timeout=JUDGE_TIMEOUT,
-                              **_judge_model_kw(JUDGE_MODEL, _state_num_ctx, state))
+                              **_judge_model_kw(JUDGE_MODEL, _state_num_ctx, state, JUDGE_URL, JUDGE_TOKEN))
     return judge_llm
 
 
@@ -1650,7 +1668,7 @@ async def _get_planner_llm(state: "AgentState") -> "ChatOpenAI":
             logger.info("⚡ Planner endpoint degraded — returning fallback LLM directly")
             return await _get_fallback_llm(PLANNER_TIMEOUT)
         return ChatOpenAI(model=m, base_url=u, api_key=t, timeout=PLANNER_TIMEOUT,
-                          **_planner_model_kw(m, _state_num_ctx, state))
+                          **_planner_model_kw(m, _state_num_ctx, state, u, t))
     if m and not u:
         # Floating planner: discover the best node for this model
         all_eps = [s["name"] for s in INFERENCE_SERVERS_LIST]
@@ -1659,14 +1677,15 @@ async def _get_planner_llm(state: "AgentState") -> "ChatOpenAI":
         _tok = node.get("token", "ollama")
         logger.info(f"🌐 Floating planner: {m} → {node['name']}")
         return ChatOpenAI(model=m, base_url=_url, api_key=_tok, timeout=PLANNER_TIMEOUT,
-                          **_planner_model_kw(m, _state_num_ctx, state))
+                          **_planner_model_kw(m, _state_num_ctx, state, _url, _tok))
     # No model override — if num_ctx differs from global, create a fresh instance
     if _state_num_ctx > 0:
         from services.llm_instances import _planner_num_ctx as _global_planner_ctx
         if _state_num_ctx != _global_planner_ctx:
+            from config import PLANNER_MODEL, PLANNER_URL, PLANNER_TOKEN
             return ChatOpenAI(model=PLANNER_MODEL, base_url=PLANNER_URL, api_key=PLANNER_TOKEN,
                               timeout=PLANNER_TIMEOUT,
-                              **_planner_model_kw(PLANNER_MODEL, _state_num_ctx, state))
+                              **_planner_model_kw(PLANNER_MODEL, _state_num_ctx, state, PLANNER_URL, PLANNER_TOKEN))
     return planner_llm
 
 

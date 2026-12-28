@@ -25,7 +25,7 @@ from config import (
     _CLAUDE_CODE_TOOL_URL, _CLAUDE_CODE_TOOL_TOKEN, _CLAUDE_CODE_REASONING_URL,
     JUDGE_TIMEOUT, EXPERT_TIMEOUT, PLANNER_TIMEOUT,
     JUDGE_MODEL, JUDGE_URL, JUDGE_TOKEN, JUDGE_NUM_CTX,
-    PLANNER_MODEL, PLANNER_URL, PLANNER_TOKEN, PLANNER_NUM_CTX,
+    PLANNER_MODEL, PLANNER_URL, PLANNER_TOKEN,
     URL_MAP, TOKEN_MAP, API_TYPE_MAP, INFERENCE_SERVERS_LIST,
     MODES, _MODEL_ID_TO_MODE, _CLAUDE_PRETTY_NAMES, _model_display_name,
     MAX_GRAPH_CONTEXT_CHARS, MCP_URL, GRAPH_VIA_MCP, EXPERTS,
@@ -357,7 +357,9 @@ async def _cc_expert_preanalysis(
                     ],
                     "stream":     False,
                     "max_tokens": 800,
-                    "extra_body": {"options": {"num_ctx": PLANNER_NUM_CTX or 16384}},
+                    # No options/extra_body: a raw JSON body has no extra_body
+                    # (Ollama ignored it), and cloud APIs such as NVIDIA NIM
+                    # reject unknown fields with HTTP 400.
                 },
                 headers={"Authorization": f"Bearer {planner_token}"},
             )

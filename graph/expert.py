@@ -52,6 +52,7 @@ from services.inference import (
     _mark_endpoint_degraded, _endpoint_is_degraded,
     _audit_create, _audit_complete, _ollama_answer_content,
 )
+from services.endpoint_options import accepts_ollama_options
 from services.routing import (
     _resolve_user_experts, _resolve_template_prompts, _server_info, _is_endpoint_error,
 )
@@ -690,8 +691,18 @@ async def expert_worker(state_: AgentState):
                                 break
                 except Exception:
                     pass  # non-fatal — fall through to the adaptive ctx
-            _extra_body = {"options": {"num_ctx": _expert_ctx_for_api}} if _expert_ctx_for_api > 0 else {}
-            if state_.get("enable_habe"):
+            # Strict OpenAI-compatible cloud APIs reject Ollama's ``options``
+            # with HTTP 400. The LiteLLM gateway keeps its previous behaviour:
+            # it forwards options to the Ollama backends behind it.
+            _send_options = accepts_ollama_options(
+                url, token,
+                "" if LITELLM_URL and not model_cfg.get("_user_conn_url") else api_type,
+            )
+            _extra_body = (
+                {"options": {"num_ctx": _expert_ctx_for_api}}
+                if _send_options and _expert_ctx_for_api > 0 else {}
+            )
+            if _send_options and state_.get("enable_habe"):
                 from services.inference import _inject_habe_prefix_embeddings
                 _opts = _extra_body.setdefault("options", {})
                 _inject_habe_prefix_embeddings(_opts, state_)
