@@ -364,3 +364,140 @@ async def test_routellm_template_routing_integration():
         assert "path=weak" in tmpl["reasoning_trace"]
         assert tmpl["experts"]["general"]["models"][0]["model"] == "model_small:8b"
 
+
+# The semantic template cache matches on prompt text only and is shared by all
+# users and routing scopes; a hit must still respect the requesting key's scope.
+_OWN_CONN = {"own-cloud": {"url": "https://api.example.com/v1", "models_cache": [
+    {"id": "chat-120b", "tags": ["free"]}, {"id": "chat-8b"},
+]}}
+_SCOPE_SERVERS = [{"name": "LAN-GPU", "url": "http://localhost:11434"},
+                  {"name": "OPS-CLOUD", "url": "https://api.example.com/v1"}]
+
+
+def _tmpl(expert_model, expert_ep, planner="lan-model:30b", judge="lan-model:30b"):
+    return {"planner_model": planner, "judge_model": judge,
+            "experts": {"general": {"models": [{"model": expert_model, "endpoint": expert_ep, "role": "primary"}]}}}
+
+
+def _scope(config, user_connections=None, **flags):
+    from services import dynamic_router as dr
+
+    kw = {"local_only": False, "global_only": False, "user_conns_only": False, "free_only": False}
+    kw.update(flags)
+    with patch.object(dr, "INFERENCE_SERVERS_LIST", _SCOPE_SERVERS):
+        endpoints = {} if kw["user_conns_only"] else dr._global_endpoint_locality([])
+        return dr._template_scope_violation(
+            config, user_connections=user_connections, global_endpoints=endpoints, **kw
+        )
+
+
+def test_template_scope_violation_follows_routing_scope():
+    lan_tmpl = _tmpl("lan-model:8b", "LAN-GPU")
+    own_tmpl = _tmpl("chat-120b", "own-cloud", "chat-120b@own-cloud", "chat-120b@own-cloud")
+
+    assert _scope(lan_tmpl) is None
+    assert "not a user connection" in _scope(lan_tmpl, _OWN_CONN, user_conns_only=True)
+    # Planner/judge without endpoint float over the global endpoints.
+    assert "not a user connection" in _scope(_tmpl("chat-120b", "own-cloud"), _OWN_CONN, user_conns_only=True)
+    assert _scope(own_tmpl, _OWN_CONN, user_conns_only=True) is None
+    # Another user's connection, or a model this user's connection does not offer.
+    assert "not available" in _scope(own_tmpl)
+    assert "not offered" in _scope(_tmpl("other-model", "own-cloud"), _OWN_CONN)
+    assert "not available" in _scope(own_tmpl, _OWN_CONN, global_only=True)
+    assert "not local" in _scope(_tmpl("big", "OPS-CLOUD"), local_only=True)
+    assert "not local" in _scope(own_tmpl, _OWN_CONN, local_only=True)
+
+
+def test_template_scope_violation_keeps_free_only_keys_off_paid_endpoints():
+    assert "not free" in _scope(_tmpl("big", "OPS-CLOUD"), free_only=True)
+    assert "not free" in _scope(_tmpl("chat-8b", "own-cloud"), _OWN_CONN, free_only=True)
+    assert _scope(_tmpl("lan-model:8b", "LAN-GPU"), free_only=True) is None
+    assert _scope(_tmpl("chat-120b", "own-cloud", "chat-120b@own-cloud"), _OWN_CONN, free_only=True) is None
+
+
+@pytest.mark.asyncio
+async def test_template_candidates_skip_distant_hits():
+    from services import dynamic_router as dr
+
+    coll = MagicMock()
+    coll.query.return_value = {"ids": [["a", "b", "c"]], "distances": [[0.05, 0.1, 0.3]],
+                               "metadatas": [[{"name": "A"}, {"name": "B"}, {"name": "C"}]]}
+    with patch.object(dr, "_template_collection", coll):
+        assert await dr._match_template_candidates("x") == [("a", "A"), ("b", "B")]
+
+
+@pytest.mark.asyncio
+async def test_out_of_scope_cache_hit_falls_through_to_an_in_scope_candidate():
+    from services import dynamic_router as dr
+
+    paid = _tmpl("big", "OPS-CLOUD")
+    local = _tmpl("lan-model:8b", "LAN-GPU")
+    mock_cur = AsyncMock()
+    mock_cur.fetchone.side_effect = [{"config_json": json.dumps(paid)}, {"config_json": json.dumps(local)}]
+    mock_conn = AsyncMock()
+    mock_conn.cursor = MagicMock()
+    mock_conn.cursor.return_value.__aenter__.return_value = mock_cur
+    cluster = AsyncMock(return_value=[])
+    with patch.object(dr, "_onnx_session", MagicMock()), \
+         patch.object(dr, "INFERENCE_SERVERS_LIST", _SCOPE_SERVERS), \
+         patch.object(dr, "MOE_USERDB_URL", "postgresql://x"), \
+         patch.object(dr, "_match_template_candidates",
+                      AsyncMock(return_value=[("moe-dyn-paid", "P"), ("moe-dyn-local", "L")])), \
+         patch.object(dr, "_get_cluster_state", cluster), \
+         patch.object(dr, "_repin_cached_roles", AsyncMock()), \
+         patch.object(dr, "_get_pool", MagicMock()) as pool:
+        pool.return_value.connection.return_value.__aenter__.return_value = mock_conn
+        tmpl = await get_dynamic_template("Explain TCP", free_only=True)
+    assert tmpl["id"] == "moe-dyn-local"
+    assert cluster.await_count == 1  # endpoint scope resolved once for all candidates
+
+
+def _single_expert_session():
+    session = MagicMock()
+    experts = np.zeros((1, 14), dtype=np.float32)
+    experts[0, 4] = 2.0  # general
+    complexity = np.zeros((1, 4), dtype=np.float32)
+    complexity[0, 1] = 5.0
+    session.run.return_value = [experts, complexity, np.zeros((1, 2), dtype=np.float32)]
+    return session
+
+
+def _metadata_pool(rows):
+    conn = AsyncMock()
+    conn.cursor = MagicMock()
+    cur = AsyncMock()
+    cur.fetchall.return_value = rows
+    conn.cursor.return_value.__aenter__.return_value = cur
+    pool = MagicMock()
+    pool.return_value.connection.return_value.__aenter__.return_value = conn
+    return pool
+
+
+@pytest.mark.asyncio
+async def test_compiled_template_outside_its_own_scope_is_not_cached():
+    from services import dynamic_router as dr
+
+    cloud = [{"model_id": "big@OPS-CLOUD", "model_name": "big", "endpoint": "OPS-CLOUD",
+              "is_warmed": False, "is_local": False}]
+    lan = [{"model_id": "lan-model:8b@LAN-GPU", "model_name": "lan-model:8b", "endpoint": "LAN-GPU",
+            "is_warmed": True, "is_local": True}]
+    save = AsyncMock(return_value="moe-dyn-t")
+    with patch.object(dr, "_onnx_session", _single_expert_session()), \
+         patch.object(dr, "INFERENCE_SERVERS_LIST", _SCOPE_SERVERS), \
+         patch.object(dr, "_PLANNER_MODEL_ENV", ""), \
+         patch.object(dr, "_JUDGE_MODEL_ENV", ""), \
+         patch.object(dr, "_embedding_function", MagicMock(return_value=[[0.0] * 384])), \
+         patch.object(dr, "_match_template_candidates", AsyncMock(return_value=[])), \
+         patch.object(dr, "_save_template_to_db_and_cache", save), \
+         patch.object(dr, "_get_pool", _metadata_pool([])), \
+         patch("random.random", return_value=1.0):
+        # local_only without a local model falls back to the cloud model.
+        with patch.object(dr, "_get_cluster_state", AsyncMock(return_value=cloud)):
+            tmpl = await get_dynamic_template("Explain TCP", local_only=True)
+        assert tmpl["experts"]["general"]["models"][0]["endpoint"] == "OPS-CLOUD"
+        assert save.call_args.kwargs["cacheable"] is False
+
+        with patch.object(dr, "_get_cluster_state", AsyncMock(return_value=cloud + lan)):
+            await get_dynamic_template("Explain TCP", local_only=True)
+        assert save.call_args.kwargs["cacheable"] is True
+
