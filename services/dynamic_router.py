@@ -45,6 +45,7 @@ EXPERT_CLASSES = [
 ]
 
 COMPLEXITY_CLASSES = ["trivial", "moderate", "complex", "memory_recall"]
+_NON_CHAT_STRENGTHS = frozenset({"embedding", "image-generation"})
 GATE_CLASSES = ["web_research", "graphrag"]
 
 # Endpoints configuration — fully derived from admin-configured INFERENCE_SERVERS.
@@ -1138,6 +1139,26 @@ def _template_scope_violation(
     return None
 
 
+def _select_user_conn_role_model(meta_choices: list, model_metadata: dict) -> Optional[str]:
+    """Planner/judge model for user-conns-only keys.
+
+    The operator pin (PLANNER_MODEL/JUDGE_MODEL) lives on a global endpoint
+    such a key must not use. Pick from the key's own connections instead:
+    chat models first, then planning-capable and larger models.
+    """
+    if not meta_choices:
+        return None
+
+    def _rank(choice):
+        m, size, family = choice
+        strengths = model_metadata.get(m["model_id"], {}).get("strengths") or []
+        chat = not any(str(s).lower() in _NON_CHAT_STRENGTHS for s in strengths)
+        capable = size >= 30.0 or family in ("qwen", "llama", "deepseek")
+        return (chat, capable, size)
+
+    return max(meta_choices, key=_rank)[0]["model_id"]
+
+
 async def get_dynamic_template(
     prompt: str,
     local_only: bool = False,
@@ -1345,13 +1366,19 @@ async def get_dynamic_template(
         # 1. Select Planner: honour PLANNER_MODEL env var when available, otherwise pick
         #    the largest VRAM-safe model with strong reasoning capabilities.
         planner_meta_choices.sort(key=lambda x: x[1], reverse=True)  # Sort by param_size descending
+        planner_model = None
         if _PLANNER_MODEL_ENV:
             _pinned = _select_pinned_model(
                 [m for m, _s, _f in planner_meta_choices],
                 _PLANNER_MODEL_ENV, _PLANNER_ENDPOINT_ENV, "planner",
             )
-            planner_model = _pinned["model_id"] if _pinned else _PLANNER_MODEL_ENV
-        else:
+            if _pinned:
+                planner_model = _pinned["model_id"]
+            elif not user_conns_only:
+                planner_model = _PLANNER_MODEL_ENV
+        if planner_model is None and user_conns_only and _PLANNER_MODEL_ENV:
+            planner_model = _select_user_conn_role_model(planner_meta_choices, model_metadata)
+        if planner_model is None:
             best_planners = [
                 m for m, size, fam in planner_meta_choices
                 if size <= _vram_limit_b and (size >= 30.0 or fam in ("qwen", "llama", "deepseek"))
@@ -1362,13 +1389,19 @@ async def get_dynamic_template(
         #    the largest VRAM-safe model for quality synthesis.
         judge_meta_choices = list(planner_meta_choices)
         judge_meta_choices.sort(key=lambda x: x[1], reverse=True)  # Sort by param_size descending
+        judge_model = None
         if _JUDGE_MODEL_ENV:
             _pinned = _select_pinned_model(
                 [m for m, _s, _f in judge_meta_choices],
                 _JUDGE_MODEL_ENV, _JUDGE_ENDPOINT_ENV, "judge",
             )
-            judge_model = _pinned["model_id"] if _pinned else _JUDGE_MODEL_ENV
-        else:
+            if _pinned:
+                judge_model = _pinned["model_id"]
+            elif not user_conns_only:
+                judge_model = _JUDGE_MODEL_ENV
+        if judge_model is None and user_conns_only and _JUDGE_MODEL_ENV:
+            judge_model = _select_user_conn_role_model(judge_meta_choices, model_metadata)
+        if judge_model is None:
             vram_safe_judges = [m for m, size, _f in judge_meta_choices if size <= _vram_limit_b]
             judge_model = vram_safe_judges[0]["model_id"] if vram_safe_judges else judge_meta_choices[0][0]["model_id"]
 

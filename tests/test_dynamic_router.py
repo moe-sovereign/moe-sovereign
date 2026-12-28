@@ -501,3 +501,36 @@ async def test_compiled_template_outside_its_own_scope_is_not_cached():
             await get_dynamic_template("Explain TCP", local_only=True)
         assert save.call_args.kwargs["cacheable"] is True
 
+
+@pytest.mark.asyncio
+async def test_user_conns_only_planner_and_judge_stay_on_user_connections():
+    from services import dynamic_router as dr
+
+    conns = {"own-cloud": {"url": "https://api.example.com/v1",
+                           "models_cache": [{"id": "chat-120b"}, {"id": "chat-8b"}, {"id": "embed-900b"}]}}
+    rows = [
+        ("chat-120b@own-cloud", 131072, "{}", 120, "other", "[]"),
+        ("chat-8b@own-cloud", 131072, "{}", 8, "other", "[]"),
+        ("embed-900b@own-cloud", 8192, "{}", 900, "other", '["embedding"]'),
+    ]
+    save = AsyncMock(return_value="moe-dyn-t")
+    with patch.object(dr, "_onnx_session", _single_expert_session()), \
+         patch.object(dr, "_PLANNER_MODEL_ENV", "operator-model:30b"), \
+         patch.object(dr, "_PLANNER_ENDPOINT_ENV", ""), \
+         patch.object(dr, "_JUDGE_MODEL_ENV", "operator-model:30b"), \
+         patch.object(dr, "_JUDGE_ENDPOINT_ENV", ""), \
+         patch.object(dr, "_embedding_function", MagicMock(return_value=[[0.0] * 384])), \
+         patch.object(dr, "_match_template_candidates", AsyncMock(return_value=[])), \
+         patch.object(dr, "_get_cluster_state", AsyncMock(return_value=[])), \
+         patch.object(dr, "_save_template_to_db_and_cache", save), \
+         patch.object(dr, "_get_pool", _metadata_pool(rows)), \
+         patch("random.random", return_value=1.0):
+        tmpl = await get_dynamic_template("Explain TCP", user_connections=conns, user_conns_only=True)
+        assert tmpl["planner_model"] == "chat-120b@own-cloud"
+        assert tmpl["judge_model"] == "chat-120b@own-cloud"
+        assert save.call_args.kwargs["cacheable"] is True
+
+        # Without the restriction the operator pin is kept (floating over global endpoints).
+        tmpl = await get_dynamic_template("Explain TCP", user_connections=conns)
+        assert tmpl["planner_model"] == "operator-model:30b"
+        assert tmpl["judge_model"] == "operator-model:30b"
