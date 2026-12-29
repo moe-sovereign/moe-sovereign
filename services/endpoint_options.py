@@ -10,7 +10,11 @@ Kept free of heavy imports so services/llm_instances.py can use it at import
 time without a circular import through services/inference.py.
 """
 
+import logging
+
 from config import INFERENCE_SERVERS_LIST
+
+logger = logging.getLogger("MOE-SOVEREIGN")
 
 
 def _base_url(url: str) -> str:
@@ -37,7 +41,9 @@ def accepts_ollama_options(url: str, token: str = "", api_type: str = "") -> boo
     A declared api_type wins: the one passed in (e.g. from a user connection)
     or the one configured for the URL. Only Ollama endpoints receive options.
     For unknown endpoints, key-less and local URLs are treated as Ollama; a
-    public URL with a real API key is a cloud API.
+    public URL with a real API key is a cloud API. A public Ollama behind an
+    API key therefore loses its options unless its api_type is declared as
+    "ollama".
     """
     declared = api_type or declared_api_type(url)
     if declared:
@@ -46,4 +52,10 @@ def accepts_ollama_options(url: str, token: str = "", api_type: str = "") -> boo
         return True
     # Imported lazily: services.dynamic_router loads the embedding stack.
     from services.dynamic_router import _is_local_url
-    return _is_local_url(url)
+    accepts = _is_local_url(url)
+    logger.debug(
+        "endpoint_options: %s has no declared api_type; API key set, %s URL -> %s",
+        url, "local" if accepts else "public",
+        "Ollama options" if accepts else "no Ollama options (cloud API)",
+    )
+    return accepts

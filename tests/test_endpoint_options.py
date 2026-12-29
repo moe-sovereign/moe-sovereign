@@ -1,4 +1,6 @@
 """Which endpoints receive Ollama's ``options`` field (services/endpoint_options.py)."""
+import logging
+
 import pytest
 
 from services import endpoint_options
@@ -31,6 +33,17 @@ def _servers(monkeypatch):
 ])
 def test_accepts_ollama_options(url, token, api_type, expected):
     assert endpoint_options.accepts_ollama_options(url, token, api_type) is expected
+
+
+def test_public_ollama_behind_key_needs_declared_api_type(caplog):
+    url = "https://ollama.example.com"
+    with caplog.at_level(logging.DEBUG, logger="MOE-SOVEREIGN"):
+        assert endpoint_options.accepts_ollama_options(url, "secret") is False
+    assert f"{url} has no declared api_type" in caplog.text
+    assert "secret" not in caplog.text
+    # Declared on the connection or on the configured server, it keeps its options.
+    assert endpoint_options.accepts_ollama_options(url, "secret", "ollama") is True
+    assert endpoint_options.accepts_ollama_options("https://gpu.example.com", "secret") is True
 
 
 def test_endpoint_api_type_classifies_unknown_cloud_url_as_openai():
