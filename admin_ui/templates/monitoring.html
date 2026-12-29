@@ -4,7 +4,12 @@
 {% block content %}
 <div class="d-flex align-items-center justify-content-between mb-3">
   <h5 class="mb-0 fw-bold"><i class="bi bi-graph-up me-2 text-primary"></i>{{ t(request, 'page.monitoring') }}</h5>
-  <div class="d-flex align-items-center gap-2">
+  <div class="d-flex align-items-center gap-2 flex-wrap justify-content-end">
+    <div class="btn-group btn-group-sm" role="group" aria-label="{{ t(request, 'mon.window') }}" id="window-group">
+      {% for w in ['1h', '6h', '24h', '7d', '30d', '90d'] %}
+      <button type="button" class="btn btn-outline-secondary" data-window="{{ w }}" onclick="setWindow('{{ w }}')">{{ t(request, 'mon.win.' ~ w) }}</button>
+      {% endfor %}
+    </div>
     <span class="text-muted small" id="last-update">{{ t(request, 'lbl.loading') }}</span>
     <button class="btn btn-sm btn-outline-primary" onclick="loadMetrics()">
       <i class="bi bi-arrow-clockwise me-1"></i>{{ t(request, 'btn.refresh') }}
@@ -14,6 +19,96 @@
       <i class="bi bi-box-arrow-up-right me-1"></i>Prometheus
     </a>
   </div>
+</div>
+
+{# ── Nutzung aller Pfade (usage_log) ── #}
+<div class="row g-3 mb-3" id="usage-row">
+  {% for key, label, icon, color in [
+    ("requests", t(request, 'mon.requests'), "bi-arrow-left-right", "primary"),
+    ("tokens",   t(request, 'mon.tokens'),   "bi-cpu",               "info"),
+    ("errors",   t(request, 'mon.errors'),   "bi-exclamation-octagon", "danger"),
+    ("latency",  t(request, 'mon.latency'),  "bi-stopwatch",         "warning"),
+  ] %}
+  <div class="col-6 col-xl-3">
+    <div class="card text-center h-100 border-{{ color }} border-opacity-25">
+      <div class="card-body py-3">
+        <i class="bi {{ icon }} fs-4 text-{{ color }} mb-1 d-block"></i>
+        <div class="fs-4 fw-bold" id="usage-{{ key }}">–</div>
+        <div class="text-muted" style="font-size:.75rem">{{ label }}</div>
+        <div class="text-muted" style="font-size:.68rem" id="usage-{{ key }}-sub"></div>
+      </div>
+    </div>
+  </div>
+  {% endfor %}
+</div>
+
+<div class="row g-4 mb-4">
+  <div class="col-12 col-xl-8">
+    <div class="card h-100">
+      <div class="card-header bg-primary bg-opacity-10 text-primary">
+        <i class="bi bi-graph-up-arrow me-2"></i>{{ t(request, 'mon.timeline') }}
+        <span class="text-muted small float-end" id="timeline-step"></span>
+      </div>
+      <div class="card-body" style="height:260px"><canvas id="chart-timeline"></canvas></div>
+    </div>
+  </div>
+  <div class="col-12 col-xl-4">
+    <div class="card h-100">
+      <div class="card-header bg-info bg-opacity-10 text-info"><i class="bi bi-diagram-3 me-2"></i>{{ t(request, 'mon.by_mode') }}</div>
+      <div class="card-body p-0">
+        <table class="table table-sm mb-0 small">
+          <thead><tr><th>{{ t(request, 'mon.mode') }}</th><th class="text-end">{{ t(request, 'mon.requests') }}</th><th class="text-end">{{ t(request, 'mon.tokens') }}</th><th class="text-end">p50</th><th class="text-end">p95</th></tr></thead>
+          <tbody id="mode-table"><tr><td colspan="5" class="text-muted text-center py-3">–</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
+{# ── Native Anreicherung: Cache und Knowledgebase ── #}
+<div class="row g-4 mb-4" id="native-row">
+  <div class="col-12 col-md-6 col-xl-3">
+    <div class="card h-100">
+      <div class="card-header bg-success bg-opacity-10 text-success"><i class="bi bi-lightning me-2"></i>{{ t(request, 'mon.agent_cache') }}</div>
+      <div class="card-body">
+        <div class="text-center mb-2"><div class="display-6 fw-bold" id="ac-rate">–</div><div class="text-muted small">{{ t(request, 'metric.hit_rate') }}</div></div>
+        <div class="row text-center g-2">
+          <div class="col-4"><div class="border rounded p-1"><div class="fw-bold text-success" id="ac-hits">–</div><div class="text-muted" style="font-size:.7rem">{{ t(request, 'metric.hits') }}</div></div></div>
+          <div class="col-4"><div class="border rounded p-1"><div class="fw-bold text-warning" id="ac-misses">–</div><div class="text-muted" style="font-size:.7rem">{{ t(request, 'metric.misses') }}</div></div></div>
+          <div class="col-4"><div class="border rounded p-1"><div class="fw-bold text-danger" id="ac-timeouts">–</div><div class="text-muted" style="font-size:.7rem">{{ t(request, 'mon.timeouts') }}</div></div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="col-12 col-md-6 col-xl-3">
+    <div class="card h-100">
+      <div class="card-header bg-primary bg-opacity-10 text-primary"><i class="bi bi-journal-text me-2"></i>{{ t(request, 'mon.kb') }}</div>
+      <div class="card-body">
+        <div class="text-center mb-2"><div class="display-6 fw-bold" id="kb-lookups">–</div><div class="text-muted small" id="kb-sub">&nbsp;</div></div>
+        <div class="row text-center g-2">
+          <div class="col-3"><div class="border rounded p-1"><div class="fw-bold text-success" id="kb-delivered">–</div><div class="text-muted" style="font-size:.65rem">{{ t(request, 'mon.kb.delivered') }}</div></div></div>
+          <div class="col-3"><div class="border rounded p-1"><div class="fw-bold text-info" id="kb-cached">–</div><div class="text-muted" style="font-size:.65rem">{{ t(request, 'mon.kb.cached') }}</div></div></div>
+          <div class="col-3"><div class="border rounded p-1"><div class="fw-bold text-muted" id="kb-empty">–</div><div class="text-muted" style="font-size:.65rem">{{ t(request, 'mon.kb.empty') }}</div></div></div>
+          <div class="col-3"><div class="border rounded p-1"><div class="fw-bold text-danger" id="kb-error">–</div><div class="text-muted" style="font-size:.65rem">{{ t(request, 'mon.kb.error') }}</div></div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="col-12 col-md-6 col-xl-3">
+    <div class="card h-100">
+      <div class="card-header bg-secondary bg-opacity-10"><i class="bi bi-paperclip me-2"></i>{{ t(request, 'mon.attached') }}</div>
+      <div class="card-body" style="height:190px"><canvas id="chart-attached"></canvas></div>
+    </div>
+  </div>
+  <div class="col-12 col-md-6 col-xl-3">
+    <div class="card h-100">
+      <div class="card-header bg-warning bg-opacity-10 text-warning"><i class="bi bi-box-arrow-in-down me-2"></i>{{ t(request, 'mon.ingest') }}</div>
+      <div class="card-body">
+        <table class="table table-sm mb-0 small"><tbody id="ingest-table"><tr><td class="text-muted text-center">–</td></tr></tbody></table>
+      </div>
+    </div>
+  </div>
+  <div class="col-12"><div class="text-muted" style="font-size:.72rem"><i class="bi bi-info-circle me-1"></i>{{ t(request, 'mon.note') }}</div></div>
 </div>
 
 {# ── Provider Rate Limits (Claude Code) ── #}
@@ -337,7 +432,58 @@ const _tmon = {
   lastUpdate:      "{{ t(request, 'lbl.last_update') }}",
   error:           "{{ t(request, 'js.load_error') }}",
   ontologyGapsNoiseSuffix: "{{ t(request, 'metric.ontology_gaps_noise_suffix') }}",
+  requests:        "{{ t(request, 'mon.requests') }}",
+  tokens:          "{{ t(request, 'mon.tokens') }}",
+  errors:          "{{ t(request, 'mon.errors') }}",
+  attached: {
+    kb:            "{{ t(request, 'mon.attached.kb') }}",
+    cached_answer: "{{ t(request, 'mon.attached.cached') }}",
+    both:          "{{ t(request, 'mon.attached.both') }}",
+    none:          "{{ t(request, 'mon.attached.none') }}",
+  },
+  ingest: {
+    written:       "{{ t(request, 'mon.ingest.written') }}",
+    promoted:      "{{ t(request, 'mon.ingest.promoted') }}",
+    kept_unpromoted: "{{ t(request, 'mon.ingest.unpromoted') }}",
+    flagged:       "{{ t(request, 'mon.ingest.flagged') }}",
+    skipped:       "{{ t(request, 'mon.ingest.skipped') }}",
+    error:         "{{ t(request, 'mon.errors') }}",
+  },
+  steps: {300: "5 min", 1800: "30 min", 3600: "1 h", 21600: "6 h", 86400: "1 d", 259200: "3 d"},
 };
+
+// ─── Zeitfenster ──────────────────────────────────────────────────────────
+let monWindow = (() => { try { return localStorage.getItem('moe.monitoring.window') || '24h'; } catch (e) { return '24h'; } })();
+if (!['1h','6h','24h','7d','30d','90d'].includes(monWindow)) monWindow = '24h';
+let monTimer = null;
+function markWindow() {
+  document.querySelectorAll('#window-group [data-window]').forEach(b => {
+    const on = b.dataset.window === monWindow;
+    b.classList.toggle('active', on);
+    b.classList.toggle('btn-secondary', on);
+    b.classList.toggle('btn-outline-secondary', !on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+}
+function setWindow(w) {
+  monWindow = w;
+  try { localStorage.setItem('moe.monitoring.window', w); } catch (e) {}
+  markWindow();
+  loadMetrics();
+  scheduleReload();
+}
+// short windows refresh faster: a 1 h view with 5 min bars is only useful when it moves
+function scheduleReload() {
+  if (monTimer) clearInterval(monTimer);
+  monTimer = setInterval(loadMetrics, monWindow === '1h' ? 10000 : monWindow === '6h' ? 20000 : 30000);
+}
+function fmtDur(v) { return v == null ? '–' : v >= 100 ? Math.round(v) + ' s' : v.toFixed(1) + ' s'; }
+function stepLabel(t, step) {
+  const d = new Date(t * 1000);
+  return step >= 86400 ? d.toLocaleDateString([], {day: '2-digit', month: '2-digit'})
+       : step >= 21600 ? d.toLocaleDateString([], {day: '2-digit', month: '2-digit'}) + ' ' + d.toLocaleTimeString([], {hour: '2-digit'})
+       : d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+}
 
 // ─── Color palette ─────────────────────────────────────────────────────────
 const COLORS = [
@@ -522,7 +668,7 @@ async function loadMetrics() {
   loadLLMStatus();
   document.getElementById('last-update').textContent = _tmon.loading;
   try {
-    const r = await fetch('/api/monitoring');
+    const r = await fetch('/api/monitoring?window=' + encodeURIComponent(monWindow));
     if (!r.ok) throw new Error(r.status);
     const d = await r.json();
 
@@ -662,11 +808,89 @@ async function loadMetrics() {
       );
     }
 
+    renderUsage(d);
+    renderNative(d);
+
     document.getElementById('last-update').textContent =
       _tmon.lastUpdate + ' ' + new Date().toLocaleTimeString();
   } catch (e) {
     document.getElementById('last-update').textContent = _tmon.error + ': ' + e.message;
   }
+}
+
+
+function renderUsage(d) {
+  const u = d.usage;
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  if (!u) { ['requests','tokens','errors','latency'].forEach(k => set('usage-' + k, '–')); return; }
+  set('usage-requests', fmt(u.requests));
+  set('usage-requests-sub', u.requests ? (u.requests / (u.seconds / 3600)).toFixed(1) + ' / h' : '');
+  set('usage-tokens', fmtNum(u.tokens));
+  set('usage-tokens-sub', fmtNum(u.prompt_tokens) + ' in · ' + fmtNum(u.completion_tokens) + ' out');
+  set('usage-errors', fmt(u.errors));
+  set('usage-errors-sub', u.requests ? (100 * u.errors / u.requests).toFixed(1) + ' %' : '');
+  set('usage-latency', fmtDur(u.p50_s) + ' / ' + fmtDur(u.p95_s));
+  set('timeline-step', _tmon.steps[u.step] || '');
+  const labels = u.series.map(b => stepLabel(b.t, u.step));
+  destroyChart('chart-timeline');
+  const ctx = document.getElementById('chart-timeline');
+  if (ctx) charts['chart-timeline'] = new Chart(ctx, {
+    data: {
+      labels,
+      datasets: [
+        {type: 'bar', label: _tmon.requests, data: u.series.map(b => Math.max(0, b.requests - b.errors)), backgroundColor: ALPHA('#4e79a7', 0.8), stack: 'r', yAxisID: 'y'},
+        {type: 'bar', label: _tmon.errors, data: u.series.map(b => b.errors), backgroundColor: ALPHA('#e15759', 0.9), stack: 'r', yAxisID: 'y'},
+        {type: 'line', label: _tmon.tokens, data: u.series.map(b => b.tokens), borderColor: '#f28e2b', backgroundColor: '#f28e2b', pointRadius: 2, tension: .25, yAxisID: 'y2'},
+      ],
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false, interaction: {mode: 'index', intersect: false},
+      plugins: {legend: {position: 'bottom'}},
+      scales: {
+        x: {stacked: true, ticks: {maxRotation: 0, autoSkip: true, maxTicksLimit: 12}},
+        y: {stacked: true, beginAtZero: true, ticks: {precision: 0}},
+        y2: {position: 'right', beginAtZero: true, grid: {drawOnChartArea: false}, ticks: {callback: v => fmtNum(v)}},
+      },
+    },
+  });
+  const tb = document.getElementById('mode-table');
+  tb.innerHTML = u.by_mode.length ? u.by_mode.map(m =>
+    `<tr><td>${escHtml(m.mode)}</td><td class="text-end">${fmt(m.requests)}</td><td class="text-end">${fmtNum(m.tokens)}</td>` +
+    `<td class="text-end">${fmtDur(m.p50_s)}</td><td class="text-end">${fmtDur(m.p95_s)}</td></tr>`).join('')
+    : '<tr><td colspan="5" class="text-muted text-center py-3">–</td></tr>';
+}
+
+function renderNative(d) {
+  const a = d.agent || {};
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  const c = a.cache || {};
+  const lookups = (c.hits || 0) + (c.misses || 0) + (c.timeouts || 0);
+  set('ac-rate', lookups ? (100 * c.hits / lookups).toFixed(1) + '%' : '–');
+  set('ac-hits', fmt(c.hits)); set('ac-misses', fmt(c.misses)); set('ac-timeouts', fmt(c.timeouts));
+  const kb = a.knowledge_base || {};
+  const sum = k => Object.values(kb.by_path || {}).reduce((s, r) => s + (r[k] || 0), 0);
+  set('kb-lookups', fmt(kb.lookups));
+  set('kb-delivered', fmt(sum('delivered'))); set('kb-cached', fmt(sum('cached')));
+  set('kb-empty', fmt(sum('empty'))); set('kb-error', fmt(sum('error') + sum('timeout')));
+  const chars = Object.values(kb.chars || {}).reduce((s, v) => s + v, 0);
+  set('kb-sub', chars ? fmtNum(chars) + ' ' + "{{ t(request, 'mon.kb.chars') }}" : '\u00a0');
+  const att = {};
+  (a.attached || []).forEach(x => { att[x.labels.attached] = (att[x.labels.attached] || 0) + x.value; });
+  const keys = Object.keys(att);
+  doughnutChart('chart-attached', keys.map(k => _tmon.attached[k] || k), keys.map(k => att[k]));
+  const rows = [];
+  const ing = {};
+  (a.ingest || []).forEach(x => { ing[x.labels.stage + ':' + x.labels.result] = x.value; });
+  const wb = {};
+  (a.writeback || []).forEach(x => { wb[x.labels.result] = x.value; });
+  rows.push([_tmon.ingest.written, wb.written || 0]);
+  rows.push([_tmon.ingest.skipped, wb.skipped || 0]);
+  rows.push([_tmon.ingest.promoted, ing['judge:promoted'] || 0]);
+  rows.push([_tmon.ingest.kept_unpromoted, ing['judge:kept_unpromoted'] || 0]);
+  rows.push([_tmon.ingest.flagged, ing['judge:flagged'] || 0]);
+  rows.push([_tmon.ingest.error, (ing['store:error'] || 0) + (ing['judge:error'] || 0)]);
+  document.getElementById('ingest-table').innerHTML = rows.map(r =>
+    `<tr><td>${escHtml(r[0])}</td><td class="text-end fw-semibold">${fmt(r[1])}</td></tr>`).join('');
 }
 
 function fmt(v)    { return v == null ? '–' : Math.round(v).toLocaleString(); }
@@ -790,10 +1014,11 @@ async function loadBudgets() {
 
 // ─── Init ────────────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', () => {
+  markWindow();
   loadMetrics();
   loadAvailability();
   loadBudgets();
-  setInterval(loadMetrics, 30000);
+  scheduleReload();
   setInterval(loadAvailability, 30000);
   setInterval(loadBudgets, 60000);
 });

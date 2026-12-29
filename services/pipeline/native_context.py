@@ -11,6 +11,7 @@ from config import AGENT_GRAPHRAG_MAX_CHARS, AGENT_GRAPHRAG_TIMEOUT_S
 from context_budget import graphrag_budget_chars
 from graph_rag.chains import chain_facts, identifiers, project_names
 from graph_rag.entity_index import similar_entities
+from metrics import PROM_AGENT_ATTACHED, PROM_AGENT_KB, PROM_AGENT_KB_CHARS
 from services.agent_enrichment import agent_cache_lookup, classify_turn
 from services.routing import request_tenant_ids
 from services.tracking import _record_stage
@@ -127,8 +128,12 @@ async def enrich_native_messages(body: dict, *, model: str, user_id: str, permis
     except Exception as exc:
         logger.warning("Native knowledge lookup unavailable: %s", type(exc).__name__)
         graph = ""
+        PROM_AGENT_KB.labels(path="native", result="timeout" if isinstance(exc, asyncio.TimeoutError) else "error").inc()
         await _record_stage(trace_id, "agent_graphrag", "error", type(exc).__name__)
     else:
+        PROM_AGENT_KB.labels(path="native", result="delivered" if graph else "empty").inc()
+        if graph:
+            PROM_AGENT_KB_CHARS.labels(path="native").observe(len(graph))
         await _record_stage(trace_id, "agent_graphrag", "queried" if graph else "queried_empty",
                             f"{len(graph)} chars" if graph else "")
     sources = {}
@@ -136,6 +141,8 @@ async def enrich_native_messages(body: dict, *, model: str, user_id: str, permis
         sources["knowledge_base"] = graph[:limit if not cached else limit // 2]
     if cached:
         sources["cached_answer"] = cached[:limit - len(sources.get("knowledge_base", ""))]
+    PROM_AGENT_ATTACHED.labels(api=api, attached=(
+        "both" if graph and cached else "kb" if graph else "cached_answer" if cached else "none")).inc()
     if not sources:
         return body
     reference = REFERENCE_HEADING + "\n" + json.dumps(sources, ensure_ascii=False)

@@ -57,6 +57,43 @@ PROM_FEEDBACK        = Histogram('moe_feedback_score',         'User feedback sc
 PROM_COMPLEXITY      = Counter('moe_complexity_routing_total', 'Request complexity routing',  ['level'])
 
 # ---------------------------------------------------------------------------
+# Usage accounting: one count per request that reaches usage_log, whatever path
+# served it (classic pipeline, native enriched/raw, tool passthrough, MCP). The
+# older moe_requests_total / moe_tokens_total / moe_response_duration_seconds are
+# only fed by the classic pipeline and stay flat for native traffic.
+# ---------------------------------------------------------------------------
+
+PROM_USAGE_REQUESTS = Counter('moe_usage_requests_total', 'Requests logged to usage_log', ['mode', 'status', 'cache_hit'])
+PROM_USAGE_TOKENS   = Counter('moe_usage_tokens_total',   'Tokens logged to usage_log',   ['model', 'token_type'])
+PROM_USAGE_DURATION = Histogram('moe_usage_duration_seconds', 'Request latency logged to usage_log', ['mode'],
+                                buckets=[1, 2, 5, 10, 20, 30, 60, 120, 300, 600])
+# Knowledge base (GraphRAG) lookups of the agent paths. path: native | tool;
+# result: delivered (facts attached) | empty (queried, nothing found) | cached (served from the
+# per-session/L2 cache) | error | timeout.
+PROM_AGENT_KB        = Counter('moe_agent_graph_context_total', 'Agent knowledge-base lookups', ['path', 'result'])
+PROM_AGENT_KB_CHARS  = Histogram('moe_agent_graph_context_chars', 'Characters of knowledge delivered per lookup', ['path'],
+                                 buckets=[200, 500, 1000, 2000, 4000, 8000, 16000])
+# What a native turn got attached: kb | cached_answer | both | none
+PROM_AGENT_ATTACHED  = Counter('moe_agent_enrichment_total', 'Native turns by attached sources', ['api', 'attached'])
+
+
+def _init_series() -> None:
+    """Create the label series at import so a dashboard shows 0 instead of "no data" after a restart."""
+    for path in ('anthropic', 'openai'):
+        for result in ('hit', 'miss', 'timeout'):
+            PROM_AGENT_CACHE.labels(path=path, result=result)
+        for result in ('written', 'skipped', 'error'):
+            PROM_AGENT_WRITEBACK.labels(path=path, result=result)
+    for path in ('native', 'tool'):
+        for result in ('delivered', 'empty', 'cached', 'error', 'timeout'):
+            PROM_AGENT_KB.labels(path=path, result=result)
+    for mode in ('native_enriched', 'native_raw', 'tool_passthrough', 'auto'):
+        PROM_USAGE_REQUESTS.labels(mode=mode, status='ok', cache_hit='false')
+
+
+_init_series()
+
+# ---------------------------------------------------------------------------
 # Knowledge graph
 # ---------------------------------------------------------------------------
 

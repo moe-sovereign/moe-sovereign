@@ -49,7 +49,7 @@ from config import (
     MOE_USERDB_URL, POSTGRES_CHECKPOINT_URL,
 )
 from graph_rag.chains import chain_facts, identifiers
-from metrics import PROM_AGENT_CACHE, PROM_AGENT_INGEST, PROM_AGENT_WRITEBACK
+from metrics import PROM_AGENT_CACHE, PROM_AGENT_INGEST, PROM_AGENT_KB, PROM_AGENT_KB_CHARS, PROM_AGENT_WRITEBACK
 import state
 from graph_rag.chains import identifiers
 from services import question_cache
@@ -974,6 +974,7 @@ async def agent_graph_context(
             cached = await redis_client.get(cache_key)
             if cached:
                 text = cached if isinstance(cached, str) else cached.decode()
+                PROM_AGENT_KB.labels(path="tool", result="cached").inc()
                 return text[:max_chars] if max_chars > 0 else text
         except Exception as e:
             logger.debug("agent_graph_context: L2 cache read failed: %s", e)
@@ -1001,7 +1002,12 @@ async def agent_graph_context(
         ctx = await asyncio.wait_for(_fetch(), timeout=timeout_s)
     except Exception as e:
         logger.warning("agent_graph_context: query_context failed/timed out: %s", e)
+        PROM_AGENT_KB.labels(path="tool", result="timeout" if isinstance(e, asyncio.TimeoutError) else "error").inc()
         return ""
+
+    PROM_AGENT_KB.labels(path="tool", result="delivered" if ctx else "empty").inc()
+    if ctx:
+        PROM_AGENT_KB_CHARS.labels(path="tool").observe(len(ctx))
 
     if ctx and redis_client:
         try:
