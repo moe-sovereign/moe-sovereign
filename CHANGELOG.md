@@ -10,6 +10,9 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Added
 
 - **Deliberation guidance options for `moe-auto`** (operator-only, off by default): `MOE_AUTO_GUIDANCE_PROFILE` (`guided`/`lean` participant prompt), `MOE_AUTO_RESOURCE_METER` (one-line host status on participant turns) and `MOE_AUTO_CONTEXT_SELECTION` (host-validated omission of redundant older passages from participant views). The policy snapshot, the admin policy contract and the completed-request telemetry carry the new fields; stored policies without them keep parsing as `guided`.
+- **Monitoring with time windows** (MoE Admin, `/monitoring`): the page shows 1 h, 6 h, 24 h, 7 d, 30 d and 90 d (default 24 h, remembered per browser) instead of a fixed 90 days; short windows refresh every 10-20 s. New usage row (requests, tokens, errors, p50/p95), a time series with 12-30 bars per window and a per-mode table, all from `usage_log`, so they cover every path including native enriched/raw and tool passthrough. New block for the native/agent paths: agent cache hits, misses and timeouts, knowledge-base lookups (delivered, from cache, empty, error), what was attached to each native turn, write-back and judge outcomes.
+- Prometheus metrics `moe_usage_requests_total`, `moe_usage_tokens_total`, `moe_usage_duration_seconds` (fed from every `usage_log` row), `moe_agent_graph_context_total`, `moe_agent_graph_context_chars` and `moe_agent_enrichment_total`. Label series are created at start so a dashboard shows 0 instead of "no data" after a restart.
+
 - **Rotor** (`moe-rotor`, `<model>@rotor`): one model id for a whole session that spreads every request over the free models of all your connections, with failover and per-cause cooldowns. `<model>@rotor` restricts it to the same model at different providers, recognised by architecture and size first, then by name and context window (`services/model_identity.py`). See `docs/system/rotor-and-free-only.md`.
 - **Free-only API keys** (`api_keys.free_only`, switch in the portal): the key may use only models flagged free and private-network hosts. Enforced for direct `model@connection` calls on all APIs, fixed templates, the dynamic router and the model list; `FREE_ONLY_COMPLIANCE=true` applies it to every key.
 - **Daily update of the free lists** (MoE Admin): refreshes every connection, checks availability with an empty chat request (no tokens), folds payment refusals seen by the Rotor into the flags. Chat probes run only where the provider reports a balance of exactly zero. `POST /api/endpoint-monitoring/free-scan-all` runs it on demand. A refusal for payment now withdraws a free tag that came from metadata; tags set by hand stay.
@@ -35,6 +38,10 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   server; the bridge stays read-only. One corrective retry for unusable calls, `tool_choice` and
   `parallel_tool_calls` honoured, tool answers are not written back to the graph. Verified with Claude, Codex,
   Grok and Antigravity models and with OpenCode.
+
+### Fixed
+
+- Monitoring showed almost static numbers although the system was in heavy use: the request, token, cache and response-time panels were fed only by the classic pipeline, while about 97 % of the requests (native enriched/raw) never reached those counters (162 requests in 30 days against about 1300 in 7 days in `usage_log`). The panels now read requests, tokens, errors, modes and latency from `usage_log`, cache hits include the agent cache, and counters that did not exist after a restart until the first request are created at start.
 
 ### Changed
 

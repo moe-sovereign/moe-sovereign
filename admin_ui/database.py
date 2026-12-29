@@ -1439,6 +1439,114 @@ async def get_usage(user_id: str, days: int = 30, limit: int = 200) -> list[dict
             return await cur.fetchall()
 
 
+# ── Monitoring windows ────────────────────────────────────────────────────────
+# Look-back windows of the monitoring page. "step" is the width of one bar in the
+# time series (seconds); every window shows 12-30 bars.
+MONITORING_WINDOWS = {
+    "1h":  {"seconds": 3600,    "step": 300},      # 5 min
+    "6h":  {"seconds": 21600,   "step": 1800},     # 30 min
+    "24h": {"seconds": 86400,   "step": 3600},     # 1 h
+    "7d":  {"seconds": 604800,  "step": 21600},    # 6 h
+    "30d": {"seconds": 2592000, "step": 86400},    # 1 d
+    "90d": {"seconds": 7776000, "step": 259200},   # 3 d
+}
+DEFAULT_MONITORING_WINDOW = "24h"
+_OK_STATUSES = ("ok", "completed", "success")
+
+
+def monitoring_window(value) -> str:
+    """Return a valid window key; anything unknown falls back to the default."""
+    value = str(value or "").strip().lower()
+    return value if value in MONITORING_WINDOWS else DEFAULT_MONITORING_WINDOW
+
+
+def _fill_buckets(rows: list[dict], start: int, end: int, step: int) -> list[dict]:
+    """One entry per step between start and end, zero where no request happened."""
+    by_t = {int(r["t"]): r for r in rows}
+    first = (start // step) * step
+    out = []
+    for t in range(first, end + 1, step):
+        r = by_t.get(t) or {}
+        out.append({"t": t, "requests": int(r.get("requests") or 0), "tokens": int(r.get("tokens") or 0),
+                    "errors": int(r.get("errors") or 0)})
+    return out
+
+
+async def usage_window_stats(window: str) -> dict:
+    """Requests, tokens, latency and a time series for one monitoring window, from usage_log.
+
+    usage_log has one row for every request whatever path served it (classic pipeline, native
+    enriched/raw, tool passthrough, MCP), so it is complete where the Prometheus request counters
+    of the classic pipeline are not, and it survives orchestrator restarts.
+    """
+    window = monitoring_window(window)
+    cfg = MONITORING_WINDOWS[window]
+    now = datetime.now(timezone.utc)
+    end = int(now.timestamp())
+    start = end - cfg["seconds"]
+    cutoff = (now - timedelta(seconds=cfg["seconds"])).isoformat()
+    step = cfg["step"]
+    ok = list(_OK_STATUSES)
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT moe_mode AS mode, COUNT(*) AS requests, "
+                "COALESCE(SUM(total_tokens),0)::bigint AS tokens, "
+                "COALESCE(SUM(prompt_tokens),0)::bigint AS prompt_tokens, "
+                "COALESCE(SUM(completion_tokens),0)::bigint AS completion_tokens, "
+                "SUM(CASE WHEN status <> ALL(%s) THEN 1 ELSE 0 END)::bigint AS errors, "
+                "SUM(CASE WHEN cache_hit THEN 1 ELSE 0 END)::bigint AS cache_hits, "
+                "percentile_cont(0.5)  WITHIN GROUP (ORDER BY latency_ms) AS p50_ms, "
+                "percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) AS p95_ms "
+                "FROM usage_log WHERE requested_at >= %s GROUP BY moe_mode ORDER BY requests DESC",
+                (ok, cutoff),
+            )
+            by_mode = await cur.fetchall()
+            await cur.execute(
+                "SELECT model, COUNT(*) AS requests, "
+                "COALESCE(SUM(prompt_tokens),0)::bigint AS prompt_tokens, "
+                "COALESCE(SUM(completion_tokens),0)::bigint AS completion_tokens, "
+                "COALESCE(SUM(total_tokens),0)::bigint AS tokens "
+                "FROM usage_log WHERE requested_at >= %s GROUP BY model ORDER BY tokens DESC LIMIT 15",
+                (cutoff,),
+            )
+            by_model = await cur.fetchall()
+            await cur.execute(
+                "SELECT percentile_cont(0.5)  WITHIN GROUP (ORDER BY latency_ms) AS p50_ms, "
+                "percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) AS p95_ms "
+                "FROM usage_log WHERE requested_at >= %s AND latency_ms IS NOT NULL",
+                (cutoff,),
+            )
+            lat = await cur.fetchone() or {}
+            await cur.execute(
+                "SELECT (floor(extract(epoch FROM requested_at::timestamptz) / %s) * %s)::bigint AS t, "
+                "COUNT(*) AS requests, COALESCE(SUM(total_tokens),0)::bigint AS tokens, "
+                "SUM(CASE WHEN status <> ALL(%s) THEN 1 ELSE 0 END)::bigint AS errors "
+                "FROM usage_log WHERE requested_at >= %s GROUP BY 1 ORDER BY 1",
+                (step, step, ok, cutoff),
+            )
+            series = await cur.fetchall()
+    modes = [dict(r) for r in by_mode]
+    total_requests = sum(int(m["requests"]) for m in modes)
+    return {
+        "window": window,
+        "seconds": cfg["seconds"],
+        "step": step,
+        "requests": total_requests,
+        "tokens": sum(int(m["tokens"]) for m in modes),
+        "prompt_tokens": sum(int(m["prompt_tokens"]) for m in modes),
+        "completion_tokens": sum(int(m["completion_tokens"]) for m in modes),
+        "errors": sum(int(m["errors"] or 0) for m in modes),
+        "cache_hits": sum(int(m["cache_hits"] or 0) for m in modes),
+        "p50_s": (float(lat["p50_ms"]) / 1000) if lat.get("p50_ms") is not None else None,
+        "p95_s": (float(lat["p95_ms"]) / 1000) if lat.get("p95_ms") is not None else None,
+        "by_mode": [{**m, "p50_s": (float(m["p50_ms"]) / 1000) if m["p50_ms"] is not None else None,
+                     "p95_s": (float(m["p95_ms"]) / 1000) if m["p95_ms"] is not None else None} for m in modes],
+        "by_model": [dict(r) for r in by_model],
+        "series": _fill_buckets([dict(r) for r in series], start, end, step),
+    }
+
+
 async def get_usage_summary(user_id: str) -> dict:
     """Aggregated statistics for user dashboard (incl. input/output breakdown).
 

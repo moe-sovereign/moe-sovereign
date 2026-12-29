@@ -3270,13 +3270,16 @@ async def monitoring(request: Request, _=Depends(require_login)):
 
 
 @app.get("/api/monitoring")
-async def api_monitoring(request: Request, _=Depends(require_login)):
-    """Returns all monitoring data from Prometheus for the dashboard."""
+async def api_monitoring(request: Request, window: str = "", _=Depends(require_login)):
+    """Returns all monitoring data from Prometheus (and usage_log) for the dashboard.
+
+    ``window`` is the look-back window (1h, 6h, 24h, 7d, 30d, 90d). Counters use increase()
+    over it, which survives orchestrator restarts (raw counters reset to 0 on restart).
+    """
     import asyncio as _asyncio
 
-    # Use increase() over 90d for counters — survives container restarts.
-    # Raw counters reset to 0 on orchestrator restart; increase() sums across resets.
-    _W = "[90d]"
+    window = db.monitoring_window(window)
+    _W = f"[{window}]"
     results = await _asyncio.gather(
         # Token usage per model (cumulative across restarts)
         _prom_query(f'sort_desc(sum by (model) (increase(moe_tokens_total{_W})))'),
@@ -3298,8 +3301,8 @@ async def api_monitoring(request: Request, _=Depends(require_login)):
         # Requests per mode
         _prom_query(f'sort_desc(sum by (mode) (increase(moe_requests_total{_W})))'),
         # Response time p50 / p95 (last hour)
-        _prom_query('histogram_quantile(0.50, rate(moe_response_duration_seconds_bucket[1h]))'),
-        _prom_query('histogram_quantile(0.95, rate(moe_response_duration_seconds_bucket[1h]))'),
+        _prom_query(f'histogram_quantile(0.50, sum by (le) (rate(moe_response_duration_seconds_bucket{_W})))'),
+        _prom_query(f'histogram_quantile(0.95, sum by (le) (rate(moe_response_duration_seconds_bucket{_W})))'),
         # Confidence distribution
         _prom_query(f'sort_desc(sum by (level) (increase(moe_expert_confidence_total{_W})))'),
         # System gauges (not counters — current values)
@@ -3320,11 +3323,24 @@ async def api_monitoring(request: Request, _=Depends(require_login)):
         _prom_query(f'sum by (category) (increase(moe_corrections_injected_total{_W}))'),  # 24
         _prom_query(f'sum by (outcome) (increase(moe_judge_refinement_total{_W}))'),  # 25
         _prom_query(f'sum by (model, reason) (increase(moe_expert_failures_total{_W}))'),  # 26
-        _prom_query(f'histogram_quantile(0.50, rate(moe_thompson_sample_bucket[1h]))'),  # 27
+        _prom_query(f'histogram_quantile(0.50, sum by (le) (rate(moe_thompson_sample_bucket{_W})))'),  # 27
         _prom_query('moe_ontology_gaps_eligible_total'),  # 28
         _prom_query('moe_chroma_knowledge_docs_total'),  # 29
         _prom_query('moe_graphrag_enabled'),  # 30
+        # --- Native/agent paths: cache, knowledge base, ingest ---
+        _prom_query(f'sum by (path, result) (increase(moe_agent_cache_total{_W}))'),            # 31
+        _prom_query(f'sum by (path, result) (increase(moe_agent_graph_context_total{_W}))'),    # 32
+        _prom_query(f'sum by (path) (increase(moe_agent_graph_context_chars_sum{_W}))'),        # 33
+        _prom_query(f'sum by (api, attached) (increase(moe_agent_enrichment_total{_W}))'),      # 34
+        _prom_query(f'sum by (stage, result) (increase(moe_agent_ingest_total{_W}))'),          # 35
+        _prom_query(f'sum by (result) (increase(moe_agent_writeback_total{_W}))'),              # 36
+        _prom_query(f'sum by (outcome) (increase(moe_native_unknown_answer_total{_W}))'),       # 37
     )
+    try:
+        usage = await db.usage_window_stats(window)
+    except Exception as exc:
+        logger.warning("monitoring: usage_log statistics failed: %s", exc)
+        usage = None
 
     def _extract_vec(data: dict) -> list:
         return [
@@ -3337,19 +3353,61 @@ async def api_monitoring(request: Request, _=Depends(require_login)):
         vecs = _extract_vec(data)
         return vecs[0]["value"] if vecs else default
 
+    def _by(vec: list, label: str, value_label: str) -> dict:
+        """{label value: {value_label value: count}} from a two-label vector."""
+        out: dict = {}
+        for item in vec:
+            lab = item["labels"]
+            out.setdefault(lab.get(label, "?"), {})[lab.get(value_label, "?")] = item["value"]
+        return out
+
+    agent_cache = _extract_vec(results[31])
+    agent_hits = sum(v["value"] for v in agent_cache if v["labels"].get("result") == "hit")
+    agent_misses = sum(v["value"] for v in agent_cache if v["labels"].get("result") == "miss")
+    agent_timeouts = sum(v["value"] for v in agent_cache if v["labels"].get("result") == "timeout")
+    kb_vec = _extract_vec(results[32])
+    kb_total = sum(v["value"] for v in kb_vec)
+    kb_chars = {v["labels"].get("path", "?"): v["value"] for v in _extract_vec(results[33])}
+    classic_hits, classic_misses = _scalar(results[7]), _scalar(results[8])
+    cache_hits = classic_hits + agent_hits
+    cache_misses = classic_misses + agent_misses + agent_timeouts
+    cache_total = cache_hits + cache_misses
+    if usage:
+        # usage_log counts every request whatever path served it; the Prometheus request
+        # counters only see the classic pipeline.
+        tokens_by_model = [{"labels": {"model": m["model"]}, "value": float(m["tokens"])} for m in usage["by_model"]]
+        requests_by_mode = [{"labels": {"mode": m["mode"]}, "value": float(m["requests"])} for m in usage["by_mode"]]
+        p50, p95 = usage["p50_s"] or 0.0, usage["p95_s"] or 0.0
+    else:
+        tokens_by_model, requests_by_mode = _extract_vec(results[0]), _extract_vec(results[9])
+        p50, p95 = _scalar(results[10]), _scalar(results[11])
+
     return {
-        "tokens_by_model":      _extract_vec(results[0]),
+        "window":               window,
+        "windows":              list(db.MONITORING_WINDOWS),
+        "usage":                usage,
+        "agent": {
+            "cache": {"hits": agent_hits, "misses": agent_misses, "timeouts": agent_timeouts,
+                      "by_path": _by(agent_cache, "path", "result")},
+            "knowledge_base": {"lookups": kb_total, "by_path": _by(kb_vec, "path", "result"), "chars": kb_chars},
+            "attached": _extract_vec(results[34]),
+            "ingest": _extract_vec(results[35]),
+            "writeback": _extract_vec(results[36]),
+            "unknown_answers": _extract_vec(results[37]),
+        },
+        "tokens_by_model":      tokens_by_model,
         "tokens_by_model_type": _extract_vec(results[1]),
         "calls_by_category":    _extract_vec(results[2]),
         "calls_by_model":       _extract_vec(results[3]),
         "calls_by_model_node":  _extract_vec(results[4]),
         "tokens_by_model_node": _extract_vec(results[5]),
-        "cache_hit_rate":       _scalar(results[6]),
-        "cache_hits":           _scalar(results[7]),
-        "cache_misses":         _scalar(results[8]),
-        "requests_by_mode":     _extract_vec(results[9]),
-        "response_p50":         _scalar(results[10]),
-        "response_p95":         _scalar(results[11]),
+        "cache_hit_rate":       (cache_hits / cache_total) if cache_total else 0.0,
+        "cache_hits":           cache_hits,
+        "cache_misses":         cache_misses,
+        "cache_timeouts":       agent_timeouts,
+        "requests_by_mode":     requests_by_mode,
+        "response_p50":         p50,
+        "response_p95":         p95,
         "confidence_dist":      _extract_vec(results[12]),
         "system": {
             "chroma_docs":         _scalar(results[13]),

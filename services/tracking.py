@@ -18,8 +18,26 @@ from fastapi import Request
 
 import state
 from config import HISTORY_MAX_ENTRIES, MAX_REQUESTS_PER_MINUTE
+from metrics import PROM_USAGE_DURATION, PROM_USAGE_REQUESTS, PROM_USAGE_TOKENS
 
 logger = logging.getLogger("MOE-SOVEREIGN")
+
+
+def _count_usage(model: str, moe_mode: str, prompt_tokens: int, completion_tokens: int,
+                 status: str, cache_hit: bool, latency_ms: Optional[int]) -> None:
+    """Prometheus view of one usage_log row, so the monitoring sees every path (native, tool, MCP, classic)."""
+    try:
+        mode = (moe_mode or "unknown")[:40]
+        PROM_USAGE_REQUESTS.labels(mode=mode, status=(status or "ok")[:20],
+                                   cache_hit="true" if cache_hit else "false").inc()
+        if prompt_tokens:
+            PROM_USAGE_TOKENS.labels(model=(model or "?")[:80], token_type="prompt").inc(prompt_tokens)
+        if completion_tokens:
+            PROM_USAGE_TOKENS.labels(model=(model or "?")[:80], token_type="completion").inc(completion_tokens)
+        if latency_ms is not None and latency_ms >= 0:
+            PROM_USAGE_DURATION.labels(mode=mode).observe(latency_ms / 1000)
+    except Exception as e:  # accounting must never break a request
+        logger.debug("usage metrics failed: %s", e)
 
 
 async def _log_usage_to_db(
@@ -41,6 +59,7 @@ async def _log_usage_to_db(
     structured_failure_round: int = 0,
 ) -> None:
     """Fire-and-forget Postgres usage log. Never raises exceptions."""
+    _count_usage(model, moe_mode, prompt_tokens, completion_tokens, status, cache_hit, latency_ms)
     try:
         if state._userdb_pool is None:
             return
