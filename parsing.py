@@ -149,6 +149,24 @@ def _expert_category(result: str) -> str:
     return m.group(1).lower() if m else ""
 
 
+_EXPERT_FAILURE_RE = re.compile(r'\[([^\]\n]*)\sERROR\]:')
+
+
+def _is_expert_failure(result: str) -> bool:
+    """True for the run_single() failure record '[model ERROR]: <message>'.
+
+    Such a record is an execution failure already reported in task_events, not
+    an expert answer; it carries no category header by design.
+    """
+    return bool(_EXPERT_FAILURE_RE.match((result or "").lstrip()))
+
+
+def _expert_failure_model(result: str) -> str:
+    """Model name of a failure record, without the provider error text."""
+    m = _EXPERT_FAILURE_RE.match((result or "").lstrip())
+    return m.group(1).strip() if m else ""
+
+
 def _compute_routing_confidence(
     plan: List[Dict],
     complexity_level: str,

@@ -277,9 +277,50 @@ _MERGER_BEST_MEMBER_PREFIX = (
 )
 
 
+def _open_tasks_without_evidence(
+    state_: AgentState, hard_blocked: bool | None = None
+) -> list[dict]:
+    """Open plan tasks when no expert answered and nothing was retrieved.
+
+    In that state the final quality gate blocks with
+    ``incomplete_task_execution`` whatever the merger produces, so neither a
+    judge synthesis nor a self-critique round can change the outcome.
+
+    An agentic re-plan can still execute the open tasks in a new iteration,
+    so the check stays inactive while agentic rounds remain. ``hard_blocked``
+    lets the merger reuse its trust score instead of computing it again.
+    """
+    _max_rounds = state_.get("max_agentic_rounds") or 0
+    if _max_rounds > 0 and (state_.get("agentic_iteration") or 0) < _max_rounds:
+        return []
+    if (
+        state_.get("guard_blocked")
+        or state_.get("cache_hit")
+        or state_.get("squad_results")
+        or state_.get("math_result")
+        or state_.get("graph_context")
+        or state_.get("knowledge_block")
+        or state_.get("mcp_result")
+    ):
+        return []
+    try:
+        from services.quality_gate import incomplete_plan_tasks
+
+        if hard_blocked is None:
+            from services.trust_score import compute_trust_score
+
+            hard_blocked = compute_trust_score(dict(state_)).hard_blocked
+        if not hard_blocked:
+            return []
+        return incomplete_plan_tasks(dict(state_))
+    except Exception as exc:
+        logger.debug("No-evidence check skipped: %s", exc)
+        return []
+
+
 async def merger_node(state_: AgentState):
     from datetime import datetime
-    from parsing import _extract_usage, _parse_expert_confidence, _expert_category, _dedup_by_category, _collect_conflicts, _improvement_ratio
+    from parsing import _extract_usage, _parse_expert_confidence, _expert_category, _dedup_by_category, _collect_conflicts, _improvement_ratio, _is_expert_failure, _expert_failure_model
     from metrics import PROM_TOKENS
     from config import KAFKA_TOPIC_REQUESTS
     async def _ol_start(*a, **kw): return None   # lineage module removed in c2 clean-cut
@@ -331,6 +372,17 @@ async def merger_node(state_: AgentState):
     _all_expert_raw = state_.get("expert_results") or []
     _ensemble_raw   = [r for r in _all_expert_raw if re.match(r'\[ENSEMBLE:', r)]
     _normal_raw     = [r for r in _all_expert_raw if not re.match(r'\[ENSEMBLE:', r)]
+    # Failed experts are recorded in task_events; their error text is neither
+    # an answer for the judge nor a violation of the expert_to_judge contract.
+    _failed_raw     = [r for r in _normal_raw if _is_expert_failure(r)]
+    if _failed_raw:
+        _normal_raw = [r for r in _normal_raw if not _is_expert_failure(r)]
+        logger.info(
+            "Merger: %d failed expert result(s) excluded: %s",
+            len(_failed_raw),
+            ", ".join(_expert_failure_model(r) for r in _failed_raw[:8]),
+        )
+        logger.debug("Merger: excluded expert failures: %s", _failed_raw)
     expert_results  = _dedup_by_category(_normal_raw)
     ensemble_results = _ensemble_raw   # all ensemble results unfiltered to merger
 
@@ -502,6 +554,37 @@ async def merger_node(state_: AgentState):
         if _squad_texts:
             expert_results = _squad_texts
             ensemble_results = []
+
+    # ── No evidence: the quality gate blocks the open plan tasks regardless ──
+    # Without any expert result or retrieval context a judge synthesis has no
+    # input, returns nothing plausible and only queues more judge calls (three
+    # synthesis attempts plus self-critique rounds) before the same block.
+    _open_tasks = _open_tasks_without_evidence(
+        state_,
+        hard_blocked=(
+            _trust_score_result.hard_blocked
+            if _trust_score_result is not None
+            else None
+        ),
+    )
+    if _open_tasks and not expert_results and not ensemble_results:
+        _open_detail = ",".join(
+            f"{t['task_id']}:{t['status']}" for t in _open_tasks[:8]
+        )
+        logger.warning(
+            "Merger skipped: no expert result and no retrieval context "
+            "(open tasks: %s, failed experts: %d)",
+            _open_detail,
+            len(_failed_raw),
+        )
+        await _report("⛔ Merger skipped: no expert result to synthesize")
+        await _record_stage(
+            state_.get("response_id", ""),
+            "merger",
+            "no_evidence",
+            _open_detail,
+        )
+        return {"final_response": "", **_trust_state}
 
     # ── 3B: Confidence analysis (normal + ensemble results) ────────────────
     low_conf_critical = [
@@ -2126,6 +2209,12 @@ def _should_replan(state_: AgentState) -> str:
     # part. Send it directly to the scoped critic; a generic self-critique sees
     # the complete request and can reintroduce an unbound precision answer.
     if state_.get("precision_hybrid_composed"):
+        return "critic"
+
+    # Self-critique cannot execute a plan task. With no expert result and no
+    # retrieval context the quality gate blocks the open tasks anyway.
+    if _open_tasks_without_evidence(state_):
+        logger.info("🔄 Self-Critique router: skipped, no expert result and no retrieval context")
         return "critic"
 
     # ── 2. Self-Critique Loop (TASK-11) ───────────────────────────────────────
