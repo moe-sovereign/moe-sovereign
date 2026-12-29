@@ -13,7 +13,7 @@ import chromadb
 from chromadb.utils import embedding_functions
 
 import state
-from services import routing_patterns
+from services import free_policy, routing_patterns
 from admin_ui.database import _get_pool, log_dynamic_template_feedback
 from config import (
     MOE_USERDB_URL, URL_MAP, API_TYPE_MAP, TOKEN_MAP, INFERENCE_SERVERS_LIST,
@@ -45,6 +45,7 @@ EXPERT_CLASSES = [
 ]
 
 COMPLEXITY_CLASSES = ["trivial", "moderate", "complex", "memory_recall"]
+_NON_CHAT_STRENGTHS = frozenset({"embedding", "image-generation"})
 GATE_CLASSES = ["web_research", "graphrag"]
 
 # Endpoints configuration — fully derived from admin-configured INFERENCE_SERVERS.
@@ -583,35 +584,56 @@ async def _score_and_allocate_model(category: str, models: list[dict], model_met
     return scored_models
 
 
-async def _match_existing_template(prompt: str) -> tuple[Optional[str], Optional[str]]:
-    """Checks the semantic template cache (ChromaDB) for reusable templates."""
+# The cache is shared by all users and routing scopes, so the closest hits may
+# be out of scope for the current key; look a few further for an in-scope one.
+_TEMPLATE_CACHE_CANDIDATES = 5
+
+
+async def _match_template_candidates(prompt: str) -> list[tuple[str, str]]:
+    """Cached templates close enough to reuse, nearest first, as ``(id, name)``."""
     if _template_collection is None:
-        return None, None
+        return []
     try:
         # Cosine distance similarity threshold (empirically tuned, < 0.18 is extremely close)
         results = _template_collection.query(
             query_texts=[prompt],
-            n_results=1
+            n_results=_TEMPLATE_CACHE_CANDIDATES
         )
-        if results and results["ids"] and results["ids"][0]:
-            dist = results["distances"][0][0]
+        if not (results and results["ids"] and results["ids"][0]):
+            return []
+        hits = []
+        for tmpl_id, dist, meta in zip(results["ids"][0], results["distances"][0], results["metadatas"][0]):
             if dist < 0.18:
-                tmpl_id = results["ids"][0][0]
-                tmpl_name = results["metadatas"][0][0].get("name", "")
-                logger.info(f"🎯 Semantic template cache L2 hit! Reusing template '{tmpl_name}' (id={tmpl_id}, distance={dist:.4f})")
-                return tmpl_id, tmpl_name
+                tmpl_name = (meta or {}).get("name", "")
+                logger.info(f"🎯 Semantic template cache L2 hit! Candidate template '{tmpl_name}' (id={tmpl_id}, distance={dist:.4f})")
+                hits.append((tmpl_id, tmpl_name))
+        return hits
     except Exception as e:
         logger.debug(f"ChromaDB: template query error: {e}")
-    return None, None
+    return []
 
 
-async def _save_template_to_db_and_cache(name: str, desc: str, config: dict, reasoning_trace: str, cache_query_text: str) -> str:
+async def _match_existing_template(prompt: str) -> tuple[Optional[str], Optional[str]]:
+    """Checks the semantic template cache (ChromaDB) for the closest reusable template."""
+    hits = await _match_template_candidates(prompt)
+    return hits[0] if hits else (None, None)
+
+
+async def _save_template_to_db_and_cache(
+    name: str,
+    desc: str,
+    config: dict,
+    reasoning_trace: str,
+    cache_query_text: str,
+    cacheable: bool = True,
+) -> str:
     """Saves the dynamic template config to Postgres and registers in ChromaDB.
 
     `cache_query_text` is the text indexed in ChromaDB and must match the
-    shape of the text `_match_existing_template()` queries with (the raw
+    shape of the text `_match_template_candidates()` queries with (the raw
     prompt), so future similar prompts can retrieve this template via the
-    semantic cache.
+    semantic cache. With ``cacheable=False`` the template is stored in
+    Postgres only and never offered by the semantic cache.
     """
     tmpl_id = f"moe-dyn-{uuid.uuid4().hex[:12]}"
     config_json = json.dumps(config)
@@ -648,11 +670,11 @@ async def _save_template_to_db_and_cache(name: str, desc: str, config: dict, rea
             logger.error(f"❌ Failed to seed dynamic_template_feedback_log: {e}")
 
     # Register in ChromaDB Template Cache
-    if _template_collection is not None:
+    if cacheable and _template_collection is not None:
         try:
             _template_collection.add(
                 ids=[tmpl_id],
-                documents=[cache_query_text],  # Same text shape as _match_existing_template()'s query
+                documents=[cache_query_text],  # Same text shape as _match_template_candidates()'s query
                 metadatas=[{"name": name, "reasoning": reasoning_trace}]
             )
             logger.debug(f"Semantic Cache: Registered template {tmpl_id} in ChromaDB")
@@ -1034,6 +1056,109 @@ async def _repin_cached_roles(config: dict, local_only: bool) -> None:
             config[key] = pick["model_id"]
 
 
+def _user_connection_models(user_connections: Optional[dict]) -> dict[str, set[str]]:
+    """Base model names each private connection offers (same parsing as the routing pool)."""
+    offered: dict[str, set[str]] = {}
+    for conn_name, conn_cfg in (user_connections or {}).items():
+        names = set()
+        for mc in (conn_cfg or {}).get("models_cache", []) or []:
+            raw_id = mc.get("id") if isinstance(mc, dict) else str(mc)
+            base = (raw_id or "").rsplit("@", 1)[0]
+            if base:
+                names.add(base)
+        offered[conn_name] = names
+    return offered
+
+
+def _global_endpoint_locality(cluster_models: Sequence[dict]) -> dict[str, bool]:
+    """Global endpoint name -> private network, from configured servers and discovery."""
+    local: dict[str, bool] = {}
+    for s in INFERENCE_SERVERS_LIST:
+        if s.get("name"):
+            local[s["name"]] = _is_local_url(s.get("url", ""))
+    for m in cluster_models or []:
+        ep = m.get("endpoint")
+        if ep:
+            local[ep] = local.get(ep, False) or bool(m.get("is_local"))
+    return local
+
+
+def _template_scope_violation(
+    config: dict,
+    *,
+    local_only: bool,
+    global_only: bool,
+    user_conns_only: bool,
+    free_only: bool,
+    user_connections: Optional[dict],
+    global_endpoints: dict[str, bool],
+) -> Optional[str]:
+    """Why a template must not serve a request of this scope, or None when it fits.
+
+    Applies the same pool rules as compilation: user-conns-only keys use their
+    own connections only, global-only keys global endpoints only, local-only
+    keys private-network endpoints only, and free-only keys free-flagged
+    connection models or private-network global endpoints only. A planner or
+    judge without endpoint floats over the global endpoints.
+    """
+    user_conns = {} if global_only else (user_connections or {})
+    offered = _user_connection_models(user_conns)
+
+    roles = []
+    for cat, cat_cfg in (config.get("experts") or {}).items():
+        for m in (cat_cfg or {}).get("models") or []:
+            if isinstance(m, dict):
+                roles.append((f"expert {cat}", str(m.get("model") or ""), str(m.get("endpoint") or "")))
+    for key in ("planner_model", "judge_model"):
+        if config.get(key):
+            base, sep, ep = str(config[key]).rpartition("@")
+            if not sep:
+                base, ep = str(config[key]), ""
+            roles.append((key.removesuffix("_model"), base, ep))
+
+    for role, model, ep in roles:
+        # Expert resolution prefers a global endpoint over a same-named private connection.
+        if ep in offered and (user_conns_only or ep not in global_endpoints):
+            if model not in offered[ep]:
+                return f"{role} {model}@{ep} is not offered by this user's connection"
+            if local_only and not _is_local_url(user_conns[ep].get("url", "")):
+                return f"{role} {model}@{ep} is not local"
+            if free_only and not free_policy.connection_model_is_free(user_conns, ep, model):
+                return f"{role} {model}@{ep} is not free"
+            continue
+        if user_conns_only:
+            return f"{role} {model}@{ep or 'global'} is not a user connection"
+        if not ep:
+            continue
+        if ep not in global_endpoints:
+            return f"{role} {model}@{ep} is not available to this user"
+        if local_only and not global_endpoints[ep]:
+            return f"{role} {model}@{ep} is not local"
+        if free_only and not global_endpoints[ep]:
+            return f"{role} {model}@{ep} is not free"
+    return None
+
+
+def _select_user_conn_role_model(meta_choices: list, model_metadata: dict) -> Optional[str]:
+    """Planner/judge model for user-conns-only keys.
+
+    The operator pin (PLANNER_MODEL/JUDGE_MODEL) lives on a global endpoint
+    such a key must not use. Pick from the key's own connections instead:
+    chat models first, then planning-capable and larger models.
+    """
+    if not meta_choices:
+        return None
+
+    def _rank(choice):
+        m, size, family = choice
+        strengths = model_metadata.get(m["model_id"], {}).get("strengths") or []
+        chat = not any(str(s).lower() in _NON_CHAT_STRENGTHS for s in strengths)
+        capable = size >= 30.0 or family in ("qwen", "llama", "deepseek")
+        return (chat, capable, size)
+
+    return max(meta_choices, key=_rank)[0]["model_id"]
+
+
 async def get_dynamic_template(
     prompt: str,
     local_only: bool = False,
@@ -1066,35 +1191,59 @@ async def get_dynamic_template(
         return None
 
     # 1. Redundancy Detector (ChromaDB cache hit check)
-    tmpl_id, tmpl_name = await _match_existing_template(prompt)
-    if tmpl_id:
+    global_endpoints: Optional[dict[str, bool]] = None
+    for tmpl_id, tmpl_name in await _match_template_candidates(prompt):
         # Fetch matching template from DB
         dsn = MOE_USERDB_URL or ""
-        if dsn:
-            try:
-                pool = _get_pool()
-                async with pool.connection() as conn:
-                    async with conn.cursor() as cur:
-                        await cur.execute("SELECT config_json FROM admin_expert_templates WHERE id=%s", (tmpl_id,))
-                        row = await cur.fetchone()
-                        if row:
-                            cached_config = json.loads(row["config_json"])
-                            # config_json was stored before "id"/"name" were added to the
-                            # caller's dict (see _save_template_to_db_and_cache call site) —
-                            # restore them so downstream tracing (chat.py: dynamic_tmpl["id"]) works.
-                            from services.deliberation.contracts import dynamic_deliberation_policy
+        if not dsn:
+            break
+        try:
+            pool = _get_pool()
+            async with pool.connection() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("SELECT config_json FROM admin_expert_templates WHERE id=%s", (tmpl_id,))
+                    row = await cur.fetchone()
+            if not row:
+                continue
+            cached_config = json.loads(row["config_json"])
+            # config_json was stored before "id"/"name" were added to the
+            # caller's dict (see _save_template_to_db_and_cache call site) —
+            # restore them so downstream tracing (chat.py: dynamic_tmpl["id"]) works.
+            from services.deliberation.contracts import dynamic_deliberation_policy
 
-                            cached_config["deliberation_policy"] = (
-                                dynamic_deliberation_policy(deliberation_activation)
-                                .model_dump(mode="json")
-                            )
-                            cached_config["id"] = tmpl_id
-                            cached_config["name"] = tmpl_name
-                            if not user_conns_only:
-                                await _repin_cached_roles(cached_config, local_only)
-                            return cached_config
-            except Exception as e:
-                logger.error(f"Failed to fetch cached template: {e}")
+            cached_config["deliberation_policy"] = (
+                dynamic_deliberation_policy(deliberation_activation)
+                .model_dump(mode="json")
+            )
+            cached_config["id"] = tmpl_id
+            cached_config["name"] = tmpl_name
+            if global_endpoints is None:
+                cluster_models: list = []
+                if not user_conns_only:
+                    try:
+                        cluster_models = await _get_cluster_state()
+                    except Exception as e:  # discovery failure: judge by configured servers only
+                        logger.debug("Dynamic routing: cluster state unavailable for cache scope check: %s", e)
+                global_endpoints = {} if user_conns_only else _global_endpoint_locality(cluster_models)
+            # Out of scope for this key only; other keys may still reuse it.
+            violation = _template_scope_violation(
+                cached_config,
+                local_only=local_only,
+                global_only=global_only,
+                user_conns_only=user_conns_only,
+                free_only=free_only,
+                user_connections=user_connections,
+                global_endpoints=global_endpoints,
+            )
+            if violation:
+                logger.info("Dynamic routing: cached template %s skipped, %s", tmpl_id, violation)
+                continue
+            if not user_conns_only:
+                await _repin_cached_roles(cached_config, local_only)
+            logger.info("Dynamic routing: reusing cached template %s", tmpl_id)
+            return cached_config
+        except Exception as e:
+            logger.error(f"Failed to fetch cached template: {e}")
 
     # 2. Run Gating Classifier ONNX Inference
     if _embedding_function is None:
@@ -1138,8 +1287,9 @@ async def get_dynamic_template(
     # 3. Model Scoring and Allocation
     try:
         models = []
+        global_models: list = []
         if not user_conns_only:
-            global_models = await _get_cluster_state()
+            global_models = await _get_cluster_state() or []
             if global_models:
                 models.extend(global_models)
 
@@ -1216,13 +1366,19 @@ async def get_dynamic_template(
         # 1. Select Planner: honour PLANNER_MODEL env var when available, otherwise pick
         #    the largest VRAM-safe model with strong reasoning capabilities.
         planner_meta_choices.sort(key=lambda x: x[1], reverse=True)  # Sort by param_size descending
+        planner_model = None
         if _PLANNER_MODEL_ENV:
             _pinned = _select_pinned_model(
                 [m for m, _s, _f in planner_meta_choices],
                 _PLANNER_MODEL_ENV, _PLANNER_ENDPOINT_ENV, "planner",
             )
-            planner_model = _pinned["model_id"] if _pinned else _PLANNER_MODEL_ENV
-        else:
+            if _pinned:
+                planner_model = _pinned["model_id"]
+            elif not user_conns_only:
+                planner_model = _PLANNER_MODEL_ENV
+        if planner_model is None and user_conns_only and _PLANNER_MODEL_ENV:
+            planner_model = _select_user_conn_role_model(planner_meta_choices, model_metadata)
+        if planner_model is None:
             best_planners = [
                 m for m, size, fam in planner_meta_choices
                 if size <= _vram_limit_b and (size >= 30.0 or fam in ("qwen", "llama", "deepseek"))
@@ -1233,13 +1389,19 @@ async def get_dynamic_template(
         #    the largest VRAM-safe model for quality synthesis.
         judge_meta_choices = list(planner_meta_choices)
         judge_meta_choices.sort(key=lambda x: x[1], reverse=True)  # Sort by param_size descending
+        judge_model = None
         if _JUDGE_MODEL_ENV:
             _pinned = _select_pinned_model(
                 [m for m, _s, _f in judge_meta_choices],
                 _JUDGE_MODEL_ENV, _JUDGE_ENDPOINT_ENV, "judge",
             )
-            judge_model = _pinned["model_id"] if _pinned else _JUDGE_MODEL_ENV
-        else:
+            if _pinned:
+                judge_model = _pinned["model_id"]
+            elif not user_conns_only:
+                judge_model = _JUDGE_MODEL_ENV
+        if judge_model is None and user_conns_only and _JUDGE_MODEL_ENV:
+            judge_model = _select_user_conn_role_model(judge_meta_choices, model_metadata)
+        if judge_model is None:
             vram_safe_judges = [m for m, size, _f in judge_meta_choices if size <= _vram_limit_b]
             judge_model = vram_safe_judges[0]["model_id"] if vram_safe_judges else judge_meta_choices[0][0]["model_id"]
 
@@ -1346,13 +1508,32 @@ async def get_dynamic_template(
         hash_suffix = uuid.uuid4().hex[:6]
         template_name = f"Dynamic Template {hash_suffix}"
         template_desc = f"Dynamic gating template compiled for prompt: {prompt[:80]}..."
-        
+
+        # Compilation falls back to out-of-scope models when the scope offers
+        # none (e.g. local_only without a local model). Such a template would be
+        # rejected by the next cache lookup of the same scope, so a fresh copy
+        # would be cached for every repeat of the prompt.
+        own_scope_violation = _template_scope_violation(
+            template_config,
+            local_only=local_only,
+            global_only=global_only,
+            user_conns_only=user_conns_only,
+            free_only=free_only,
+            user_connections=user_connections,
+            global_endpoints={} if user_conns_only else _global_endpoint_locality(global_models),
+        )
+        if own_scope_violation:
+            logger.info(
+                "Dynamic routing: compiled template not cached, %s", own_scope_violation
+            )
+
         tmpl_id = await _save_template_to_db_and_cache(
             name=template_name,
             desc=template_desc,
             config=template_config,
             reasoning_trace=justification_trace,
             cache_query_text=prompt,
+            cacheable=own_scope_violation is None,
         )
         
         # Add metadata for orchestrator tracing
