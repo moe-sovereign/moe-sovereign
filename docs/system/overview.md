@@ -467,6 +467,19 @@ All operational parameters are configured via **MoE Admin UI** (`:8088`) or `.en
 > [!IMPORTANT]
 > Cloud endpoints for the IMoE Dynamic Router are derived automatically from `INFERENCE_SERVERS` entries with `api_type != "ollama"`. Configure AIHUB or any other cloud provider via **Admin UI → Inference Servers** — no `.env` changes or container restarts needed.
 
+### Which Endpoints Receive Ollama Options
+
+Ollama reads `options` (`num_ctx`, `num_predict`, `keep_alive`) from the request body. Strict OpenAI-compatible cloud APIs (e.g. NVIDIA NIM) reject unknown fields with HTTP 400, so the orchestrator sends `options` only to endpoints that accept them (`services/endpoint_options.py`):
+
+1. **Declared `api_type` wins.** The `api_type` of a user connection, or of the `INFERENCE_SERVERS` entry with the same base URL, decides: only `ollama` receives `options`.
+2. **Unknown endpoints** (no declared `api_type`) are classified heuristically:
+   - no URL, no API key, or the placeholder key `ollama` &rarr; Ollama, `options` are sent;
+   - a local URL (`localhost`, private IP, single-label host, `.local`, `.lan`, `.home`, `.internal`) &rarr; Ollama;
+   - a public URL with a real API key &rarr; cloud API, no `options`.
+
+> [!NOTE]
+> A public Ollama behind an API key or reverse proxy is indistinguishable from a cloud API by URL alone. Declare it with `api_type: "ollama"`, otherwise it runs with Ollama's default context size. With `LOG_LEVEL=DEBUG` every heuristic decision is logged (`endpoint_options: ... has no declared api_type`).
+
 ---
 
 ## 13. Docker Services

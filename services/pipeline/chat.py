@@ -115,6 +115,7 @@ from services.tracking import (
     _record_premature_stop_outcome,
 )
 from services.conversation_log import log_conversation
+from services.endpoint_options import accepts_ollama_options
 from services.llm_instances import judge_llm, planner_llm, ingest_llm, search
 from services.helpers import (
     _log_tool_eval,
@@ -1010,7 +1011,8 @@ async def _handle_tool_calls(
                     break
     except Exception:
         pass  # non-fatal — fall through to the configured/default num_ctx
-    if _tc_ctx:
+    # Cloud APIs such as NVIDIA NIM reject Ollama's options field with HTTP 400.
+    if _tc_ctx and (_is_hermes3 or accepts_ollama_options(tool_base_url, tool_token)):
         payload["options"] = {"num_ctx": _tc_ctx}
     # Always pass tools so the model can call kanban_complete (or any other tool)
     # after synthesising tool results.

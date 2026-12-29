@@ -178,16 +178,29 @@ def _resolve_user_experts(
                     ep    = (m.get("endpoint") or "").strip()
                     url   = URL_MAP.get(ep) if ep else None
                     token = TOKEN_MAP.get(ep, "ollama") if ep else "ollama"
+                    # graph/expert.py run_single() reads _user_conn_* to bypass
+                    # node selection for user-owned API connections. Without
+                    # these keys such experts fall into the direct-access
+                    # branch and raise "has no URL configured" because the
+                    # private endpoint is absent from URL_MAP / the node list.
+                    _user_conn: dict = {}
                     if not url and ep in user_conns:
                         # Private user connection: URL AND api_key come from the
                         # connection — TOKEN_MAP does not know private endpoints.
-                        url   = user_conns[ep]["url"]
-                        token = user_conns[ep].get("api_key") or "ollama"
+                        _conn = user_conns[ep]
+                        url   = _conn["url"]
+                        token = _conn.get("api_key") or "ollama"
+                        _user_conn = {
+                            "_user_conn_url":      url,
+                            "_user_conn_token":    token,
+                            "_user_conn_api_type": _conn.get("api_type", "openai"),
+                        }
                     models_list.append({
                         "model":          m.get("model", ""),
                         "endpoint":       ep,
                         "url":            url,
                         "token":          token,
+                        **_user_conn,
                         "role":           role,
                         "forced":         forced,
                         "_tier":          model_tier,
@@ -213,14 +226,23 @@ def _resolve_user_experts(
                 ep    = (cat_cfg.get("endpoint") or "").strip()
                 url   = URL_MAP.get(ep) if ep else None
                 token = TOKEN_MAP.get(ep, "ollama") if ep else "ollama"
+                # Same _user_conn_* contract as the new-format branch above.
+                _user_conn: dict = {}
                 if not url and ep in user_conns:
-                    url   = user_conns[ep]["url"]
-                    token = user_conns[ep].get("api_key") or "ollama"
+                    _conn = user_conns[ep]
+                    url   = _conn["url"]
+                    token = _conn.get("api_key") or "ollama"
+                    _user_conn = {
+                        "_user_conn_url":      url,
+                        "_user_conn_token":    token,
+                        "_user_conn_api_type": _conn.get("api_type", "openai"),
+                    }
                 result[cat] = [{
                     "model":          cat_cfg.get("model", ""),
                     "endpoint":       ep,
                     "url":            url,
                     "token":          token,
+                    **_user_conn,
                     "forced":         True,
                     "_tier":          None,
                     "_system_prompt": _sys_prompt,

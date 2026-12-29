@@ -243,6 +243,82 @@ def test_resolve_user_experts_no_template_returns_none(fake_perms_no_template):
     assert result is None
 
 
+@pytest.mark.parametrize(
+    ("connection_fields", "expected_token"),
+    [
+        pytest.param({"api_key": "test-key", "api_type": "openai"}, "test-key", id="openai"),
+        pytest.param({"api_key": "", "api_type": "openai"}, "ollama", id="empty-key"),
+        pytest.param({"api_key": "test-key"}, "test-key", id="default-api-type"),
+        pytest.param({"api_key": "test-key", "api_type": "ollama"}, "test-key", id="ollama"),
+    ],
+)
+def test_resolve_user_experts_private_connection(
+    fake_template, fake_perms_with_template, connection_fields, expected_token,
+):
+    templates = json.loads(json.dumps(fake_template))
+    templates[0]["experts"]["research"]["models"][0]["endpoint"] = "private"
+    url = "http://private.example/v1"
+    connections = {"private": {"url": url, **connection_fields}}
+
+    with patch("services.routing._read_expert_templates", return_value=templates):
+        result = _routing._resolve_user_experts(
+            fake_perms_with_template, user_connections_json=json.dumps(connections),
+        )
+
+    expert = next(m for m in result["research"] if m["model"] == "llama2")
+    assert expert["_user_conn_url"] == expert["url"] == url
+    assert expert["_user_conn_token"] == expert["token"] == expected_token
+    assert expert["_user_conn_api_type"] == connection_fields.get("api_type", "openai")
+
+
+def test_resolve_user_experts_native_endpoints_keep_global_routing(
+    fake_template, fake_perms_with_template, fake_servers,
+):
+    connections = {server["name"]: {"url": "http://private.example"} for server in fake_servers}
+    with patch("services.routing._read_expert_templates", return_value=fake_template):
+        result = _routing._resolve_user_experts(
+            fake_perms_with_template, user_connections_json=json.dumps(connections),
+        )
+
+    experts = {m["endpoint"]: m for m in result["research"]}
+    for server in fake_servers:
+        expert = experts[server["name"]]
+        assert expert["url"] == server["url"]
+        assert not any(key.startswith("_user_conn_") for key in expert)
+
+
+def test_resolve_user_experts_unknown_endpoint_is_not_a_private_connection(
+    fake_template, fake_perms_with_template,
+):
+    templates = json.loads(json.dumps(fake_template))
+    templates[0]["experts"]["research"]["models"][0]["endpoint"] = "openrouterai"
+    with patch("services.routing._read_expert_templates", return_value=templates):
+        result = _routing._resolve_user_experts(
+            fake_perms_with_template,
+            user_connections_json='{"openrouter":{"url":"http://private.example"}}',
+        )
+
+    expert = next(m for m in result["research"] if m["model"] == "llama2")
+    assert expert["endpoint"] == "openrouterai"
+    assert expert["url"] is None
+    assert not any(key.startswith("_user_conn_") for key in expert)
+
+
+def test_resolve_user_experts_legacy_private_connection(fake_template, fake_perms_with_template):
+    templates = json.loads(json.dumps(fake_template))
+    templates[0]["experts"]["research"] = {"model": "llama2", "endpoint": "private"}
+    with patch("services.routing._read_expert_templates", return_value=templates):
+        result = _routing._resolve_user_experts(
+            fake_perms_with_template,
+            user_connections_json='{"private":{"url":"http://private.example","api_key":"test-key"}}',
+        )
+
+    expert, = result["research"]
+    assert expert["_user_conn_url"] == "http://private.example"
+    assert expert["_user_conn_token"] == "test-key"
+    assert expert["_user_conn_api_type"] == "openai"
+
+
 def test_resolve_template_prompts_propagates_explicit_disabled_deliberation(
     fake_template,
     fake_perms_with_template,
