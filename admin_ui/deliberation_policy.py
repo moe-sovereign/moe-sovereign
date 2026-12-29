@@ -18,6 +18,9 @@ class AdminDeliberationPolicy(BaseModel):
     schema_version: Literal["1.0"] = "1.0"
     activation: Literal["disabled", "adaptive", "required"] = "disabled"
     mode: Literal["micro", "moderated", "auto"] = "auto"
+    guidance_profile: Literal["guided", "lean"] = "guided"
+    resource_meter: bool = False
+    context_selection: bool = False
     min_agents: int = Field(default=2, ge=2, le=12)
     initial_agent_cap: int = Field(default=6, ge=2, le=12)
     reserve_agents: int = Field(default=2, ge=0, le=6)

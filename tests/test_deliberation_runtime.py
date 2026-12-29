@@ -99,8 +99,18 @@ def test_completed_request_telemetry_is_bounded_and_operational():
         "deliberation_active": True,
         "deliberation_mode": "moderated",
         "deliberation_reason": "adaptive_complexity",
+        "deliberation_guidance_profile": "",
+        "deliberation_context_proposals": 0,
+        "deliberation_context_edits_applied": 0,
         "deliberation_model_calls": 9,
         "deliberation_stop_reason": "early_consensus",
         "deliberation_reserve_agents_used": 1,
         "deliberation_reserve_rounds_used": 1,
     }
+    # Box 04: the actually used guidance profile is exposed without any raw
+    # conversation content — still bounded and operational.
+    profiled = summarize_deliberation_telemetry(
+        {"active": True, "selected_mode": "moderated", "activation_reason": "template_required"},
+        [{"event": "moderated_debate_started", "guidance_profile": "lean"}],
+    )
+    assert profiled["deliberation_guidance_profile"] == "lean"

@@ -106,7 +106,9 @@ from services.deliberation.runtime import (
     build_moderator_prompt,
     build_role_roster,
     build_turn_task,
+    build_resource_meter_line,
     compact_transcript,
+    eligible_omissions,
     max_role_repetition,
     parse_moderator_decision,
 )
@@ -1491,6 +1493,7 @@ async def expert_worker(state_: AgentState):
                 usage_totals[key] += int(result.get(key, 0) or 0)
 
         correction = ""
+        applied_omissions: frozenset[str] = frozenset()
         round_number = 1
         round_limit = deliberation_capacity.initial_rounds
         activated_reserve_rounds = 0
@@ -1504,6 +1507,7 @@ async def expert_worker(state_: AgentState):
             "agents": len(active_participants),
             "rounds": round_limit,
             "model_call_budget": deliberation_capacity.model_call_budget,
+            "guidance_profile": deliberation_policy.guidance_profile,
         })
         await _report(
             "⚖️ Moderated deliberation: "
@@ -1522,8 +1526,24 @@ async def expert_worker(state_: AgentState):
                         "model_calls": model_calls,
                     })
                     break
-                transcript = compact_transcript(turns)
+                transcript = compact_transcript(
+                    turns,
+                    omit_passage_ids=applied_omissions or None,
+                )
                 role = participant["role"]
+                meter_line = ""
+                if deliberation_policy.resource_meter:
+                    _now = time.monotonic()
+                    _left = (
+                        max(0.0, float(deadline) - _now - deliberation_policy.synthesis_reserve_seconds)
+                        if deadline not in (None, "") else None
+                    )
+                    _ctx = participant["model_cfg"].get("context_window")
+                    meter_line = build_resource_meter_line(
+                        remaining_calls=max(0, deliberation_capacity.model_call_budget - model_calls),
+                        remaining_seconds=_left,
+                        context_tokens=int(_ctx) if isinstance(_ctx, (int, float)) and _ctx else None,
+                    )
                 role_task = {
                     "id": f"deliberation-r{round_number}-{participant_index}",
                     "category": participant["category"],
@@ -1535,6 +1555,8 @@ async def expert_worker(state_: AgentState):
                         round_number=round_number,
                         transcript=transcript,
                         correction=correction,
+                        guidance_profile=deliberation_policy.guidance_profile,
+                        meter_line=meter_line,
                     ),
                 }
                 result = await run_single(
@@ -1556,6 +1578,7 @@ async def expert_worker(state_: AgentState):
                     "model": str(participant["model_cfg"].get("model") or ""),
                     "content": content,
                     "status": "completed" if successful else "failed",
+                    "passage_id": f"P{len(turns) + 1}",
                 })
                 max_repetition = max(max_repetition, max_role_repetition(turns))
                 local_deliberation_events.append({
@@ -1588,6 +1611,7 @@ async def expert_worker(state_: AgentState):
                     user_query=str(state_.get("input") or ""),
                     transcript=compact_transcript(turns, max_chars=20000),
                     convergence_threshold=deliberation_policy.convergence_threshold,
+                    context_selection=deliberation_policy.context_selection,
                 )
                 parse_failure = ""
                 for attempt in range(2):
@@ -1659,6 +1683,41 @@ async def expert_worker(state_: AgentState):
                     "missing_perspectives": len(decision.missing_perspectives),
                 })
                 correction = decision.correction if decision.status == "CORRECTION" else ""
+
+                # Freehand box 05: extractive omission proposal, applied only
+                # to subsequent PARTICIPANT views (moderator and synthesis keep
+                # the full record). Validation is unit-wise: duplicate,
+                # unknown/cross-request, protected or malformed IDs reject the
+                # whole proposal and the baseline view stays. A valid proposal
+                # additionally must shrink the rendered view and fit its
+                # budget. No raw conversation content enters telemetry.
+                if deliberation_policy.context_selection:
+                    proposed_ids = list(decision.omit_passage_ids)
+                    if proposed_ids:
+                        before_view = compact_transcript(turns)
+                        ids, reject_reason = eligible_omissions(turns, proposed_ids)
+                        after_view = (
+                            compact_transcript(turns, omit_passage_ids=ids)
+                            if ids is not None else before_view
+                        )
+                        if ids is None:
+                            sel_result, fallback = "rejected", reject_reason
+                        elif len(after_view) >= len(before_view):
+                            sel_result, fallback = "rejected", "no_shrink"
+                        elif len(after_view) > 16000:
+                            sel_result, fallback = "rejected", "does_not_fit_budget"
+                        else:
+                            applied_omissions = applied_omissions | ids
+                            sel_result, fallback = "applied", ""
+                        local_deliberation_events.append({
+                            "event": "context_selection",
+                            "round": round_number,
+                            "result": sel_result,
+                            "proposed_ids": len(proposed_ids),
+                            "before_chars": len(before_view),
+                            "after_chars": len(after_view),
+                            "fallback_reason": fallback,
+                        })
 
                 if (
                     decision.status == "CONSENSUS"

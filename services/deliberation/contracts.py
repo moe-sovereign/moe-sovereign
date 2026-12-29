@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 ActivationMode = Literal["disabled", "adaptive", "required"]
 DeliberationMode = Literal["micro", "moderated", "auto"]
 FallbackMode = Literal["standard", "fail"]
+GuidanceProfile = Literal["guided", "lean"]
 
 
 class DeliberationPolicyError(ValueError):
@@ -29,6 +30,16 @@ class DeliberationPolicy(BaseModel):
     schema_version: Literal["1.0"] = "1.0"
     activation: ActivationMode = "disabled"
     mode: DeliberationMode = "auto"
+    # Expert-turn guidance (Freehand experiment, plan box 03). Operator-only:
+    # resolved from validated configuration in the moe-auto compiler path, never
+    # selectable by user prompt or model output. ``guided`` preserves the
+    # historical rendering byte-for-byte; ``lean`` is implemented in box 04.
+    guidance_profile: GuidanceProfile = "guided"
+    # Freehand box 05: opt-in one-line host resource status on participant
+    # turns, and a separate default-off extractive context-selection policy.
+    # Both are operator-only, like guidance_profile.
+    resource_meter: bool = False
+    context_selection: bool = False
 
     min_agents: int = Field(default=2, ge=2, le=12)
     initial_agent_cap: int = Field(default=6, ge=2, le=12)
@@ -145,13 +156,25 @@ def analytical_reasoning_policy() -> DeliberationPolicy:
     )
 
 
-def dynamic_deliberation_policy(activation: str = "adaptive") -> DeliberationPolicy:
-    """Build the validated policy emitted by the ``moe-auto`` compiler."""
+def dynamic_deliberation_policy(
+    activation: str = "adaptive",
+    guidance_profile: str = "guided",
+    resource_meter: bool = False,
+    context_selection: bool = False,
+) -> DeliberationPolicy:
+    """Build the validated policy emitted by the ``moe-auto`` compiler.
+
+    Unknown ``guidance_profile`` values fail validation (DeliberationPolicyError),
+    never silently fall back.
+    """
 
     return parse_deliberation_policy(
         {
             "schema_version": "1.0",
             "activation": activation,
             "mode": "auto",
+            "guidance_profile": guidance_profile,
+            "resource_meter": bool(resource_meter),
+            "context_selection": bool(context_selection),
         }
     )

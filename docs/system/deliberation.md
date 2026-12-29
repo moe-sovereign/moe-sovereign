@@ -109,6 +109,20 @@ LLM. The default is configured with:
 MOE_AUTO_DELIBERATION_ACTIVATION=adaptive
 ```
 
+Three further options are operator-only. They are read from the environment
+and written into the policy snapshot of every generated template; neither a
+user prompt nor a model output can select them, and the defaults keep the
+existing behaviour.
+
+| Variable | Values | Effect |
+|---|---|---|
+| `MOE_AUTO_GUIDANCE_PROFILE` | `guided` (default), `lean` | `lean` removes only the optional procedural directions from the participant prompt. The original question, role, plan, evidence requirement, moderator corrections and the untrusted peer-claim marker stay. An unknown value stops the start. |
+| `MOE_AUTO_RESOURCE_METER` | `false` (default), `true` | Appends one host-generated line with the remaining model calls, the time left before the synthesis reserve and the context budget (labelled estimates, no conversation content). |
+| `MOE_AUTO_CONTEXT_SELECTION` | `false` (default), `true` | The moderator may name redundant older passages to omit from later participant views. The host rejects a proposal as a whole if an id is unknown, duplicated, malformed or protected (recent, failed, source-bearing or conflict passages), or if it would not shrink the view. The moderator and the synthesis always see the full record. |
+
+The completed-request telemetry reports the profile in use and the number of
+context-selection proposals and applied edits, never conversation content.
+
 An administrator can grant `moe-auto:no-deliberation` or
 `moe-auto:deliberation-required` to override that setting for a user's API
 keys. If both are granted, `no-deliberation` wins. The dynamic-template cache

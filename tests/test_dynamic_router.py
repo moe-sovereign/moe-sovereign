@@ -365,6 +365,137 @@ async def test_routellm_template_routing_integration():
         assert tmpl["experts"]["general"]["models"][0]["model"] == "model_small:8b"
 
 
+
+# ── Freehand experiment (plan box 03): guidance_profile request path ────────
+
+def _mock_classifier_session():
+    mock_session = MagicMock()
+    mock_experts = np.zeros((1, 14), dtype=np.float32)
+    mock_experts[0, 4] = 2.0
+    mock_complexity = np.zeros((1, 4), dtype=np.float32)
+    mock_complexity[0, 1] = 5.0
+    mock_gates = np.zeros((1, 2), dtype=np.float32)
+    mock_gates[0, 0] = -1.0
+    mock_gates[0, 1] = 2.0
+    mock_session.run.return_value = [mock_experts, mock_complexity, mock_gates]
+    return mock_session
+
+
+def _mock_model_pool():
+    pool = MagicMock()
+    conn = AsyncMock()
+    cur = AsyncMock()
+    cur.fetchall.return_value = [("qwen3.6:35b@NodeA", 32768, '{"mmlu": 80.0}')]
+    cur.fetchone.return_value = {"config_json": json.dumps({
+        "planner_model": "qwen3.6:35b@NodeA",
+        "judge_model": "qwen3.6:35b@NodeA",
+        "experts": {},
+        # stored config predates guidance_profile — must not leak to requests
+        "deliberation_policy": {"schema_version": "1.0", "activation": "disabled", "mode": "auto"},
+    })}
+    conn.cursor = MagicMock(return_value=cur)
+    cur.__aenter__.return_value = cur
+    cur.__aexit__.return_value = False
+    pool.return_value.connection.return_value.__aenter__.return_value = conn
+    return pool
+
+
+@pytest.mark.asyncio
+async def test_guidance_profile_applied_on_compile_and_cache_hit():
+    """Request path observes the resolved profile in the policy snapshot that
+    reaches expert dispatch — including a second request served from the
+    template cache, which must re-resolve instead of reusing stored profiles."""
+    from services.deliberation.contracts import parse_deliberation_policy
+
+    models = [{"model_id": "qwen3.6:35b@NodeA", "model_name": "qwen3.6:35b",
+               "endpoint": "NodeA", "is_warmed": True, "is_local": True}]
+
+    # 1) compile path: lean profile lands in the generated policy snapshot
+    with patch("services.dynamic_router._onnx_session", _mock_classifier_session()), \
+         patch("services.dynamic_router._embedding_function", MagicMock(return_value=[[0.0]*384])), \
+         patch("services.dynamic_router._match_template_candidates", AsyncMock(return_value=[])), \
+         patch("services.dynamic_router._get_cluster_state", AsyncMock(return_value=models)), \
+         patch("services.dynamic_router._save_template_to_db_and_cache", AsyncMock(return_value="moe-dyn-lean")), \
+         patch("services.dynamic_router._get_pool", _mock_model_pool()):
+        tmpl = await get_dynamic_template(
+            "Please assist with my request.", local_only=True,
+            deliberation_activation="required", guidance_profile="lean",
+            resource_meter=True, context_selection=True,
+        )
+    assert tmpl is not None
+    assert tmpl["deliberation_policy"]["guidance_profile"] == "lean"
+    assert tmpl["deliberation_policy"]["activation"] == "required"
+    assert tmpl["deliberation_policy"]["resource_meter"] is True
+    assert tmpl["deliberation_policy"]["context_selection"] is True
+    # dispatch-side parse keeps the resolved profile
+    assert parse_deliberation_policy(tmpl["deliberation_policy"]).guidance_profile == "lean"
+
+    # 2) default stays guided (existing behavior preserved)
+    with patch("services.dynamic_router._onnx_session", _mock_classifier_session()), \
+         patch("services.dynamic_router._embedding_function", MagicMock(return_value=[[0.0]*384])), \
+         patch("services.dynamic_router._match_template_candidates", AsyncMock(return_value=[])), \
+         patch("services.dynamic_router._get_cluster_state", AsyncMock(return_value=models)), \
+         patch("services.dynamic_router._save_template_to_db_and_cache", AsyncMock(return_value="moe-dyn-lean")), \
+         patch("services.dynamic_router._get_pool", _mock_model_pool()):
+        tmpl_default = await get_dynamic_template("Another request.", local_only=True)
+    assert tmpl_default["deliberation_policy"]["guidance_profile"] == "guided"
+
+    # 3) cache hit: stored policy (guided-era, even activation=disabled) is
+    #    overwritten by the current request's resolved profile
+    with patch("services.dynamic_router._onnx_session", MagicMock()), \
+         patch("services.dynamic_router.MOE_USERDB_URL", "postgresql://mock"), \
+         patch("services.dynamic_router._match_template_candidates",
+               AsyncMock(return_value=[("moe-dyn-lean", "Dynamic Template lean")])), \
+         patch("services.dynamic_router._get_cluster_state", AsyncMock(return_value=models)), \
+         patch("services.dynamic_router._get_pool", _mock_model_pool()), \
+         patch("services.dynamic_router._repin_cached_roles", AsyncMock(return_value=None)):
+        cached = await get_dynamic_template(
+            "Please assist with my request.", local_only=True,
+            deliberation_activation="required", guidance_profile="lean",
+        )
+    assert cached is not None
+    assert cached["deliberation_policy"]["guidance_profile"] == "lean"
+    assert cached["deliberation_policy"]["activation"] == "required"
+    # second request under the guided arm gets guided from the same cache row
+    with patch("services.dynamic_router._onnx_session", MagicMock()), \
+         patch("services.dynamic_router.MOE_USERDB_URL", "postgresql://mock"), \
+         patch("services.dynamic_router._match_template_candidates",
+               AsyncMock(return_value=[("moe-dyn-lean", "Dynamic Template lean")])), \
+         patch("services.dynamic_router._get_cluster_state", AsyncMock(return_value=models)), \
+         patch("services.dynamic_router._get_pool", _mock_model_pool()), \
+         patch("services.dynamic_router._repin_cached_roles", AsyncMock(return_value=None)):
+        cached_guided = await get_dynamic_template(
+            "Please assist with my request.", local_only=True,
+            deliberation_activation="required", guidance_profile="guided",
+        )
+    assert cached_guided["deliberation_policy"]["guidance_profile"] == "guided"
+    assert cached_guided["deliberation_policy"]["resource_meter"] is False
+    assert cached_guided["deliberation_policy"]["context_selection"] is False
+
+
+@pytest.mark.asyncio
+async def test_unknown_guidance_profile_fails_before_dispatch():
+    from services.deliberation.contracts import DeliberationPolicyError, dynamic_deliberation_policy
+
+    with pytest.raises(DeliberationPolicyError):
+        dynamic_deliberation_policy("adaptive", "chaotic")
+
+
+def test_config_validation_rejects_unknown_guidance_profile():
+    import subprocess, sys, textwrap
+    code = textwrap.dedent("""
+        import os
+        os.environ["MOE_AUTO_GUIDANCE_PROFILE"] = "chaotic"
+        try:
+            import config  # noqa
+        except ValueError as exc:
+            print("REJECTED:", exc)
+        else:
+            print("ACCEPTED")
+    """)
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert "REJECTED: MOE_AUTO_GUIDANCE_PROFILE must be guided or lean" in out.stdout, out.stdout + out.stderr
+
 # The semantic template cache matches on prompt text only and is shared by all
 # users and routing scopes; a hit must still respect the requesting key's scope.
 _OWN_CONN = {"own-cloud": {"url": "https://api.example.com/v1", "models_cache": [

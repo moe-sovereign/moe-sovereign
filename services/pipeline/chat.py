@@ -75,6 +75,9 @@ from config import (
     AGENT_GRAPHRAG_MAX_CHARS, AGENT_GRAPHRAG_TIMEOUT_S,
     TRIVIAL_FAST_PATH_ENABLED,
     MOE_AUTO_DELIBERATION_ACTIVATION,
+    MOE_AUTO_GUIDANCE_PROFILE,
+    MOE_AUTO_RESOURCE_METER,
+    MOE_AUTO_CONTEXT_SELECTION,
     ROUTING_PATTERN_PRIOR_ENABLED,
 )
 from context_budget import graphrag_budget_chars
@@ -2045,6 +2048,9 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                 user_conns_only=_perm_user_conns_only,
                 free_only=_free_only,
                 deliberation_activation=_auto_deliberation_activation,
+                guidance_profile=MOE_AUTO_GUIDANCE_PROFILE,
+                resource_meter=MOE_AUTO_RESOURCE_METER,
+                context_selection=MOE_AUTO_CONTEXT_SELECTION,
                 query_embedding=_query_embedding or None,
             )
             if dynamic_tmpl:
