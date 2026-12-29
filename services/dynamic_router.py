@@ -1166,6 +1166,9 @@ async def get_dynamic_template(
     global_only: bool = False,
     user_conns_only: bool = False,
     deliberation_activation: str = "adaptive",
+    guidance_profile: str = "guided",
+    resource_meter: bool = False,
+    context_selection: bool = False,
     query_embedding: Optional[Sequence[float]] = None,
     free_only: bool = False,
 ) -> Optional[dict]:
@@ -1212,8 +1215,10 @@ async def get_dynamic_template(
             from services.deliberation.contracts import dynamic_deliberation_policy
 
             cached_config["deliberation_policy"] = (
-                dynamic_deliberation_policy(deliberation_activation)
-                .model_dump(mode="json")
+                dynamic_deliberation_policy(
+                    deliberation_activation, guidance_profile,
+                    resource_meter, context_selection,
+                ).model_dump(mode="json")
             )
             cached_config["id"] = tmpl_id
             cached_config["name"] = tmpl_name
@@ -1499,7 +1504,8 @@ async def get_dynamic_template(
             "experts": experts_config,
             "causal_intervention": interventions[0] if interventions else None,
             "deliberation_policy": dynamic_deliberation_policy(
-                deliberation_activation
+                deliberation_activation, guidance_profile,
+                resource_meter, context_selection,
             ).model_dump(mode="json"),
             "reasoning_trace": justification_trace
         }

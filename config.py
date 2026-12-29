@@ -368,6 +368,17 @@ if MOE_AUTO_DELIBERATION_ACTIVATION not in {"disabled", "adaptive", "required"}:
     raise ValueError(
         "MOE_AUTO_DELIBERATION_ACTIVATION must be disabled, adaptive, or required"
     )
+# Freehand experiment (plan box 03): operator-only expert-turn guidance profile
+# for the moe-auto compiler. Unknown values fail startup validation. A user
+# prompt or model output can never select this; it is applied only through the
+# resolved per-request policy snapshot.
+MOE_AUTO_GUIDANCE_PROFILE = os.getenv("MOE_AUTO_GUIDANCE_PROFILE", "guided").strip().lower()
+if MOE_AUTO_GUIDANCE_PROFILE not in {"guided", "lean"}:
+    raise ValueError("MOE_AUTO_GUIDANCE_PROFILE must be guided or lean")
+# Freehand box 05: opt-in host resource meter on participant turns and a
+# separate default-off extractive context selection. Both operator-only.
+MOE_AUTO_RESOURCE_METER = os.getenv("MOE_AUTO_RESOURCE_METER", "false").strip().lower() in ("1", "true", "yes")
+MOE_AUTO_CONTEXT_SELECTION = os.getenv("MOE_AUTO_CONTEXT_SELECTION", "false").strip().lower() in ("1", "true", "yes")
 KNOWLEDGE_BYPASS_THRESHOLD = float(os.getenv("KNOWLEDGE_BYPASS_THRESHOLD", "0.25"))
 KNOWLEDGE_BYPASS_MIN_CONF  = float(os.getenv("KNOWLEDGE_BYPASS_MIN_CONF",  "0.85"))
 KNOWLEDGE_BYPASS_TTL_DAYS  = int(os.getenv("KNOWLEDGE_BYPASS_TTL_DAYS",    "14"))
