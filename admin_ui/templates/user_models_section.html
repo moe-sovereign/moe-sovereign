@@ -1,0 +1,321 @@
+      <!-- ─── Models: filter, group, and serve groups as <slug>@group ─── -->
+      <div class="d-flex justify-content-between align-items-start mb-3 flex-wrap gap-2">
+        <div>
+          <h1 class="h4 mb-0"><i class="bi bi-collection me-2 text-primary"></i>{{ t(request, 'mg.title') }}</h1>
+          <p class="text-muted small mb-0 mt-1">{{ t(request, 'mg.desc') }}</p>
+        </div>
+        <button class="btn btn-primary btn-sm" id="mgNew"><i class="bi bi-plus-circle me-1"></i>{{ t(request, 'mg.btn.new') }}</button>
+      </div>
+      <div id="mgNote" class="small mb-2"></div>
+
+      <ul class="nav nav-tabs mb-3" role="tablist">
+        <li class="nav-item" role="presentation">
+          <button class="nav-link active" id="mgTabGroupsBtn" data-bs-toggle="tab" data-bs-target="#mgTabGroups" type="button" role="tab">{{ t(request, 'mg.tab.groups') }}</button>
+        </li>
+        <li class="nav-item" role="presentation">
+          <button class="nav-link" id="mgTabModelsBtn" data-bs-toggle="tab" data-bs-target="#mgTabModels" type="button" role="tab">{{ t(request, 'mg.tab.models') }}</button>
+        </li>
+      </ul>
+
+      <div class="tab-content">
+        <div class="tab-pane fade show active" id="mgTabGroups" role="tabpanel">
+          <div class="row g-2 mb-3">
+            <div class="col-12 col-md-5"><input type="search" class="form-control form-control-sm" id="mgGSearch" placeholder="{{ t(request, 'mg.search_group') }}"></div>
+            <div class="col-6 col-md-3">
+              <select class="form-select form-select-sm" id="mgGKind">
+                <option value="">{{ t(request, 'mg.kind.all') }}</option>
+                <option value="family">{{ t(request, 'mg.kind.family') }}</option>
+                <option value="capability">{{ t(request, 'mg.kind.capability') }}</option>
+                <option value="size">{{ t(request, 'mg.kind.size') }}</option>
+                <option value="provider">{{ t(request, 'mg.kind.provider') }}</option>
+                <option value="custom">{{ t(request, 'mg.kind.custom') }}</option>
+              </select>
+            </div>
+            <div class="col-6 col-md-4 small text-muted align-self-center" id="mgGCount"></div>
+          </div>
+          <div class="row g-3" id="mgGroups"></div>
+          <p class="small text-muted mt-3 mb-0">{{ t(request, 'mg.howto') }}</p>
+        </div>
+
+        <div class="tab-pane fade" id="mgTabModels" role="tabpanel">
+          <div class="row g-2 mb-2">
+            <div class="col-12 col-md-3"><input type="search" class="form-control form-control-sm" id="mgMSearch" placeholder="{{ t(request, 'mg.search_model') }}"></div>
+            <div class="col-6 col-md-2"><select class="form-select form-select-sm" id="mgMConn"><option value="">{{ t(request, 'mg.f.conn_all') }}</option></select></div>
+            <div class="col-6 col-md-2">
+              <select class="form-select form-select-sm" id="mgMCap">
+                <option value="">{{ t(request, 'mg.f.cap_all') }}</option>
+                <option value="vision">vision</option><option value="reasoning">reasoning</option>
+                <option value="code">code</option><option value="agentic">agentic</option>
+              </select>
+            </div>
+            <div class="col-6 col-md-1">
+              <select class="form-select form-select-sm" id="mgMFree">
+                <option value="">{{ t(request, 'mg.f.free_all') }}</option>
+                <option value="free">{{ t(request, 'mg.f.free') }}</option>
+                <option value="paid">{{ t(request, 'mg.f.paid') }}</option>
+              </select>
+            </div>
+            <div class="col-6 col-md-2">
+              <select class="form-select form-select-sm" id="mgMSize">
+                <option value="">{{ t(request, 'mg.f.size_all') }}</option>
+                <option value="small">{{ t(request, 'mg.size.small') }}</option>
+                <option value="medium">{{ t(request, 'mg.size.medium') }}</option>
+                <option value="large">{{ t(request, 'mg.size.large') }}</option>
+                <option value="unknown">{{ t(request, 'mg.size.unknown') }}</option>
+              </select>
+            </div>
+            <div class="col-12 col-md-2">
+              <select class="form-select form-select-sm" id="mgMBy" title="{{ t(request, 'mg.groupby') }}">
+                <option value="">{{ t(request, 'mg.by.none') }}</option>
+                <option value="conn">{{ t(request, 'mg.by.conn') }}</option>
+                <option value="family">{{ t(request, 'mg.by.family') }}</option>
+                <option value="cap">{{ t(request, 'mg.by.cap') }}</option>
+                <option value="size">{{ t(request, 'mg.by.size') }}</option>
+                <option value="group">{{ t(request, 'mg.by.group') }}</option>
+              </select>
+            </div>
+          </div>
+          <div class="d-flex flex-wrap gap-2 align-items-center mb-2">
+            <button class="btn btn-sm btn-outline-primary" id="mgFromSel">{{ t(request, 'mg.btn.from_selection') }}</button>
+            <div class="input-group input-group-sm" style="max-width:340px">
+              <select class="form-select" id="mgAddTarget"></select>
+              <button class="btn btn-outline-secondary" id="mgAddSel">{{ t(request, 'mg.btn.add_to') }}</button>
+            </div>
+            <span class="small text-muted" id="mgMCount"></span>
+          </div>
+          <div class="table-responsive">
+            <table class="table table-sm table-hover align-middle">
+              <thead><tr>
+                <th style="width:1%"><input type="checkbox" class="form-check-input" id="mgMAll" title="{{ t(request, 'mg.select_visible') }}"></th>
+                <th>{{ t(request, 'mg.col.model') }}</th><th>{{ t(request, 'mg.col.conn') }}</th><th>{{ t(request, 'mg.col.free') }}</th>
+                <th>{{ t(request, 'mg.col.caps') }}</th><th class="text-end">{{ t(request, 'mg.col.size') }}</th>
+                <th class="text-end">{{ t(request, 'mg.col.context') }}</th><th>{{ t(request, 'mg.col.groups') }}</th>
+              </tr></thead>
+              <tbody id="mgModels"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal fade" id="mgModal" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-lg modal-dialog-scrollable">
+          <div class="modal-content">
+            <div class="modal-header">
+              <h5 class="modal-title"><i class="bi bi-collection me-2"></i><span id="mgModalTitle"></span></h5>
+              <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t(request, 'mg.btn.close') }}"></button>
+            </div>
+            <div class="modal-body">
+              <div id="mgModalNote" class="small mb-2"></div>
+              <div class="row g-2 mb-2">
+                <div class="col-md-6"><label class="form-label small mb-0" for="mgEName">{{ t(request, 'mg.ed.name') }}</label><input class="form-control form-control-sm" id="mgEName" maxlength="80"></div>
+                <div class="col-md-6"><label class="form-label small mb-0" for="mgESlug">{{ t(request, 'mg.ed.slug') }}</label>
+                  <div class="input-group input-group-sm"><input class="form-control" id="mgESlug" maxlength="63"><span class="input-group-text">@group</span></div></div>
+              </div>
+              <div class="mb-2"><label class="form-label small mb-0" for="mgEDesc">{{ t(request, 'mg.ed.desc') }}</label><input class="form-control form-control-sm" id="mgEDesc" maxlength="500"></div>
+              <div class="form-check small"><input class="form-check-input" type="checkbox" id="mgEEnabled"><label class="form-check-label" for="mgEEnabled">{{ t(request, 'mg.ed.enabled') }}</label></div>
+              <div class="form-check small mb-1"><input class="form-check-input" type="checkbox" id="mgEFree"><label class="form-check-label" for="mgEFree">{{ t(request, 'mg.ed.free_only') }}</label></div>
+              <div class="small text-muted mb-2" id="mgEFreeHint"></div>
+              <div class="d-flex gap-2 align-items-center mb-1">
+                <strong class="small">{{ t(request, 'mg.ed.members') }}</strong><span class="small text-muted" id="mgECount"></span>
+                <input type="search" class="form-control form-control-sm ms-auto" style="max-width:240px" id="mgEFilter" placeholder="{{ t(request, 'mg.search_model') }}">
+                <button class="btn btn-sm btn-outline-secondary" id="mgEAllVisible">{{ t(request, 'mg.select_visible') }}</button>
+                <button class="btn btn-sm btn-outline-secondary" id="mgENone">{{ t(request, 'mg.clear') }}</button>
+              </div>
+              <div class="border rounded" style="max-height:320px;overflow:auto"><table class="table table-sm mb-0"><tbody id="mgEMembers"></tbody></table></div>
+            </div>
+            <div class="modal-footer justify-content-between">
+              <button class="btn btn-sm btn-outline-danger" id="mgEDelete"></button>
+              <div><button class="btn btn-sm btn-secondary" data-bs-dismiss="modal">{{ t(request, 'mg.btn.close') }}</button>
+                <button class="btn btn-sm btn-primary" id="mgESave">{{ t(request, 'mg.btn.save') }}</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <script>
+      (function () {
+        const T = {
+          members: {{ t(request, 'mg.members') | tojson }}, auto: {{ t(request, 'mg.auto') | tojson }},
+          custom: {{ t(request, 'mg.custom') | tojson }}, edited: {{ t(request, 'mg.edited') | tojson }},
+          off: {{ t(request, 'mg.off') | tojson }}, free_only: {{ t(request, 'mg.free_only') | tojson }},
+          paid_ok: {{ t(request, 'mg.paid_ok') | tojson }}, copy: {{ t(request, 'mg.btn.copy') | tojson }},
+          copied: {{ t(request, 'mg.copied') | tojson }}, edit: {{ t(request, 'mg.btn.edit') | tojson }},
+          none: {{ t(request, 'mg.none') | tojson }}, new_title: {{ t(request, 'mg.ed.new_title') | tojson }},
+          edit_title: {{ t(request, 'mg.ed.edit_title') | tojson }}, del: {{ t(request, 'mg.btn.delete') | tojson }},
+          reset: {{ t(request, 'mg.btn.reset') | tojson }}, confirm_del: {{ t(request, 'mg.confirm.delete') | tojson }},
+          confirm_reset: {{ t(request, 'mg.confirm.reset') | tojson }}, saved: {{ t(request, 'mg.saved') | tojson }},
+          error: {{ t(request, 'mg.error') | tojson }}, pick_some: {{ t(request, 'mg.pick_some') | tojson }},
+          free_hint_on: {{ t(request, 'mg.ed.free_hint_on') | tojson }}, free_hint_off: {{ t(request, 'mg.ed.free_hint_off') | tojson }},
+          usable: {{ t(request, 'mg.usable') | tojson }}, missing: {{ t(request, 'mg.missing') | tojson }},
+          count_models: {{ t(request, 'mg.count_models') | tojson }}, count_groups: {{ t(request, 'mg.count_groups') | tojson }},
+          add_to: {{ t(request, 'mg.add_to_pick') | tojson }}, added: {{ t(request, 'mg.added') | tojson }},
+          size_small: {{ t(request, 'mg.size.small') | tojson }}, size_medium: {{ t(request, 'mg.size.medium') | tojson }},
+          size_large: {{ t(request, 'mg.size.large') | tojson }}, size_unknown: {{ t(request, 'mg.size.unknown') | tojson }},
+          free: {{ t(request, 'mg.f.free') | tojson }}, nogroup: {{ t(request, 'mg.by.nogroup') | tojson }},
+        };
+        const $ = (id) => document.getElementById(id);
+        const st = { models: [], groups: [], sel: new Set(), edit: null, members: new Set() };
+
+        function el(tag, text, cls) { const e = document.createElement(tag); if (text !== null && text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; }
+        function badge(text, color) { return el('span', text, 'badge text-bg-' + color + ' me-1'); }
+        function note(id, text, color) { const n = $(id); n.textContent = text || ''; n.className = 'small mb-2 text-' + (color || 'muted'); }
+        async function api(path, method, payload) {
+          const opts = { method: method || 'GET' };
+          if (payload !== undefined) { opts.headers = { 'Content-Type': 'application/json' }; opts.body = JSON.stringify(payload); }
+          const r = await fetch('/user/api/model-groups' + path, opts);
+          let body = {}; try { body = await r.json(); } catch (e) { /* no body */ }
+          if (!r.ok) throw new Error(body.detail || ('HTTP ' + r.status));
+          return body;
+        }
+        const sizeClass = (m) => m.size_b === null || m.size_b === undefined ? 'unknown' : (m.size_b < 10 ? 'small' : (m.size_b < 40 ? 'medium' : 'large'));
+        const fmtCtx = (c) => c ? (c >= 1000 ? Math.round(c / 1000) + 'k' : String(c)) : '–';
+        const fmtSize = (s) => s ? (s >= 10 ? Math.round(s) : s) + 'B' : '–';
+        const groupBySlug = (slug) => st.groups.find((g) => g.slug === slug);
+
+        async function load() {
+          try { const d = await api(''); st.models = d.models; st.groups = d.groups; }
+          catch (e) { note('mgNote', T.error + ': ' + e.message, 'danger'); return; }
+          const conns = [...new Set(st.models.map((m) => m.conn))].sort();
+          const sel = $('mgMConn'), keep = sel.value;
+          sel.replaceChildren(...[Object.assign(el('option', sel.options[0].textContent), { value: '' })].concat(conns.map((c) => Object.assign(el('option', c), { value: c }))));
+          sel.value = conns.includes(keep) ? keep : '';
+          renderTargets(); renderGroups(); renderModels();
+        }
+        function renderTargets() {
+          const s = $('mgAddTarget'); s.replaceChildren(Object.assign(el('option', T.add_to), { value: '' }));
+          st.groups.forEach((g) => s.appendChild(Object.assign(el('option', g.name + ' (' + g.slug + '@group)'), { value: g.slug })));
+        }
+
+        function renderGroups() {
+          const q = $('mgGSearch').value.trim().toLowerCase(), kind = $('mgGKind').value;
+          const list = st.groups.filter((g) => (!kind || (kind === 'custom' ? g.kind === 'custom' : g.auto_kind === kind))
+            && (!q || (g.name + ' ' + g.slug + ' ' + g.description).toLowerCase().includes(q)));
+          $('mgGCount').textContent = T.count_groups.replace('{n}', list.length).replace('{total}', st.groups.length);
+          const root = $('mgGroups'); root.replaceChildren();
+          list.forEach((g) => {
+            const col = el('div', null, 'col-12 col-md-6 col-xl-4'), card = el('div', null, 'card h-100' + (g.enabled ? '' : ' opacity-50'));
+            const body = el('div', null, 'card-body');
+            const head = el('div', null, 'd-flex justify-content-between align-items-start gap-2');
+            head.appendChild(el('h6', g.name, 'mb-1'));
+            const tags = el('div', null, 'text-nowrap');
+            tags.appendChild(badge(g.kind === 'auto' ? T.auto + ' · ' + g.auto_kind : T.custom, g.kind === 'auto' ? 'secondary' : 'primary'));
+            if (g.kind === 'auto' && g.edited) tags.appendChild(badge(T.edited, 'warning'));
+            if (!g.enabled) tags.appendChild(badge(T.off, 'dark'));
+            head.appendChild(tags); body.appendChild(head);
+            const idRow = el('div', null, 'small mb-2'); idRow.appendChild(el('code', g.model_id));
+            const cp = el('button', null, 'btn btn-link btn-sm py-0'); cp.title = T.copy; cp.appendChild(el('i', null, 'bi bi-clipboard'));
+            cp.addEventListener('click', async () => { try { await navigator.clipboard.writeText(g.model_id); note('mgNote', T.copied.replace('{id}', g.model_id), 'success'); } catch (e) { /* clipboard blocked */ } });
+            idRow.appendChild(cp); body.appendChild(idRow);
+            if (g.description) body.appendChild(el('p', g.description, 'small text-muted mb-2'));
+            const meta = el('div', null, 'small');
+            meta.appendChild(badge(g.free_only ? T.free_only : T.paid_ok, g.free_only ? 'success' : 'danger'));
+            meta.appendChild(el('span', T.members.replace('{n}', g.members.length) + ' · ' + T.usable.replace('{n}', g.usable), 'text-muted'));
+            if (g.missing.length) meta.appendChild(badge(T.missing.replace('{n}', g.missing.length), 'warning'));
+            body.appendChild(meta);
+            const names = g.members.slice(0, 4).map((r) => r.split('|')[1]);
+            body.appendChild(el('div', names.join(', ') + (g.members.length > 4 ? ' …' : ''), 'small text-muted text-truncate mt-1'));
+            const foot = el('div', null, 'card-footer bg-transparent d-flex justify-content-end');
+            const eb = el('button', null, 'btn btn-sm btn-outline-primary'); eb.appendChild(el('i', null, 'bi bi-pencil me-1')); eb.appendChild(document.createTextNode(T.edit));
+            eb.addEventListener('click', () => openEditor(g)); foot.appendChild(eb);
+            card.appendChild(body); card.appendChild(foot); col.appendChild(card); root.appendChild(col);
+          });
+        }
+
+        function visibleModels() {
+          const q = $('mgMSearch').value.trim().toLowerCase(), conn = $('mgMConn').value, cap = $('mgMCap').value,
+                free = $('mgMFree').value, size = $('mgMSize').value;
+          return st.models.filter((m) => (!q || (m.model + ' ' + m.conn).toLowerCase().includes(q)) && (!conn || m.conn === conn)
+            && (!cap || m.capabilities.includes(cap)) && (!free || (free === 'free') === m.free) && (!size || sizeClass(m) === size));
+        }
+        function keysFor(m, by) {
+          if (by === 'conn') return [m.conn];
+          if (by === 'family') return [m.family || '–'];
+          if (by === 'cap') return m.capabilities.length ? m.capabilities : ['–'];
+          if (by === 'size') return [T['size_' + sizeClass(m)]];
+          if (by === 'group') return m.groups.length ? m.groups.map((s) => (groupBySlug(s) || { name: s }).name) : [T.nogroup];
+          return [''];
+        }
+        function renderModels() {
+          const list = visibleModels(), by = $('mgMBy').value;
+          $('mgMCount').textContent = T.count_models.replace('{n}', list.length).replace('{total}', st.models.length) + ' · ' + st.sel.size + ' ✓';
+          const tb = $('mgModels'); tb.replaceChildren();
+          const buckets = new Map();
+          list.forEach((m) => keysFor(m, by).forEach((k) => { if (!buckets.has(k)) buckets.set(k, []); buckets.get(k).push(m); }));
+          [...buckets.keys()].sort().forEach((k) => {
+            if (by) { const tr = el('tr', null, 'table-light'), td = el('td', k + ' (' + buckets.get(k).length + ')', 'fw-semibold'); td.colSpan = 8; tr.appendChild(td); tb.appendChild(tr); }
+            buckets.get(k).forEach((m) => {
+              const tr = el('tr'), c0 = el('td'), cb = el('input', null, 'form-check-input'); cb.type = 'checkbox'; cb.checked = st.sel.has(m.ref);
+              cb.addEventListener('change', () => { cb.checked ? st.sel.add(m.ref) : st.sel.delete(m.ref); renderModels(); });
+              c0.appendChild(cb); tr.appendChild(c0);
+              tr.appendChild(el('td', m.model, 'text-break')); tr.appendChild(el('td', m.conn));
+              const cf = el('td'); if (m.free) cf.appendChild(badge(T.free, 'success')); tr.appendChild(cf);
+              const cc = el('td'); m.capabilities.forEach((c) => cc.appendChild(badge(c, 'info'))); tr.appendChild(cc);
+              tr.appendChild(el('td', fmtSize(m.size_b), 'text-end')); tr.appendChild(el('td', fmtCtx(m.context), 'text-end'));
+              const cg = el('td'); m.groups.slice(0, 3).forEach((s) => cg.appendChild(badge((groupBySlug(s) || { name: s }).name, 'light text-dark border')));
+              if (m.groups.length > 3) cg.appendChild(el('span', '+' + (m.groups.length - 3), 'small text-muted')); tr.appendChild(cg);
+              tb.appendChild(tr);
+            });
+          });
+          $('mgMAll').checked = list.length > 0 && list.every((m) => st.sel.has(m.ref));
+        }
+
+        // ── editor ──
+        function renderEditorMembers() {
+          const q = $('mgEFilter').value.trim().toLowerCase(), body = $('mgEMembers'); body.replaceChildren();
+          st.models.filter((m) => !q || (m.model + ' ' + m.conn).toLowerCase().includes(q)).forEach((m) => {
+            const tr = el('tr'), c0 = el('td'), cb = el('input', null, 'form-check-input'); cb.type = 'checkbox'; cb.checked = st.members.has(m.ref);
+            cb.addEventListener('change', () => { cb.checked ? st.members.add(m.ref) : st.members.delete(m.ref); updateEditorCount(); });
+            c0.style.width = '1%'; c0.appendChild(cb); tr.appendChild(c0); tr.appendChild(el('td', m.model, 'text-break')); tr.appendChild(el('td', m.conn, 'text-muted'));
+            const cf = el('td'); if (m.free) cf.appendChild(badge(T.free, 'success')); tr.appendChild(cf); body.appendChild(tr);
+          });
+        }
+        function updateEditorCount() { $('mgECount').textContent = T.members.replace('{n}', st.members.size); }
+        function updateFreeHint() { $('mgEFreeHint').textContent = $('mgEFree').checked ? T.free_hint_on : T.free_hint_off; }
+        function openEditor(group, preselect) {
+          st.edit = group || null; note('mgModalNote', '');
+          $('mgModalTitle').textContent = group ? T.edit_title.replace('{name}', group.name) : T.new_title;
+          $('mgEName').value = group ? group.name : ''; $('mgESlug').value = group ? group.slug : '';
+          $('mgEDesc').value = group ? group.description : ''; $('mgEEnabled').checked = group ? group.enabled : true;
+          $('mgEFree').checked = group ? group.free_only : true; updateFreeHint();
+          st.members = new Set(group ? group.members : (preselect || [])); $('mgEFilter').value = '';
+          const del = $('mgEDelete'); del.style.display = group && (group.kind === 'custom' || group.edited) ? '' : 'none';
+          del.textContent = group && group.kind === 'auto' ? T.reset : T.del;
+          renderEditorMembers(); updateEditorCount(); bootstrap.Modal.getOrCreateInstance($('mgModal')).show();
+        }
+        async function saveEditor() {
+          if (!st.members.size) { note('mgModalNote', T.pick_some, 'danger'); return; }
+          const payload = { name: $('mgEName').value.trim(), slug: $('mgESlug').value.trim(), description: $('mgEDesc').value.trim(),
+                            enabled: $('mgEEnabled').checked, free_only: $('mgEFree').checked, members: [...st.members] };
+          try {
+            if (st.edit) await api('/' + encodeURIComponent(st.edit.slug), 'PUT', payload); else await api('', 'POST', payload);
+            bootstrap.Modal.getInstance($('mgModal')).hide(); note('mgNote', T.saved, 'success'); await load();
+          } catch (e) { note('mgModalNote', T.error + ': ' + e.message, 'danger'); }
+        }
+        async function deleteEditor() {
+          const g = st.edit; if (!g || !confirm(g.kind === 'auto' ? T.confirm_reset : T.confirm_del)) return;
+          try { await api('/' + encodeURIComponent(g.slug), 'DELETE'); bootstrap.Modal.getInstance($('mgModal')).hide(); await load(); }
+          catch (e) { note('mgModalNote', T.error + ': ' + e.message, 'danger'); }
+        }
+        async function addSelection() {
+          const slug = $('mgAddTarget').value, g = groupBySlug(slug);
+          if (!g || !st.sel.size) { note('mgNote', T.pick_some, 'warning'); return; }
+          try {
+            await api('/' + encodeURIComponent(slug), 'PUT', { members: [...new Set([...g.members, ...st.sel])] });
+            note('mgNote', T.added.replace('{name}', g.name), 'success'); st.sel.clear(); await load();
+          } catch (e) { note('mgNote', T.error + ': ' + e.message, 'danger'); }
+        }
+
+        ['mgGSearch', 'mgGKind'].forEach((id) => $(id).addEventListener('input', renderGroups));
+        ['mgMSearch', 'mgMConn', 'mgMCap', 'mgMFree', 'mgMSize', 'mgMBy'].forEach((id) => $(id).addEventListener('input', renderModels));
+        $('mgMAll').addEventListener('change', (e) => { visibleModels().forEach((m) => e.target.checked ? st.sel.add(m.ref) : st.sel.delete(m.ref)); renderModels(); });
+        $('mgNew').addEventListener('click', () => openEditor(null));
+        $('mgFromSel').addEventListener('click', () => { if (!st.sel.size) { note('mgNote', T.pick_some, 'warning'); return; } openEditor(null, [...st.sel]); });
+        $('mgAddSel').addEventListener('click', addSelection);
+        $('mgESave').addEventListener('click', saveEditor); $('mgEDelete').addEventListener('click', deleteEditor);
+        $('mgEFree').addEventListener('change', updateFreeHint); $('mgEFilter').addEventListener('input', renderEditorMembers);
+        $('mgEAllVisible').addEventListener('click', () => { const q = $('mgEFilter').value.trim().toLowerCase();
+          st.models.filter((m) => !q || (m.model + ' ' + m.conn).toLowerCase().includes(q)).forEach((m) => st.members.add(m.ref)); renderEditorMembers(); updateEditorCount(); });
+        $('mgENone').addEventListener('click', () => { st.members.clear(); renderEditorMembers(); updateEditorCount(); });
+        load();
+      })();
+      </script>

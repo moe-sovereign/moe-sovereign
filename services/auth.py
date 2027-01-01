@@ -84,6 +84,7 @@ async def _db_fallback_key_lookup(key_hash: str) -> Optional[dict]:
             "user_templates_json":  "{}",
             "user_cc_profiles_json": "{}",
             "user_connections_json": "{}",
+            "user_model_groups_json": "[]",
             "default_cc_profile_id": "",
             "key_cc_profile_id": "",
             "native_context_mode": row.get("native_context_mode") or "",

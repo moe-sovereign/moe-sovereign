@@ -27,7 +27,7 @@ from typing import Optional
 
 from starlette.responses import JSONResponse
 
-from services import model_identity
+from services import model_groups, model_identity
 from services.free_policy import entry_is_free
 
 logger = logging.getLogger("MOE-SOVEREIGN")
@@ -36,15 +36,8 @@ ROTOR_MODEL = "moe-rotor"
 ROTOR_NODE = "rotor"
 MAX_ATTEMPTS = 4
 ATTEMPT_TIMEOUT_S = 60.0           # a free model that does not answer within this is skipped
-SUPPORTED_API_TYPES = ("openai", "ollama")
-# Embedding, moderation, speech, reranking and safety models cannot answer a chat request.
-_NON_CHAT_HINTS = ("embed", "moderation", "tts", "transcribe", "whisper", "rerank", "safety", "guard", "reward",
-                   "nvclip", "detector", "gliner")
-
-
-def is_chat_model(model_id: str) -> bool:
-    lowered = (model_id or "").lower()
-    return not any(hint in lowered for hint in _NON_CHAT_HINTS)
+SUPPORTED_API_TYPES = model_groups.SUPPORTED_API_TYPES
+is_chat_model = model_groups.is_chat_model
 
 # Cooldowns in seconds by what the provider said.
 COOLDOWN_RATE_LIMIT = (60, 1800)   # (first, cap); doubles with each consecutive refusal
@@ -84,8 +77,10 @@ def parse_request(model: str) -> Optional[tuple]:
 
 # ── pool ────────────────────────────────────────────────────────────────────────
 
-def build_pool(user_ctx: dict, *, egress_ok=lambda endpoint: True) -> list[Candidate]:
-    """Free-flagged models of the owner's chat-completions connections that can be called at all."""
+def build_pool(user_ctx: dict, *, egress_ok=lambda endpoint: True, free_only: bool = True) -> list[Candidate]:
+    """Models of the owner's chat-completions connections that can be called at all.
+
+    The Rotor uses only models flagged free (``free_only``); a model group may allow paid models too."""
     try:
         connections = json.loads(user_ctx.get("user_connections_json") or "{}")
     except (ValueError, TypeError):
@@ -95,7 +90,7 @@ def build_pool(user_ctx: dict, *, egress_ok=lambda endpoint: True) -> list[Candi
         if (cfg or {}).get("api_type", "openai") not in SUPPORTED_API_TYPES:
             continue
         for entry in cfg.get("models_cache") or []:
-            if not isinstance(entry, dict) or not entry_is_free(entry) or not entry.get("id") \
+            if not isinstance(entry, dict) or (free_only and not entry_is_free(entry)) or not entry.get("id") \
                     or not is_chat_model(entry["id"]):
                 continue
             last = entry.get("probe_last") or {}
@@ -334,6 +329,15 @@ async def dispatch(raw_request, body: dict, user_ctx: dict, permissions: dict, c
         what = f"'{base_model}' on at least one connection" if mode == "same" else "on any connection"
         return error_response(404, "rotor_no_free_models",
                               f"No free model {what}. Flag models as free in the connection's Free-model list.")
+    return await serve_pool(pool, raw_request, body, user_ctx, permissions, chat_id, session_id, mode,
+                            forward=forward, state=state)
+
+
+async def serve_pool(pool: list[Candidate], raw_request, body: dict, user_ctx: dict, permissions: dict, chat_id: str,
+                     session_id, mode: str, *, forward, state: RotorState, headers: Optional[dict] = None,
+                     what: str = "free models"):
+    """Send the request to the least recently used member of ``pool``; on a refusal cool it down and try the next."""
+    user = user_ctx.get("user_id", "")
     needs = request_needs(body)
     exclude: set = set()
     last_error = None
@@ -349,6 +353,8 @@ async def dispatch(raw_request, body: dict, user_ctx: dict, permissions: dict, c
             response.headers["X-MoE-Rotor-Model"] = f"{cand.model}@{cand.conn}"
             response.headers["X-MoE-Rotor-Mode"] = mode
             response.headers["X-MoE-Rotor-Attempts"] = str(len(attempts))
+            for name, value in (headers or {}).items():
+                response.headers[name] = value
             return response
         exclude.add(cand.key)
         await record_failure(user, cand, response, state)
@@ -358,6 +364,37 @@ async def dispatch(raw_request, body: dict, user_ctx: dict, permissions: dict, c
     wait = await soonest_ready(pool, user, state)
     if wait:
         return error_response(429, "rotor_all_cooling",
-                              f"All {len(pool)} free models are cooling down after refusals; next one ready in {wait}s.",
+                              f"All {len(pool)} {what} are cooling down after refusals; next one ready in {wait}s.",
                               retry_after=wait)
-    return last_error or error_response(503, "rotor_unavailable", "No free model could answer.")
+    return last_error or error_response(503, "rotor_unavailable", f"No member of the {what} could answer.")
+
+
+async def dispatch_group(raw_request, body: dict, user_ctx: dict, permissions: dict, chat_id: str, session_id,
+                         slug: str, *, forward=None, state: RotorState = None):
+    """Serve one chat-completions request through the owner's model group ``<slug>@group``."""
+    from services.pipeline import native_proxy
+    from services.sovereignty import resolve_local_only
+    from services import free_policy
+    forward = forward or native_proxy.forward_native
+    state = state or STATE
+    try:
+        connections = json.loads(user_ctx.get("user_connections_json") or "{}")
+        rows = json.loads(user_ctx.get("user_model_groups_json") or "[]")
+    except (ValueError, TypeError):
+        connections, rows = {}, []
+    group = model_groups.find(model_groups.resolve(connections, rows), slug)
+    if group is None or not group.enabled:
+        return error_response(404, "group_not_found", f"Model group '{slug}' does not exist or is switched off.")
+    # A free-only key can never reach a paid model, whatever the group allows.
+    free_only = group.free_only or free_policy.resolve_free_only(permissions, user_ctx)
+    local_only = resolve_local_only(permissions, user_ctx)
+    members = {m.ref for m in group.members}
+    pool = [c for c in build_pool(user_ctx, egress_ok=lambda ep: native_proxy.egress_allowed(ep, local_only),
+                                  free_only=free_only) if c.key in members]
+    if not pool:
+        hint = " Flag models as free in the connection's Free-model list, or allow paid models for this group." \
+            if free_only else ""
+        return error_response(404, "group_no_models", f"Model group '{slug}' has no model that can be called.{hint}")
+    return await serve_pool(pool, raw_request, body, user_ctx, permissions, chat_id, session_id, "group",
+                            forward=forward, state=state, headers={"X-MoE-Group": slug},
+                            what=f"models of group '{slug}'")

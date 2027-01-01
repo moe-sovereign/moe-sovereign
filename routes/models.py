@@ -183,6 +183,41 @@ def _rotor_entries(user_ctx: dict, perms: dict, created: int) -> list:
     return out
 
 
+def _group_entries(user_ctx: dict, perms: dict, created: int) -> list:
+    """``<slug>@group`` for every enabled model group that has a model a request may reach."""
+    from services import model_groups
+    try:
+        conns = json.loads(user_ctx.get("user_connections_json") or "{}")
+        rows = json.loads(user_ctx.get("user_model_groups_json") or "[]")
+    except (ValueError, TypeError):
+        return []
+    key_free_only = free_policy.resolve_free_only(perms, user_ctx)
+    from services.sovereignty import resolve_local_only
+    reachable = None
+    if resolve_local_only(perms, user_ctx):         # a local-only key reaches only the members its egress rules allow
+        reachable = {c.key for c in rotor.build_pool(user_ctx, egress_ok=lambda ep: egress_allowed(ep, True),
+                                                     free_only=False)}
+    out = []
+    for group in model_groups.resolve(conns, rows):
+        if not group.enabled:
+            continue
+        free_only = group.free_only or key_free_only
+        usable = [m for m in group.members if m.free] if free_only else list(group.members)
+        if reachable is not None:
+            usable = [m for m in usable if m.ref in reachable]
+        if not usable:
+            continue
+        what = "free models" if free_only else "models"
+        desc = group.description or f"{group.name}: spreads requests over {len(usable)} {what} of your connections"
+        entry = {"id": group.model_id, "object": "model", "owned_by": "moe-sovereign", "created": created,
+                 "description": desc, "display_name": _model_display_name(group.model_id, desc)}
+        _tag_entry(entry, "group", ["free"] if free_only else [], free=free_only)
+        entry["moe"].update({"group": group.kind, "auto_key": group.auto_key, "models": len(usable),
+                             "providers": sorted({m.conn for m in usable}), "free_only": free_only})
+        out.append(entry)
+    return out
+
+
 def _free_only_filter(entries: list, user_ctx: dict, is_local) -> list:
     """Entries a ``free_only`` key may call: ``model@node`` rules of services/free_policy.py."""
     conns = free_policy.connections_of(user_ctx)
@@ -600,6 +635,17 @@ async def _get_model(model_id: str, raw_request: Request):
             "code": "model_not_authorized",
         }})
 
+    # Model groups: <slug>@group.
+    from services import model_groups as _mg
+    if _mg.parse_request(model_id) is not None:
+        _perms_g = json.loads(user_ctx.get("permissions_json", "{}") or "{}")
+        for _ge in _group_entries(user_ctx, _perms_g, _created):
+            if _ge["id"] == model_id:
+                return _ge
+        return JSONResponse(status_code=404, content={"error": {
+            "message": f"Model group '{model_id}' not found or has no model that can be called",
+            "type": "invalid_request_error", "code": "model_not_found"}})
+
     # Rotor: moe-rotor and <model>@rotor.
     if rotor.parse_request(model_id) is not None:
         _perms_r = json.loads(user_ctx.get("permissions_json", "{}") or "{}")
@@ -911,7 +957,8 @@ async def _list_models(raw_request: Request):
         main_models = [e for e in main_models if e["id"] not in _bad]
         user_tmpl_models = [e for e in user_tmpl_models if e["id"] not in _bad]
 
-    rotor_models = _rotor_entries(user_ctx, user_perms, _model_created)
+    rotor_models = _rotor_entries(user_ctx, user_perms, _model_created) \
+        + _group_entries(user_ctx, user_perms, _model_created)
     return {
         "object": "list",
         "data": main_models + rotor_models + user_tmpl_models + claude_models + native_models + conn_models,

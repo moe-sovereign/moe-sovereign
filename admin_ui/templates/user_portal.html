@@ -392,6 +392,9 @@ const CSRF_TOKEN = "{{ csrf_token }}";
           </a>
           {% endif %}
           {% if can_create_templates %}
+          <a href="/user/models" class="sidebar-link {% if page=='models' %}active{% endif %}">
+            <i class="bi bi-collection me-2"></i>{{ t(request, 'portal.sidebar.models') }}
+          </a>
           <a href="/user/connections" class="sidebar-link {% if page=='connections' %}active{% endif %}">
             <i class="bi bi-plug me-2"></i>{{ t(request, 'portal.sidebar.connections') }}
           </a>
@@ -3143,6 +3146,9 @@ const CSRF_TOKEN = "{{ csrf_token }}";
         new bootstrap.Modal(document.getElementById('upImportOptionsModal')).show();
       }
       </script>
+
+      {% elif page == "models" %}
+      {% include "user_models_section.html" %}
 
       {% elif page == "connections" %}
       <!-- ─── User API Connections ─── -->
