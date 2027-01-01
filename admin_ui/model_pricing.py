@@ -167,20 +167,37 @@ def user_disagrees(tags: list, info: Optional[dict]) -> bool:
     return ("free" in (tags or [])) != bool(info["value"])
 
 
-def apply_probe(entry: dict, result: dict, now: str) -> None:
-    """Store one chat-probe result in a models_cache entry and update verdict and tag (free account only)."""
+def apply_probe(entry: dict, result: dict, now: str, free_account: bool = True) -> None:
+    """Store one chat-probe result in a models_cache entry and update verdict and tag.
+
+    ``free_account=False`` (a probe forced on an account with credit) stores the result, but a success proves nothing
+    about the price there: only a refusal for payment changes the verdict."""
     last = {"ok": bool(result.get("ok")), "status_code": result.get("status_code"),
             "error_class": result.get("error_class"), "checked_at": now}
     entry["probe_last"] = last
     if conclusive_probe(last):          # a timeout or a 429 must not wipe an earlier conclusive result
         entry["probe"] = last
     info = classify_free(entry.get("id", ""), entry.get("pricing"), entry.get("tags") or [],
-                         entry.get("probe"), True)
+                         entry.get("probe"), free_account)
     info["checked_at"] = now
     entry["free_info"] = info
     entry["tags"], entry["free_auto"] = apply_free_tag(entry.get("tags") or [], info,
                                                       bool(entry.get("free_locked")), bool(entry.get("free_auto")),
                                                       bool(entry.get("free_manual")))
+
+
+def probe_is_forced(gate_allowed: bool, body) -> bool:
+    """Did the owner force a chat probe the billing gate refused? Only a literal ``true`` in ``acknowledge_cost`` counts."""
+    return (not gate_allowed) and isinstance(body, dict) and body.get("acknowledge_cost") is True
+
+
+def without_listed_paid(cache: list) -> tuple:
+    """(models, skipped): a forced probe must not knowingly buy tokens, so models the price list proves paid stay out."""
+    def listed_paid(m) -> bool:
+        info = (m.get("free_info") or {}) if isinstance(m, dict) else {}
+        return info.get("source") == "listing_price" and info.get("value") is False
+    kept = [m for m in cache if not listed_paid(m)]
+    return kept, len(cache) - len(kept)
 
 
 CHOICES = ("free", "not_free", "auto")

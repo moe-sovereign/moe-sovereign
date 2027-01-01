@@ -85,6 +85,11 @@ MoE Admin refreshes every connection once a day (first run 15 minutes after star
    models never probed, models whose last probe is older than `FREE_RECHECK_DAYS`, and all free-flagged ones. A
    successful probe on a zero balance marks the model free, a refusal for payment marks it paid.
 
+A manual scan can **force** a refused probe: the portal's free-model dialog has a checkbox "I acknowledge that costs may
+arise" (`acknowledge_cost: true` in the `free-scan` request). The forced run still skips models whose price list shows a
+price, a success on such an account is recorded as "usable" but does not mark the model free (it may have been billed),
+and a refusal for payment still marks it paid. The daily run never forces.
+
 Providers without a balance query are probed, by the daily run and by a manual scan, only for a connection the
 owner has declared a *free account*. That declaration states that the account has no credit and that no cost can
 arise; the owner is responsible for it (the portal asks for confirmation). Where a balance can be read, it wins over

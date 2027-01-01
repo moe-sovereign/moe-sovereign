@@ -9113,7 +9113,8 @@ FREE_SCAN_PROBE_CAP = int(os.environ.get("FREE_SCAN_PROBE_CAP", "200"))
 async def _apply_probe_results(conn: dict, results: list) -> int:
     """Merge chat-probe results into the connection's current models_cache (re-read: the list may have changed)."""
     fresh = await db.get_user_connection(conn["id"], conn["user_id"])
-    if not fresh or not (fresh.get("billing_mode") == "free_account" or conn.get("_probe_ok")):
+    forced = bool(conn.get("_probe_forced"))
+    if not fresh or not (fresh.get("billing_mode") == "free_account" or conn.get("_probe_ok") or forced):
         return 0
     cache = _safe_json(fresh.get("models_cache", "[]"), [])
     by_id = {r.get("model_id"): r for r in results}
@@ -9122,7 +9123,7 @@ async def _apply_probe_results(conn: dict, results: list) -> int:
     for entry in cache:
         result = by_id.get(entry.get("id")) if isinstance(entry, dict) else None
         if result:
-            model_pricing.apply_probe(entry, result, now)
+            model_pricing.apply_probe(entry, result, now, free_account=not forced)
             changed += 1
     await db.update_connection_models_cache(conn["id"], conn["user_id"], cache)
     await db.sync_user_to_redis(conn["user_id"])
@@ -9139,6 +9140,8 @@ async def _free_scan_job(run_id: str, conn: dict, api_key: str, model_ids: list)
         )
         results = summary.pop("results", [])
         summary["applied"] = await _apply_probe_results(conn, results)
+        if conn.get("_probe_forced"):
+            summary["forced"] = True
         summary["by_class"] = {}
         for r in results:
             key = r.get("error_class") or "ok"
@@ -9376,8 +9379,15 @@ async def _fm_scan(conn: dict, body: dict, triggered_by: str) -> dict:
     probe = bool((body or {}).get("probe"))
     gate = await _probe_gate(conn)
     conn["_probe_ok"] = gate["allowed"]
-    if probe and not gate["allowed"]:
-        raise HTTPException(status_code=400, detail="No chat probe is sent: " + gate["reason"])
+    # The owner may force the probe although the gate says no (credit, debt, unreadable balance, undeclared account) by
+    # acknowledging that it can cost money. Only this manual call honours it; the scheduled scan never does.
+    forced = probe and model_pricing.probe_is_forced(gate["allowed"], body)
+    if probe and not gate["allowed"] and not forced:
+        raise HTTPException(status_code=400, detail="No chat probe is sent: " + gate["reason"]
+                            + ". It can be forced by acknowledging that costs may arise.")
+    if forced:
+        logger.warning("free-scan forced by %s on connection %s despite the probe gate (%s)",
+                       triggered_by, conn.get("id"), gate["reason"])
     if probe and (await _fm_run_state(conn)).get("status") == "running":
         raise HTTPException(status_code=409, detail="A scan is already running for this connection")
     result = await _probe_connection(conn)
@@ -9388,10 +9398,20 @@ async def _fm_scan(conn: dict, body: dict, triggered_by: str) -> dict:
     if probe:
         fresh = await db.get_user_connection(conn["id"], conn["user_id"])
         wanted = (body or {}).get("model_ids")
-        targets = _probe_targets(_safe_json(fresh.get("models_cache", "[]"), []), wanted)
+        cache = _safe_json(fresh.get("models_cache", "[]"), [])
+        skipped_paid = 0
+        if forced:
+            cache, skipped_paid = model_pricing.without_listed_paid(cache)
+        targets = _probe_targets(cache, wanted)
+        out["forced"] = forced
+        if forced:
+            out["skipped_paid"] = skipped_paid
         if targets:
             run_id = await db.create_probe_run(conn["id"], conn["user_id"], "free_scan", triggered_by=triggered_by)
-            fresh["_probe_ok"] = True
+            if forced:
+                fresh["_probe_forced"] = True
+            else:
+                fresh["_probe_ok"] = True
             asyncio.create_task(_free_scan_job(run_id, fresh, db.decrypt_api_key(fresh.get("api_key_enc", "")), targets))
             out.update(run_id=run_id, probing=len(targets))
         else:

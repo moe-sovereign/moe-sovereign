@@ -29,6 +29,10 @@
             </button>
           </div>
         </div>
+        <div class="form-check small mb-1">
+          <input class="form-check-input" type="checkbox" id="fmForceProbe">
+          <label class="form-check-label" for="fmForceProbe">{{ t(request, 'fm.force.label') }}</label>
+        </div>
         <div class="small text-muted mb-2" id="fmBillingHint"></div>
         <div id="fmRun" class="mb-2" role="status" aria-live="polite"></div>
         <div id="fmSummary" class="d-flex flex-wrap gap-2 mb-3"></div>
@@ -118,6 +122,9 @@
     run_error: {{ t(request, 'fm.run.error') | tojson }},
     refreshed: {{ t(request, 'fm.refreshed') | tojson }},
     confirm_probe: {{ t(request, 'fm.confirm.probe') | tojson }},
+    confirm_force: {{ t(request, 'fm.force.confirm') | tojson }},
+    force_skipped: {{ t(request, 'fm.force.skipped') | tojson }},
+    force_done: {{ t(request, 'fm.force.done') | tojson }},
     confirm_free: {{ t(request, 'fm.confirm.free_account') | tojson }},
     pick_first: {{ t(request, 'fm.pick_first') | tojson }},
     saved: {{ t(request, 'fm.saved') | tojson }},
@@ -284,12 +291,16 @@
         if (!state.selected.size) { note(T.pick_first, 'warning'); return; }
         payload.model_ids = [...state.selected];
       }
-      if (!confirm(T.confirm_probe.replace('{cap}', state.data.probe_cap))) return;
+      const force = document.getElementById('fmForceProbe').checked;
+      if (!confirm((force ? T.confirm_force : T.confirm_probe).replace('{cap}', state.data.probe_cap))) return;
+      if (force) payload.acknowledge_cost = true;
     }
     note('…', 'info');
     try {
       const res = await api('/free-scan', jsonOpts('POST', payload));
-      note(T.refreshed.replace('{n}', res.refreshed), 'success');
+      let msg = T.refreshed.replace('{n}', res.refreshed);
+      if (res.forced && res.skipped_paid) msg += ' – ' + T.force_skipped.replace('{n}', res.skipped_paid);
+      note(msg, 'success');
       await load();
       if (res.run_id) poll(res.run_id);
     } catch (e) { note(T.error + ': ' + e.message, 'danger'); }
@@ -299,6 +310,7 @@
     const s = run.summary || {};
     let text = run.status === 'running' ? T.run_running : (run.status === 'done' ? T.run_done : T.run_error);
     if (run.status === 'done' && s.total !== undefined) text += ' – ' + s.ok + '/' + s.total + ' OK';
+    if (s.forced) text += ' – ' + T.force_done;
     if (run.status === 'error' && s.error) text += ': ' + s.error;
     note(text, run.status === 'running' ? 'info' : (run.status === 'done' ? 'success' : 'danger'));
   }
