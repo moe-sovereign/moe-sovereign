@@ -8487,6 +8487,172 @@ async def _require_connections_access(user_id: str) -> dict:
 _CONNECTION_TYPES = ("openai", "ollama", "anthropic", "mcp")
 
 
+# ─── Model groups: named sets of the owner's models, served as <slug>@group ──────────────────────────────────────
+
+async def _model_groups_state(user_id: str) -> tuple:
+    """(connections in the orchestrator's shape, stored rows, resolved groups) of one user."""
+    from services import model_groups
+    conns = {}
+    for c in await db.list_user_connections(user_id):
+        if c.get("is_active", True) and c.get("api_type") != "mcp":
+            conns[c["name"]] = {"api_type": c.get("api_type", "openai"),
+                                "models_cache": _safe_json(c.get("models_cache", "[]"), [])}
+    rows = await db.list_user_model_groups(user_id)
+    return conns, rows, model_groups.resolve(conns, rows)
+
+
+def _model_groups_view(conns: dict, groups: list) -> dict:
+    from services import model_groups, model_identity
+    members = model_groups.chat_members(conns)
+    slugs_of: dict = {}
+    for g in groups:
+        for m in g.members:
+            slugs_of.setdefault(m.ref, []).append(g.slug)
+    models = []
+    for m in members:
+        ctx = m.entry.get("context_window")
+        fp = model_identity.fingerprint(m.model, context=ctx if isinstance(ctx, int) else None)
+        pricing = m.entry.get("pricing") or {}
+        models.append({
+            "ref": m.ref, "conn": m.conn, "model": m.model, "free": m.free,
+            "tags": [str(t) for t in m.entry.get("tags") or []],
+            "context": ctx if isinstance(ctx, int) else None,
+            "size_b": model_groups._size_b(m, fp), "family": (fp.family + fp.version) if fp.family else "",
+            "capabilities": sorted(model_groups._capabilities(m, fp)),
+            "price_in": pricing.get("input"), "price_out": pricing.get("output"),
+            "groups": slugs_of.get(m.ref, []),
+        })
+    derived = model_groups.derive_auto(members)
+    out = []
+    for g in groups:
+        base = [x.ref for x in derived.get(g.auto_key, ("", []))[1]] if g.kind == "auto" else []
+        out.append({"slug": g.slug, "model_id": g.model_id, "name": g.name, "kind": g.kind, "auto_key": g.auto_key,
+                    "auto_kind": g.auto_key.partition(":")[0], "description": g.description,
+                    "free_only": g.free_only, "enabled": g.enabled, "edited": g.edited, "row_id": g.row_id,
+                    "members": [x.ref for x in g.members], "usable": len(g.usable()), "base": base,
+                    "missing": g.missing, "default_slug": model_groups.auto_slug(g.auto_key) if g.auto_key else ""})
+    return {"models": models, "groups": out}
+
+
+def _group_slug_free(slug: str, groups: list, keep: str = "") -> bool:
+    return not any(g.slug == slug and g.slug != keep for g in groups)
+
+
+@app.get("/user/api/model-groups")
+async def user_model_groups_list(user_id: str = Depends(require_user_login)):
+    await _require_connections_access(user_id)
+    conns, _rows, groups = await _model_groups_state(user_id)
+    return _model_groups_view(conns, groups)
+
+
+@app.post("/user/api/model-groups")
+async def user_model_groups_create(request: Request, user_id: str = Depends(require_user_login)):
+    """A custom group: a name, a slug (default: the name) and the models the owner picked."""
+    from services import model_groups
+    await _require_connections_access(user_id)
+    body = await request.json()
+    conns, _rows, groups = await _model_groups_state(user_id)
+    name = str(body.get("name") or "").strip()[:80]
+    slug = str(body.get("slug") or model_groups.slugify(name)).strip().lower()
+    if not name:
+        raise HTTPException(status_code=400, detail="name is required")
+    if not model_groups.valid_custom_slug(slug):
+        raise HTTPException(status_code=400, detail="slug: lower-case letters, digits, '.', '_' and '-' (max 63); "
+                                                    f"'{model_groups.AUTO_PREFIX}' is reserved")
+    if not _group_slug_free(slug, groups):
+        raise HTTPException(status_code=409, detail="A group with this slug already exists")
+    try:
+        cfg = model_groups.validate_config({**body, "members": body.get("members") or []})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    known = {m.ref for m in model_groups.chat_members(conns)}
+    cfg["members"] = [r for r in cfg["members"] if r in known]
+    if not cfg["members"]:
+        raise HTTPException(status_code=400, detail="Pick at least one model of your connections")
+    try:
+        row = await db.save_user_model_group(user_id, "custom", "", slug, name, cfg)
+    except ValueError:
+        raise HTTPException(status_code=409, detail="A group with this slug already exists")
+    await db.sync_user_to_redis(user_id)
+    return {"ok": True, "id": row["id"], "slug": slug}
+
+
+@app.put("/user/api/model-groups/{slug}")
+async def user_model_groups_update(slug: str, request: Request, user_id: str = Depends(require_user_login)):
+    """Edit a custom group, or store an override of a derived group (name, alias, switch, members, paid models)."""
+    from services import model_groups
+    await _require_connections_access(user_id)
+    body = await request.json()
+    conns, _rows, groups = await _model_groups_state(user_id)
+    group = model_groups.find(groups, slug)
+    if group is None:
+        raise HTTPException(status_code=404, detail="Group not found")
+    members = model_groups.chat_members(conns)
+    known = {m.ref for m in members}
+    name = str(body.get("name", group.name) or "").strip()[:80] or group.name
+    new_slug = str(body.get("slug", group.slug) or "").strip().lower()
+    if new_slug != group.slug:
+        ok = model_groups.valid_custom_slug(new_slug) or (group.kind == "auto" and new_slug == model_groups.auto_slug(group.auto_key))
+        if not ok:
+            raise HTTPException(status_code=400, detail="slug: lower-case letters, digits, '.', '_' and '-' (max 63); "
+                                                        f"'{model_groups.AUTO_PREFIX}' is reserved")
+        if not _group_slug_free(new_slug, groups, keep=group.slug):
+            raise HTTPException(status_code=409, detail="A group with this slug already exists")
+    wanted = body.get("members")
+    payload = {k: body[k] for k in ("description", "free_only", "enabled") if k in body}
+    payload.setdefault("description", group.description)
+    payload.setdefault("free_only", group.free_only)
+    payload.setdefault("enabled", group.enabled)
+    try:
+        if group.kind == "custom":
+            refs = [r for r in (wanted if isinstance(wanted, list) else [m.ref for m in group.members]) if r in known]
+            if not refs:
+                raise HTTPException(status_code=400, detail="Pick at least one model of your connections")
+            cfg = model_groups.validate_config({**payload, "members": refs})
+            await db.save_user_model_group(user_id, "custom", "", new_slug, name, cfg, row_id=group.row_id)
+        else:
+            base = {m.ref for m in model_groups.derive_auto(members).get(group.auto_key, ("", []))[1]}
+            current = {m.ref for m in group.members}
+            want = {r for r in wanted if r in known} if isinstance(wanted, list) else current
+            cfg = model_groups.validate_config({**payload, "include": sorted(want - base), "exclude": sorted(base - want)})
+            derived_name = model_groups.derive_auto(members).get(group.auto_key, (group.name, []))[0]
+            alias = "" if new_slug == model_groups.auto_slug(group.auto_key) else new_slug
+            await db.save_user_model_group(user_id, "auto", group.auto_key, alias,
+                                           "" if name == derived_name else name, cfg, row_id=group.row_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409 if "slug" in str(exc) else 400, detail=str(exc))
+    await db.sync_user_to_redis(user_id)
+    return {"ok": True}
+
+
+@app.delete("/user/api/model-groups/{slug}")
+async def user_model_groups_delete(slug: str, user_id: str = Depends(require_user_login)):
+    """Delete a custom group, or reset a derived group to its automatic form."""
+    from services import model_groups
+    await _require_connections_access(user_id)
+    _conns, _rows, groups = await _model_groups_state(user_id)
+    group = model_groups.find(groups, slug)
+    if group is None:
+        raise HTTPException(status_code=404, detail="Group not found")
+    if not group.row_id:
+        raise HTTPException(status_code=400, detail="This automatic group has no edits to reset")
+    await db.delete_user_model_group(group.row_id, user_id)
+    await db.sync_user_to_redis(user_id)
+    return {"ok": True, "reset": group.kind == "auto"}
+
+
+@app.get("/user/models", response_class=HTMLResponse)
+async def user_models_page(request: Request, user_id: str = Depends(require_user_login)):
+    await _require_connections_access(user_id)
+    user = await db.get_user(user_id)
+    return TEMPLATES.TemplateResponse(request, "user_portal.html", {
+        "page":                 "models",
+        "user":                 user,
+        "can_create_templates": True,
+        "csrf_token":           get_csrf_token(request),
+    })
+
+
 async def _has_mcp_connection_right(user_id: str) -> bool:
     """Private MCP model connections need the admin role or the 'mcp_connections' feature."""
     user  = await db.get_user(user_id)
@@ -8593,6 +8759,8 @@ async def user_api_create_connection(request: Request, user_id: str = Depends(re
         raise HTTPException(status_code=400, detail="name and url are required")
     if not _re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", name):
         raise HTTPException(status_code=400, detail="name must be 1-32 chars: letters, digits, _ or -")
+    if name.lower() in ("group", "rotor"):      # "<model>@group" and "<model>@rotor" are served by MoE itself
+        raise HTTPException(status_code=400, detail=f"'{name}' is reserved and cannot be a connection name")
     await _validate_connection_type(user_id, api_type, url)
 
     try:

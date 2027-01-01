@@ -1786,6 +1786,11 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
     _free_only = _free_policy.resolve_free_only(user_perms, user_ctx)
     # Rotor: "moe-rotor" / "<model>@rotor" spread every request over the free models of all connections.
     from services.pipeline import rotor as _rotor
+    from services import model_groups as _model_groups
+    _group_slug = _model_groups.parse_request(_req_raw)
+    if _group_slug is not None:
+        return await _rotor.dispatch_group(raw_request, await raw_request.json(), user_ctx, user_perms,
+                                           chat_id, session_id, _group_slug)
     _rotor_req = _rotor.parse_request(_req_raw)
     if _rotor_req is not None:
         return await _rotor.dispatch(raw_request, await raw_request.json(), user_ctx, user_perms,

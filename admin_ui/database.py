@@ -167,6 +167,20 @@ CREATE TABLE IF NOT EXISTS user_expert_templates (
     updated_at  TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS user_model_groups (
+    id          TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL,
+    auto_key    TEXT NOT NULL DEFAULT '',
+    slug        TEXT NOT NULL DEFAULT '',
+    name        TEXT NOT NULL DEFAULT '',
+    config_json TEXT NOT NULL DEFAULT '{}',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS user_model_groups_slug ON user_model_groups (user_id, slug) WHERE slug <> '';
+CREATE UNIQUE INDEX IF NOT EXISTS user_model_groups_auto ON user_model_groups (user_id, auto_key) WHERE kind = 'auto';
+
 CREATE TABLE IF NOT EXISTS user_cc_profiles (
     id          TEXT PRIMARY KEY,
     user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1737,6 +1751,55 @@ async def update_user_cc_profile(profile_id: str, user_id: str, name: str, confi
     return await get_user_cc_profile(profile_id, user_id)
 
 
+def _model_group_row(row: dict) -> dict:
+    try:
+        cfg = json.loads(row.get("config_json") or "{}")
+    except (json.JSONDecodeError, TypeError):
+        cfg = {}
+    return {"id": row["id"], "kind": row["kind"], "auto_key": row.get("auto_key") or "",
+            "slug": row.get("slug") or "", "name": row.get("name") or "", "config": cfg if isinstance(cfg, dict) else {}}
+
+
+async def list_user_model_groups(user_id: str) -> list:
+    """Stored model-group rows of a user: overrides of derived groups (kind auto) and custom groups."""
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT * FROM user_model_groups WHERE user_id=%s ORDER BY created_at", (user_id,))
+            return [_model_group_row(r) for r in await cur.fetchall()]
+
+
+async def save_user_model_group(user_id: str, kind: str, auto_key: str, slug: str, name: str, config: dict,
+                                row_id: str = "") -> dict:
+    """Insert a row, or update ``row_id``. Raises ``ValueError`` when the slug is taken."""
+    now = now_iso()
+    cfg = json.dumps(config, ensure_ascii=False)
+    try:
+        async with _get_pool().connection() as conn:
+            async with conn.cursor() as cur:
+                if row_id:
+                    await cur.execute(
+                        "UPDATE user_model_groups SET slug=%s,name=%s,config_json=%s,updated_at=%s "
+                        "WHERE id=%s AND user_id=%s", (slug, name, cfg, now, row_id, user_id))
+                else:
+                    row_id = "mg-" + new_id()
+                    await cur.execute(
+                        "INSERT INTO user_model_groups (id,user_id,kind,auto_key,slug,name,config_json,created_at,updated_at) "
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                        (row_id, user_id, kind, auto_key, slug, name, cfg, now, now))
+    except Exception as exc:  # noqa: BLE001 - unique violation: slug or auto_key already taken
+        if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
+            raise ValueError("slug already in use") from exc
+        raise
+    return {"id": row_id}
+
+
+async def delete_user_model_group(row_id: str, user_id: str) -> bool:
+    async with _get_pool().connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("DELETE FROM user_model_groups WHERE id=%s AND user_id=%s", (row_id, user_id))
+            return cur.rowcount > 0
+
+
 async def delete_user_cc_profile(profile_id: str, user_id: str) -> bool:
     async with _get_pool().connection() as conn:
         async with conn.cursor() as cur:
@@ -2361,6 +2424,7 @@ async def sync_user_to_redis(user_id: str) -> None:
             if c.get("api_type") == "mcp":
                 user_conns_map[c["name"]]["timeout"] = MCP_CONNECTION_TIMEOUT_S
     user_connections_json = json.dumps(user_conns_map)
+    user_model_groups_json = json.dumps(await list_user_model_groups(user_id))
 
     r = await _get_redis()
     if not r:
@@ -2380,6 +2444,7 @@ async def sync_user_to_redis(user_id: str) -> None:
                     "user_templates_json":    user_templates_json,
                     "user_cc_profiles_json":   user_cc_profiles_json,
                     "user_connections_json":   user_connections_json,
+                    "user_model_groups_json":  user_model_groups_json,
                     "budget_daily":           str(budget.get("daily_limit") or ""),
                     "budget_monthly":         str(budget.get("monthly_limit") or ""),
                     "budget_total":           str(budget.get("total_limit") or ""),
